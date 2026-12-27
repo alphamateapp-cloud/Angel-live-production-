@@ -1,0 +1,919 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Load Firebase projectId from firebase-applet-config.json (or FIREBASE_PROJECT_ID env on Railway)
+let firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
+if (!firebaseProjectId) {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { projectId?: string };
+    firebaseProjectId = (raw.projectId || '').trim();
+  } catch {
+    firebaseProjectId = '';
+  }
+}
+
+// Strict Origin Allowlist for Web + Capacitor Android WebView (no wildcard '*' on authenticated routes)
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed).origin;
+  } catch {
+    return null;
+  }
+}
+
+function buildAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>([
+    // Capacitor Android & iOS native WebView origins
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+  ]);
+
+  const candidates = [
+    process.env.APP_URL || '',
+    process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '',
+    process.env.RAILWAY_STATIC_URL ? `https://${process.env.RAILWAY_STATIC_URL}` : '',
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ];
+
+  for (const item of candidates) {
+    const normalized = normalizeOrigin(item);
+    if (normalized) allowed.add(normalized);
+  }
+  return allowed;
+}
+
+const ALLOWED_ORIGINS = buildAllowedOrigins();
+
+const FIREBASE_JWKS = createRemoteJWKSet(
+  new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
+);
+
+interface AuthedRequest extends Request {
+  authUid?: string;
+  authEmail?: string;
+}
+
+async function requireFirebaseAuth(
+  req: AuthedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const match = /^Bearer\s+([^\s]+)$/i.exec(authHeader);
+    if (!match) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const token = match[1];
+    if (!firebaseProjectId) {
+      res.status(503).json({ error: 'Firebase project configuration missing on server.' });
+      return;
+    }
+    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+      audience: firebaseProjectId,
+    });
+    const uid = typeof payload.sub === 'string' ? payload.sub : '';
+    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
+      res.status(401).json({ error: 'Invalid authentication token.' });
+      return;
+    }
+    req.authUid = uid;
+    req.authEmail = typeof payload.email === 'string' ? payload.email : '';
+    next();
+  } catch {
+    res.status(401).json({ error: 'Invalid or expired authentication token.' });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare R2 Configuration & Strict File Validation
+// ---------------------------------------------------------------------------
+const R2_ACCOUNT_ID = (process.env.R2_ACCOUNT_ID || '').trim();
+const R2_ACCESS_KEY_ID = (process.env.R2_ACCESS_KEY_ID || '').trim();
+const R2_SECRET_ACCESS_KEY = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
+const R2_BUCKET_NAME = (process.env.R2_BUCKET_NAME || '').trim();
+const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+
+const isR2Configured = Boolean(
+  R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET_NAME && R2_PUBLIC_URL
+);
+
+const r2Client = isR2Configured
+  ? new S3Client({
+      region: 'auto',
+      endpoint: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+      credentials: {
+        accessKeyId: R2_ACCESS_KEY_ID,
+        secretAccessKey: R2_SECRET_ACCESS_KEY,
+      },
+    })
+  : null;
+
+const ALLOWED_MIME_TO_EXT: Record<string, string> = {
+  'video/mp4': 'mp4',
+  'video/webm': 'webm',
+  'video/quicktime': 'mov',
+  'video/ogg': 'ogv',
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/apng': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/x-svga': 'svga',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+};
+
+const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function sanitizeUploadFolder(raw: unknown): 'reels' | 'covers' | 'audio' | 'gifts' {
+  if (raw === 'covers') return 'covers';
+  if (raw === 'audio') return 'audio';
+  if (raw === 'gifts') return 'gifts';
+  return 'reels';
+}
+
+function buildSafeR2Key(
+  uid: string,
+  folder: 'reels' | 'covers' | 'audio' | 'gifts',
+  mimeType: string
+): string {
+  const ext = ALLOWED_MIME_TO_EXT[mimeType] || 'bin';
+  const nonce = crypto.randomBytes(8).toString('hex');
+  return `${folder}/${uid}/${Date.now()}_${nonce}.${ext}`;
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare Realtime SFU (Calls) & TURN Configuration
+// ---------------------------------------------------------------------------
+const CF_SFU_APP_ID = (process.env.CF_SFU_APP_ID || '').trim();
+const CF_SFU_API_TOKEN = (process.env.CF_SFU_API_TOKEN || '').trim();
+const CF_TURN_KEY_ID = (process.env.CF_TURN_KEY_ID || '').trim();
+const CF_TURN_API_TOKEN = (process.env.CF_TURN_API_TOKEN || '').trim();
+
+const isSfuConfigured = Boolean(CF_SFU_APP_ID && CF_SFU_API_TOKEN);
+const isTurnConfigured = Boolean(CF_TURN_KEY_ID && CF_TURN_API_TOKEN);
+
+const SFU_BASE_URL = `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(CF_SFU_APP_ID)}`;
+const SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
+
+async function proxyCloudflareSfu(
+  method: 'POST' | 'PUT' | 'GET',
+  endpointPath: string,
+  payload?: unknown
+): Promise<{ status: number; data: unknown }> {
+  const response = await fetch(`${SFU_BASE_URL}${endpointPath}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${CF_SFU_API_TOKEN}`,
+      'Content-Type': 'application/json',
+    },
+    body: payload !== undefined ? JSON.stringify(payload) : undefined,
+  });
+  const text = await response.text();
+  let parsed: unknown = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = { error: text || 'Unexpected Cloudflare SFU response.' };
+  }
+  return { status: response.status, data: parsed };
+}
+
+function sanitizeSdpBody(
+  raw: unknown
+): { type: 'offer' | 'answer'; sdp: string } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as { type?: unknown; sdp?: unknown };
+  if ((obj.type === 'offer' || obj.type === 'answer') && typeof obj.sdp === 'string' && obj.sdp.length <= 65536) {
+    return { type: obj.type, sdp: obj.sdp };
+  }
+  return undefined;
+}
+
+function sanitizeTrackDescriptors(raw: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) return undefined;
+  const clean: Array<Record<string, unknown>> = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const t = item as Record<string, unknown>;
+    const location = t.location === 'remote' ? 'remote' : 'local';
+    const trackName = typeof t.trackName === 'string' ? t.trackName.slice(0, 128) : '';
+    if (!trackName) continue;
+    if (location === 'local') {
+      const mid = typeof t.mid === 'string' ? t.mid.slice(0, 32) : '';
+      if (!mid) continue;
+      clean.push({ location: 'local', mid, trackName });
+    } else {
+      const sessionId = typeof t.sessionId === 'string' ? t.sessionId.trim() : '';
+      if (!SESSION_ID_REGEX.test(sessionId)) continue;
+      clean.push({ location: 'remote', sessionId, trackName });
+    }
+  }
+  return clean.length > 0 ? clean : undefined;
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  // Strict CORS middleware for API routes (supports Railway Web + Capacitor Android WebView)
+  app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (reqOrigin) {
+      const hostOrigin =
+        req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
+      const isAllowed =
+        ALLOWED_ORIGINS.has(reqOrigin) ||
+        (hostOrigin !== '' && reqOrigin === hostOrigin);
+
+      if (isAllowed) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Authorization, Content-Type, X-Upload-Folder, Range'
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+
+      if (req.method === 'OPTIONS') {
+        res.status(isAllowed ? 204 : 403).end();
+        return;
+      }
+    } else if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  // Railway Healthcheck Endpoint (unauthenticated, zero secrets exposed)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.status(200).json({
+      status: 'ok',
+      service: 'angel-live-backend',
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // JSON parser for standard API routes (skip binary upload routes)
+  app.use((req, res, next) => {
+    if (req.path === '/api/r2/upload' || req.path === '/api/gifts/media') return next();
+    return express.json({ limit: '2mb' })(req, res, next);
+  });
+
+  // -------------------------------------------------------------------------
+  // Readiness Status (Safe Booleans Only — Zero Secrets Exposed)
+  // -------------------------------------------------------------------------
+  app.get('/api/media/status', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
+    res.json({
+      r2Configured: isR2Configured,
+      sfuConfigured: isSfuConfigured,
+      turnConfigured: isTurnConfigured,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Cloudflare R2 Storage Routes (Presigned Direct Upload + Server Proxy Upload)
+  // -------------------------------------------------------------------------
+  app.post('/api/r2/upload-url', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isR2Configured || !r2Client) {
+      res.status(503).json({
+        configured: false,
+        error: 'Cloudflare R2 storage is not configured yet. Add R2 keys in Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      contentType?: unknown;
+      fileSize?: unknown;
+      folder?: unknown;
+    };
+    const contentType = typeof body.contentType === 'string' ? body.contentType.split(';')[0].trim().toLowerCase() : '';
+    const fileSize = typeof body.fileSize === 'number' ? body.fileSize : 0;
+    const folder = sanitizeUploadFolder(body.folder);
+
+    if (!ALLOWED_MIME_TO_EXT[contentType]) {
+      res.status(400).json({ error: 'Unsupported media file type for R2 upload.' });
+      return;
+    }
+    const maxBytes = contentType.startsWith('image/') ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
+    if (fileSize <= 0 || fileSize > maxBytes) {
+      res.status(400).json({
+        error: `File exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))}MB).`,
+      });
+      return;
+    }
+
+    try {
+      const key = buildSafeR2Key(req.authUid!, folder, contentType);
+      const command = new PutObjectCommand({
+        Bucket: R2_BUCKET_NAME,
+        Key: key,
+        ContentType: contentType,
+        CacheControl: 'public, max-age=31536000, immutable',
+      });
+      const uploadUrl = await getSignedUrl(r2Client, command, { expiresIn: 600 });
+      const publicUrl = `${R2_PUBLIC_URL}/${key}`;
+
+      res.json({
+        configured: true,
+        key,
+        uploadUrl,
+        publicUrl,
+      });
+    } catch (error) {
+      console.error('R2 presigned URL error:', error);
+      res.status(500).json({ error: 'Failed to prepare R2 upload URL.' });
+    }
+  });
+
+  app.post(
+    '/api/r2/upload',
+    requireFirebaseAuth,
+    express.raw({
+      type: Object.keys(ALLOWED_MIME_TO_EXT),
+      limit: '50mb',
+    }),
+    async (req: AuthedRequest, res: Response) => {
+      if (!isR2Configured || !r2Client) {
+        res.status(503).json({
+          configured: false,
+          error: 'Cloudflare R2 storage is not configured yet. Add R2 keys in Secrets.',
+        });
+        return;
+      }
+
+      const contentType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      if (!ALLOWED_MIME_TO_EXT[contentType]) {
+        res.status(400).json({ error: 'Unsupported media file type for R2 upload.' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty file payload.' });
+        return;
+      }
+      const maxBytes = contentType.startsWith('image/') ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
+      if (req.body.length > maxBytes) {
+        res.status(413).json({
+          error: `File exceeds maximum allowed size (${Math.round(maxBytes / (1024 * 1024))}MB).`,
+        });
+        return;
+      }
+
+      const folder = sanitizeUploadFolder(req.headers['x-upload-folder']);
+      try {
+        const key = buildSafeR2Key(req.authUid!, folder, contentType);
+        await r2Client.send(
+          new PutObjectCommand({
+            Bucket: R2_BUCKET_NAME,
+            Key: key,
+            Body: req.body,
+            ContentType: contentType,
+            CacheControl: 'public, max-age=31536000, immutable',
+          })
+        );
+        const publicUrl = `${R2_PUBLIC_URL}/${key}`;
+        res.json({
+          configured: true,
+          key,
+          publicUrl,
+        });
+      } catch (error) {
+        console.error('R2 server upload error:', error);
+        res.status(500).json({ error: 'Failed to upload media to Cloudflare R2.' });
+      }
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Persistent Server-Hosted Gift Media Storage (Cross-Device Fallback when R2 is not set)
+  // -------------------------------------------------------------------------
+  const SUPER_ADMIN_EMAILS = new Set([
+    'saifkhokhar657@gmail.com',
+    'pardaislive@gmail.com',
+  ]);
+  const uploadBaseDir = (process.env.UPLOAD_STORAGE_DIR || '').trim()
+    ? path.resolve(process.env.UPLOAD_STORAGE_DIR!.trim())
+    : path.resolve(process.cwd(), 'uploads');
+  const GIFT_MEDIA_DIR = path.resolve(uploadBaseDir, 'gifts');
+  try {
+    fs.mkdirSync(GIFT_MEDIA_DIR, { recursive: true });
+  } catch {
+    // Directory creation retried on upload if needed
+  }
+  const GIFT_EXT_TO_MIME: Record<string, string> = {
+    webm: 'video/webm',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    png: 'image/png',
+    svga: 'application/x-svga',
+  };
+  const SAFE_GIFT_FILE_REGEX = /^[a-zA-Z0-9_-]{8,96}\.(webm|mp4|mov|webp|gif|png|svga)$/;
+
+  app.post(
+    '/api/gifts/media',
+    requireFirebaseAuth,
+    express.raw({
+      type: Object.keys(ALLOWED_MIME_TO_EXT),
+      limit: '26mb',
+    }),
+    async (req: AuthedRequest, res: Response) => {
+      const email = (req.authEmail || '').trim().toLowerCase();
+      if (!SUPER_ADMIN_EMAILS.has(email)) {
+        res.status(403).json({ error: 'Only Super Admins can upload gift media.' });
+        return;
+      }
+
+      const contentType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const ext = ALLOWED_MIME_TO_EXT[contentType];
+      if (!ext || !GIFT_EXT_TO_MIME[ext]) {
+        res.status(400).json({ error: 'Unsupported gift media format.' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty gift media file.' });
+        return;
+      }
+      if (req.body.length > 25 * 1024 * 1024) {
+        res.status(413).json({ error: 'Gift animation exceeds 25MB limit.' });
+        return;
+      }
+
+      try {
+        fs.mkdirSync(GIFT_MEDIA_DIR, { recursive: true });
+        const fileName = `gift_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+        const filePath = path.join(GIFT_MEDIA_DIR, fileName);
+        await fs.promises.writeFile(filePath, req.body);
+        res.json({
+          uploaded: true,
+          fileName,
+          publicUrl: `/api/gifts/media/${fileName}`,
+        });
+      } catch (error) {
+        console.error('Server gift media save error:', error);
+        res.status(500).json({ error: 'Failed to store gift animation on server.' });
+      }
+    }
+  );
+
+  app.get('/api/gifts/media/:fileName', (req: Request, res: Response) => {
+    const fileName = String(req.params.fileName || '');
+    if (!SAFE_GIFT_FILE_REGEX.test(fileName)) {
+      res.status(400).json({ error: 'Invalid gift media filename.' });
+      return;
+    }
+    const filePath = path.join(GIFT_MEDIA_DIR, fileName);
+    if (!fs.existsSync(filePath)) {
+      res.status(404).json({ error: 'Gift media not found.' });
+      return;
+    }
+
+    const ext = fileName.split('.').pop()?.toLowerCase() || '';
+    const mime = GIFT_EXT_TO_MIME[ext] || 'application/octet-stream';
+    const stat = fs.statSync(filePath);
+    const totalSize = stat.size;
+    const range = req.headers.range;
+
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+    if (range) {
+      const parts = range.replace(/bytes=/, '').split('-');
+      const start = Math.max(0, parseInt(parts[0], 10) || 0);
+      const end = parts[1] ? Math.min(totalSize - 1, parseInt(parts[1], 10)) : totalSize - 1;
+      if (start >= totalSize || end < start) {
+        res.status(416).setHeader('Content-Range', `bytes */${totalSize}`).end();
+        return;
+      }
+      const chunkSize = end - start + 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(chunkSize));
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(totalSize));
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  // -------------------------------------------------------------------------
+  // Cloudflare Realtime SFU (Calls) & TURN ICE Routes
+  // -------------------------------------------------------------------------
+  app.get('/api/sfu/ice-servers', requireFirebaseAuth, async (_req: AuthedRequest, res: Response) => {
+    const fallbackIceServers = [{ urls: ['stun:stun.cloudflare.com:3478'] }];
+
+    if (!isTurnConfigured) {
+      res.json({ iceServers: fallbackIceServers });
+      return;
+    }
+
+    try {
+      const turnRes = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(
+          CF_TURN_KEY_ID
+        )}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${CF_TURN_API_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 86400 }),
+        }
+      );
+      if (!turnRes.ok) {
+        res.json({ iceServers: fallbackIceServers });
+        return;
+      }
+      const data = (await turnRes.json()) as { iceServers?: unknown };
+      const list = Array.isArray(data.iceServers)
+        ? data.iceServers
+        : data.iceServers
+        ? [data.iceServers]
+        : fallbackIceServers;
+      res.json({ iceServers: list });
+    } catch {
+      res.json({ iceServers: fallbackIceServers });
+    }
+  });
+
+  app.post('/api/sfu/sessions/new', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    if (!isSfuConfigured) {
+      res.status(503).json({
+        configured: false,
+        error: 'Cloudflare SFU is not configured yet. Add CF_SFU_APP_ID and CF_SFU_API_TOKEN in Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as { sessionDescription?: unknown };
+    const sessionDescription = sanitizeSdpBody(body.sessionDescription);
+    const payload = sessionDescription ? { sessionDescription } : undefined;
+
+    try {
+      const result = await proxyCloudflareSfu('POST', '/sessions/new', payload);
+      res.status(result.status).json(result.data);
+    } catch (error) {
+      console.error('CF SFU sessions/new error:', error);
+      res.status(502).json({ error: 'Unable to reach Cloudflare SFU service.' });
+    }
+  });
+
+  app.post(
+    '/api/sfu/sessions/:sessionId/tracks/new',
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res: Response) => {
+      if (!isSfuConfigured) {
+        res.status(503).json({ configured: false, error: 'Cloudflare SFU not configured.' });
+        return;
+      }
+      const sessionId = String(req.params.sessionId || '');
+      if (!SESSION_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ error: 'Invalid SFU session ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        sessionDescription?: unknown;
+        tracks?: unknown;
+      };
+      const tracks = sanitizeTrackDescriptors(body.tracks);
+      if (!tracks) {
+        res.status(400).json({ error: 'Valid track descriptors are required.' });
+        return;
+      }
+      const sessionDescription = sanitizeSdpBody(body.sessionDescription);
+      const payload = sessionDescription ? { sessionDescription, tracks } : { tracks };
+
+      try {
+        const result = await proxyCloudflareSfu(
+          'POST',
+          `/sessions/${encodeURIComponent(sessionId)}/tracks/new`,
+          payload
+        );
+        res.status(result.status).json(result.data);
+      } catch (error) {
+        console.error('CF SFU tracks/new error:', error);
+        res.status(502).json({ error: 'Unable to publish or subscribe SFU tracks.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sfu/sessions/:sessionId/renegotiate',
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res: Response) => {
+      if (!isSfuConfigured) {
+        res.status(503).json({ configured: false, error: 'Cloudflare SFU not configured.' });
+        return;
+      }
+      const sessionId = String(req.params.sessionId || '');
+      if (!SESSION_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ error: 'Invalid SFU session ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as { sessionDescription?: unknown };
+      const sessionDescription = sanitizeSdpBody(body.sessionDescription);
+      if (!sessionDescription) {
+        res.status(400).json({ error: 'Valid SDP sessionDescription is required.' });
+        return;
+      }
+
+      try {
+        const result = await proxyCloudflareSfu(
+          'PUT',
+          `/sessions/${encodeURIComponent(sessionId)}/renegotiate`,
+          { sessionDescription }
+        );
+        res.status(result.status).json(result.data);
+      } catch (error) {
+        console.error('CF SFU renegotiate error:', error);
+        res.status(502).json({ error: 'SFU renegotiation failed.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sfu/sessions/:sessionId/tracks/close',
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res: Response) => {
+      if (!isSfuConfigured) {
+        res.status(503).json({ configured: false, error: 'Cloudflare SFU not configured.' });
+        return;
+      }
+      const sessionId = String(req.params.sessionId || '');
+      if (!SESSION_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ error: 'Invalid SFU session ID.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        tracks?: unknown;
+        sessionDescription?: unknown;
+        force?: unknown;
+      };
+      const rawTracks = Array.isArray(body.tracks) ? body.tracks : [];
+      const tracks = rawTracks
+        .filter((t): t is { mid: string } => Boolean(t && typeof (t as { mid?: unknown }).mid === 'string'))
+        .slice(0, 32)
+        .map((t) => ({ mid: t.mid.slice(0, 32) }));
+
+      if (tracks.length === 0) {
+        res.status(400).json({ error: 'At least one track mid is required.' });
+        return;
+      }
+
+      const sessionDescription = sanitizeSdpBody(body.sessionDescription);
+      const payload: Record<string, unknown> = {
+        tracks,
+        force: Boolean(body.force),
+      };
+      if (sessionDescription) payload.sessionDescription = sessionDescription;
+
+      try {
+        const result = await proxyCloudflareSfu(
+          'PUT',
+          `/sessions/${encodeURIComponent(sessionId)}/tracks/close`,
+          payload
+        );
+        res.status(result.status).json(result.data);
+      } catch (error) {
+        console.error('CF SFU tracks/close error:', error);
+        res.status(502).json({ error: 'Failed to close SFU track.' });
+      }
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Account Deletion 15-Day Email Recovery Verification Code Endpoint
+  // -------------------------------------------------------------------------
+  app.post(
+    '/api/account/send-recovery-code',
+    requireFirebaseAuth,
+    async (req: AuthedRequest, res: Response) => {
+      const email = (req.authEmail || '').trim();
+      if (!email) {
+        res.status(400).json({ error: 'No verified email address is attached to this account.' });
+        return;
+      }
+
+      const code = String(crypto.randomInt(100000, 1000000));
+      const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+      const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+      const emailFrom = (process.env.EMAIL_FROM || 'Angel Live <onboarding@resend.dev>').trim();
+
+      if (resendApiKey) {
+        try {
+          const emailResp = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: emailFrom,
+              to: [email],
+              subject: 'Angel Live Account Recovery Verification Code',
+              html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">Angel Live Account Recovery</h2><p>Use this 6-digit verification code within 15 minutes to cancel scheduled deletion and reactivate your account:</p><div style="font-size:32px;font-weight:800;letter-spacing:8px;color:#F5C451;background:#1F1638;padding:16px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">If you did not request this code, you can safely ignore this email.</p></div>`,
+            }),
+          });
+          if (emailResp.ok) {
+            res.json({
+              sent: true,
+              deliveryMode: 'email',
+              email,
+              codeHash,
+              expiresAt,
+            });
+            return;
+          }
+        } catch (err) {
+          console.error('Resend recovery email error:', err);
+        }
+      }
+
+      // Preview / unconfigured-email fallback so the 6-digit code recovery flow works end-to-end
+      res.json({
+        sent: true,
+        deliveryMode: 'preview',
+        email,
+        codeHash,
+        expiresAt,
+        previewCode: code,
+      });
+    }
+  );
+
+  // -------------------------------------------------------------------------
+  // Vite Dev Middleware or Static Production Bundle
+  // -------------------------------------------------------------------------
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+      },
+      appType: 'spa',
+    });
+
+    // HMR/WebSockets are disabled in middleware dev preview; serve a full-featured
+    // /@vite/client shim (CSS injection + no-op HMR context) without opening a WebSocket.
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(`
+const sheetsMap = new Map();
+const linkSheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+  document.querySelectorAll('link[rel="stylesheet"][data-vite-dev-id]').forEach((el) => {
+    linkSheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  if (linkSheetsMap.has(id)) return;
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  if (linkSheetsMap.has(id)) {
+    document.querySelectorAll(\`link[rel="stylesheet"][data-vite-dev-id="\${CSS.escape(id)}"]\`).forEach((el) => el.remove());
+    linkSheetsMap.delete(id);
+  }
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const data = {};
+  return {
+    data,
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== "." && url[0] !== "/")) return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
+    if (fs.existsSync(distIndexPath)) {
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('.webmanifest')) {
+              res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-cache');
+            } else if (filePath.endsWith('sw.js')) {
+              res.setHeader('Service-Worker-Allowed', '/');
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
+      app.get('*', (req, res) => {
+        if (req.path.startsWith('/api/')) {
+          res.status(404).json({ error: 'API route not found.' });
+          return;
+        }
+        res.sendFile(distIndexPath);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({ status: 'ok', service: 'angel-live-backend' });
+      });
+    }
+  }
+
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Angel Live server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`Received ${signal}, shutting down Angel Live server cleanly...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+}
+
+void startServer();

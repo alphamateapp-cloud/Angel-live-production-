@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Angel Live</string>
+    <string name="title_activity_main">Angel Live</string>
+    <string name="package_name">com.angellive.app</string>
+    <string name="custom_url_scheme">com.angellive.app</string>
+</resources>

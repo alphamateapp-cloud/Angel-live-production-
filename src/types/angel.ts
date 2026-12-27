@@ -1,0 +1,490 @@
+export type AppTab = 'home' | 'party' | 'live' | 'store' | 'chat' | 'profile';
+
+export type RoomType = 'solo' | 'pk' | 'party';
+
+export interface PublicProfile {
+  uid: string;
+  displayName: string;
+  username: string;
+  angelId: string;
+  avatarUrl: string;
+  coverPhotoUrl?: string;
+  bio: string;
+  age?: number;
+  country: string;
+  visibility: 'public';
+  onboardingCompleted: boolean;
+  termsAccepted: boolean;
+  level: number;
+  xp: number;
+  vipLevel: number;
+  superVipLevel?: number;
+  blueTick?: boolean;
+  blueTickRevoked?: boolean;
+  activeFrameId: string;
+  activeTagId: string;
+  badges: string[];
+  agencyId: string;
+  agencyName: string;
+  cpPartnerId: string;
+  cpPartnerName: string;
+  cpPartnerAvatar: string;
+  cpLevel: number;
+  cpBondType?: 'couple' | 'bestie' | '';
+  cpBondId?: string;
+  cpMessagesCount?: number;
+  followersCount: number;
+  followingCount: number;
+  charmPoints: number;
+  followingIds: string[];
+  blockedIds: string[];
+  accountStatus?: 'active' | 'suspended' | 'banned' | 'deactivated' | 'deleted';
+  statusReason?: string;
+  suspendedUntil?: string;
+  deletionScheduledFor?: string;
+  walletFrozen?: boolean;
+  kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
+  deviceId?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PrivateUser {
+  uid: string;
+  email: string;
+  phoneNumber?: string;
+  coins: number;
+  diamonds: number;
+  ownedFrames: string[];
+  ownedTags: string[];
+  ownedGifts: string[];
+  claimedAchievements: string[];
+  likedReelIds: string[];
+  savedReelIds: string[];
+  savedSounds: string[];
+  walletFrozen?: boolean;
+  deviceId?: string;
+  deletionStatus?: 'none' | 'pending_deletion' | 'permanently_deleted';
+  deletionRequestedAt?: string;
+  deletionScheduledFor?: string;
+  recoveryCodeHash?: string;
+  recoveryCodeExpiresAt?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CpRequest {
+  id: string;
+  fromUid: string;
+  fromName: string;
+  fromAvatar: string;
+  toUid: string;
+  toName: string;
+  toAvatar: string;
+  bondType: 'couple' | 'bestie';
+  status: 'pending' | 'accepted' | 'rejected' | 'cancelled' | 'broken';
+  messagesCount: number;
+  cpLevel: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface Agency {
+  id: string;
+  name: string;
+  tagline: string;
+  ownerId: string;
+  ownerName: string;
+  bannerUrl: string;
+  visibility: 'public';
+  membersCount: number;
+  monthlyCharm: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface RoomSeat {
+  seatIndex: number;
+  uid: string;
+  displayName: string;
+  avatarUrl: string;
+  vipLevel: number;
+  isMuted: boolean;
+  giftsReceived?: number;
+}
+
+export interface RoomContributor {
+  uid: string;
+  displayName: string;
+  avatarUrl: string;
+  totalCoins: number;
+}
+
+export interface RoomSeatInvite {
+  uid: string;
+  displayName: string;
+  avatarUrl?: string;
+  seatIndex: number; // 0 = next open guest seat, 1 = VIP seat, 2..16 = specific guest seat
+  invitedAt: string;
+}
+
+export interface LiveRoom {
+  id: string;
+  title: string;
+  type: RoomType;
+  hostId: string;
+  hostName: string;
+  hostAvatar: string;
+  hostLevel: number;
+  coverUrl: string;
+  agencyName: string;
+  status: 'live' | 'ended';
+  viewerCount: number;
+  pkChallengerId: string;
+  pkChallengerName: string;
+  pkChallengerAvatar: string;
+  pkHostScore: number;
+  pkChallengerScore: number;
+  seats: RoomSeat[];
+  seatCapacity?: 8 | 16;
+  contributors?: RoomContributor[];
+  vipSeatAssigneeUid?: string;
+  vipSeatAssigneeName?: string;
+  seatInvites?: RoomSeatInvite[];
+  kickedUids?: string[];
+  blockedUids?: string[];
+  seatsLocked?: boolean;
+  chatLocked?: boolean;
+  roomNotice?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface RoomMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  senderName: string;
+  senderVip: number;
+  senderSuperVip?: number;
+  senderLevel?: number;
+  senderAvatar?: string;
+  senderBlueTick?: boolean;
+  entryType?: '' | 'normal' | 'vip' | 'svip' | 'left';
+  edited?: boolean;
+  text: string;
+  giftId: string;
+  giftName: string;
+  createdAt?: unknown;
+}
+
+export interface RoomSfuTrack {
+  id: string;
+  roomId: string;
+  uid: string;
+  displayName: string;
+  sfuSessionId: string;
+  audioTrackName: string;
+  videoTrackName: string;
+  isMuted: boolean;
+  updatedAt?: unknown;
+}
+
+export interface RoomViewer {
+  id: string;
+  roomId: string;
+  uid: string;
+  displayName: string;
+  username: string;
+  avatarUrl: string;
+  level: number;
+  vipLevel: number;
+  superVipLevel: number;
+  blueTick: boolean;
+  updatedAt?: unknown;
+}
+
+export interface Reel {
+  id: string;
+  authorId: string;
+  authorName: string;
+  authorAvatar: string;
+  authorVip: number;
+  visibility: 'public' | 'private';
+  caption: string;
+  tags: string[];
+  musicTitle: string;
+  mediaUrl: string;
+  mediaType: 'video' | 'image';
+  likesCount: number;
+  commentsCount: number;
+  savesCount: number;
+  sharesCount: number;
+  giftsValue: number;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ReelComment {
+  id: string;
+  reelId: string;
+  authorId: string;
+  authorName: string;
+  authorAvatar: string;
+  text: string;
+  createdAt?: unknown;
+}
+
+export interface ReelReport {
+  id: string;
+  reelId: string;
+  reporterId: string;
+  reason: string;
+  details: string;
+  createdAt?: unknown;
+}
+
+export interface ChatThread {
+  id: string;
+  type: 'direct' | 'group';
+  title: string;
+  avatarUrl: string;
+  creatorId: string;
+  participantIds: string[];
+  participantNames: string[];
+  adminIds: string[];
+  kickedIds: string[];
+  lastMessageText: string;
+  lastMessageAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface ChatMessage {
+  id: string;
+  chatId: string;
+  senderId: string;
+  senderName: string;
+  senderAvatar: string;
+  type: 'text' | 'voice' | 'photo' | 'link' | 'system';
+  text: string;
+  mediaUrl: string;
+  voiceDuration: number;
+  linkUrl: string;
+  replyToId: string;
+  replyToSender: string;
+  replyToText: string;
+  mentions: string[];
+  edited: boolean;
+  deleted: boolean;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface StoreFrameItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  price: number;
+  vipRequired: number;
+  gradient: string;
+  accentColor: string;
+  featherColor: string;
+}
+
+export type StreamEngineType = 'webrtc' | 'cloudflare_sfu';
+
+export type GiftAnimationFormat =
+  | 'none'
+  | 'webm'
+  | 'mp4'
+  | 'mov'
+  | 'webp'
+  | 'svga'
+  | 'gif'
+  | 'png';
+
+export type GiftDisplayMode = 'half_screen' | 'full_screen';
+export type GiftLayerMode = 'above_seats' | 'behind_seats';
+export type GiftBlendMode = 'normal' | 'screen';
+
+export interface StoreGiftItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  price: number;
+  charmValue: number;
+  category: 'romantic' | 'royal' | 'pk' | 'celestial';
+  accentGradient: string;
+  symbol: 'feather' | 'crown' | 'rose' | 'castle' | 'wings' | 'diamond';
+  thumbnailUrl?: string;
+  animationUrl?: string;
+  animationFormat?: GiftAnimationFormat;
+  animationDurationSec?: number;
+  opacity?: number;
+  edgeBlurPx?: number;
+  displayMode?: GiftDisplayMode;
+  layerMode?: GiftLayerMode;
+  blendMode?: GiftBlendMode;
+  partyHeightPercent?: number;
+  liveHeightPercent?: number;
+}
+
+export interface StoreTagItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  price: number;
+  gradient: string;
+  textColor: string;
+}
+
+export interface StoreAchievementItem {
+  id: string;
+  title: string;
+  description: string;
+  rewardCoins: number;
+  badgeLabel: string;
+  targetCount: number;
+  metricKey: 'level' | 'following' | 'reels' | 'gifts' | 'cp' | 'agency';
+}
+
+export interface WalletCoinPackage {
+  id: string;
+  coins: number;
+  pricePkr: number;
+  badge?: string;
+}
+
+export interface GiftEarning {
+  id: string;
+  senderId: string;
+  recipientId: string;
+  giftId: string;
+  giftName: string;
+  grossCoins: number;
+  hostShareDiamonds: number;
+  appCutCoins: number;
+  sourceType: 'room' | 'reel';
+  sourceId: string;
+  claimed: boolean;
+  createdAt?: unknown;
+}
+
+export type WithdrawalMethod = 'easypaisa' | 'jazzcash' | 'bank';
+
+export interface WithdrawalRequest {
+  id: string;
+  uid: string;
+  displayName?: string;
+  angelId?: string;
+  method: WithdrawalMethod;
+  diamonds: number;
+  amountPkr: number;
+  accountTitle: string;
+  accountNumber: string;
+  bankName: string;
+  status: 'pending' | 'approved' | 'rejected';
+  adminNote?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type KycDocumentType = 'cnic' | 'passport' | 'driving_license';
+
+export interface KycRequest {
+  id: string;
+  uid: string;
+  displayName: string;
+  angelId: string;
+  email: string;
+  fullName: string;
+  documentType: KycDocumentType;
+  documentNumber: string;
+  country: string;
+  idDocNote: string;
+  status: 'pending' | 'verified' | 'rejected';
+  rejectionReason: string;
+  reviewedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface BannedDevice {
+  id: string;
+  deviceId: string;
+  targetUid: string;
+  targetName: string;
+  reason: string;
+  bannedBy: string;
+  createdAt?: unknown;
+}
+
+export interface AdminStoreItemOverride {
+  id: string;
+  itemType: 'gift' | 'frame' | 'tag';
+  name: string;
+  subtitle: string;
+  price: number;
+  charmValue: number;
+  vipRequired: number;
+  category: 'romantic' | 'royal' | 'pk' | 'celestial';
+  symbol: 'feather' | 'crown' | 'rose' | 'castle' | 'wings' | 'diamond';
+  gradient: string;
+  enabled: boolean;
+  deleted?: boolean;
+  thumbnailUrl?: string;
+  animationUrl?: string;
+  animationFormat?: GiftAnimationFormat;
+  animationDurationSec?: number;
+  opacity?: number;
+  edgeBlurPx?: number;
+  displayMode?: GiftDisplayMode;
+  layerMode?: GiftLayerMode;
+  blendMode?: GiftBlendMode;
+  partyHeightPercent?: number;
+  liveHeightPercent?: number;
+  updatedAt?: unknown;
+}
+
+export interface ModerationReport {
+  id: string;
+  reelId: string;
+  reelCaption: string;
+  authorId: string;
+  authorName: string;
+  reporterId: string;
+  reporterName: string;
+  reason: string;
+  details: string;
+  status: 'open' | 'resolved' | 'dismissed';
+  createdAt?: unknown;
+}
+
+export interface AppSettings {
+  id: string;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  announcementBanner: string;
+  coinPricePkrPer100k: number;
+  hostGiftSharePercent: number;
+  minWithdrawalDiamonds: number;
+  requireKycForWithdrawal: boolean;
+  allowNewSignups: boolean;
+  allowLiveStreaming: boolean;
+  allowPartyRooms: boolean;
+  allowVideoUploads: boolean;
+  liveStreamEngine?: StreamEngineType;
+  partyStreamEngine?: StreamEngineType;
+  updatedBy: string;
+  updatedAt?: unknown;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  adminEmail: string;
+  action: string;
+  targetId: string;
+  details: string;
+  createdAt?: unknown;
+}
