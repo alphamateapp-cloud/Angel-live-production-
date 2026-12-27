@@ -5,7 +5,7 @@ WORKDIR /app
 
 # Install all dependencies (including build tools & tsx) with clean layer caching
 COPY package.json ./
-RUN npm install --no-audit --no-fund
+RUN npm install --legacy-peer-deps --no-audit --no-fund
 
 # Copy application source and build the Vite production bundle
 COPY . .
