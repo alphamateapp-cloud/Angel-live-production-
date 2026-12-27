@@ -6,9 +6,192 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
+import nodemailer from 'nodemailer';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+function cleanEnv(name: string): string {
+  return (process.env[name] || '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+}
+
+interface EmailDeliveryResult {
+  delivered: boolean;
+  provider?: 'smtp' | 'resend';
+  mode?: 'preview';
+  error?: string;
+}
+
+async function sendViaResend(params: {
+  apiKey: string;
+  from: string;
+  to: string;
+  subject: string;
+  html: string;
+}): Promise<{ ok: boolean; status: number; message: string }> {
+  const resp = await fetch('https://api.resend.com/emails', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      from: params.from,
+      to: [params.to],
+      subject: params.subject,
+      html: params.html,
+    }),
+  });
+  if (resp.ok) {
+    return { ok: true, status: resp.status, message: '' };
+  }
+  const raw = await resp.text().catch(() => '');
+  let parsedMsg = '';
+  try {
+    const obj = JSON.parse(raw) as { message?: unknown; error?: unknown };
+    if (typeof obj.message === 'string') parsedMsg = obj.message;
+    else if (typeof obj.error === 'string') parsedMsg = obj.error;
+  } catch {
+    parsedMsg = raw;
+  }
+  return {
+    ok: false,
+    status: resp.status,
+    message: parsedMsg.replace(/\s+/g, ' ').trim().slice(0, 240),
+  };
+}
+
+async function sendAppEmail(params: {
+  to: string;
+  subject: string;
+  html: string;
+}): Promise<EmailDeliveryResult> {
+  const smtpUser = cleanEnv('SMTP_USER');
+  const smtpPassRaw = cleanEnv('SMTP_PASS');
+  const smtpHost = cleanEnv('SMTP_HOST') || 'smtp.gmail.com';
+  const smtpPort = Number(cleanEnv('SMTP_PORT')) || 465;
+  const resendApiKey = cleanEnv('RESEND_API_KEY');
+  const configuredFrom = cleanEnv('EMAIL_FROM');
+
+  // 1. Prefer SMTP (Gmail App Password / Custom SMTP) when configured — works for ANY recipient email
+  if (smtpUser && smtpPassRaw) {
+    const smtpPass =
+      smtpHost.toLowerCase() === 'smtp.gmail.com'
+        ? smtpPassRaw.replace(/\s+/g, '')
+        : smtpPassRaw;
+    const smtpFrom =
+      configuredFrom && !configuredFrom.toLowerCase().includes('resend.dev')
+        ? configuredFrom
+        : `Angel Live <${smtpUser}>`;
+
+    try {
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: {
+          user: smtpUser,
+          pass: smtpPass,
+        },
+        connectionTimeout: 12000,
+        greetingTimeout: 10000,
+        socketTimeout: 15000,
+      });
+
+      await transporter.sendMail({
+        from: smtpFrom,
+        to: params.to,
+        subject: params.subject,
+        html: params.html,
+      });
+      return { delivered: true, provider: 'smtp' };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'SMTP delivery failed.';
+      console.error('SMTP email delivery error:', msg);
+      if (!resendApiKey) {
+        return {
+          delivered: false,
+          error: `SMTP email failed (${msg.slice(0, 140)}). For Gmail, enable 2-Step Verification and use a 16-character Google App Password in SMTP_PASS.`,
+        };
+      }
+      // Fall through to Resend if also configured
+    }
+  }
+
+  // 2. Resend API delivery
+  if (resendApiKey) {
+    const defaultFrom = 'Angel Live <onboarding@resend.dev>';
+    const primaryFrom = configuredFrom || defaultFrom;
+
+    try {
+      let result = await sendViaResend({
+        apiKey: resendApiKey,
+        from: primaryFrom,
+        to: params.to,
+        subject: params.subject,
+        html: params.html,
+      });
+
+      // If EMAIL_FROM used an unverified consumer domain (like @gmail.com), retry once with onboarding@resend.dev
+      if (
+        !result.ok &&
+        primaryFrom !== defaultFrom &&
+        (result.status === 403 || result.message.toLowerCase().includes('domain is not verified'))
+      ) {
+        result = await sendViaResend({
+          apiKey: resendApiKey,
+          from: defaultFrom,
+          to: params.to,
+          subject: params.subject,
+          html: params.html,
+        });
+      }
+
+      if (result.ok) {
+        return { delivered: true, provider: 'resend' };
+      }
+
+      console.error('Resend OTP delivery error:', result.status, result.message);
+      const lower = result.message.toLowerCase();
+      if (lower.includes('only send testing emails to your own email')) {
+        return {
+          delivered: false,
+          error:
+            'Resend free mode (onboarding@resend.dev) can only email your own Resend account address. To send OTPs to any user, add SMTP_USER + SMTP_PASS (Gmail App Password) in Railway Variables, or verify your own domain in Resend.',
+        };
+      }
+      if (result.status === 401 || lower.includes('api key is invalid')) {
+        return {
+          delivered: false,
+          error:
+            'Resend API key was rejected (401). Check RESEND_API_KEY in Railway Variables (no extra quotes/spaces) or switch to Gmail SMTP (SMTP_USER + SMTP_PASS).',
+        };
+      }
+      if (lower.includes('domain is not verified')) {
+        return {
+          delivered: false,
+          error:
+            'Your EMAIL_FROM domain is not verified in Resend. Verify that domain in Resend, or set SMTP_USER + SMTP_PASS (Gmail App Password) in Railway Variables.',
+        };
+      }
+      return {
+        delivered: false,
+        error: result.message
+          ? `Email provider error: ${result.message}`
+          : 'Could not deliver OTP email right now. Check your Railway email variables.',
+      };
+    } catch (err) {
+      console.error('Resend network error:', err);
+      return { delivered: false, error: 'Unable to reach email service. Please try again.' };
+    }
+  }
+
+  // 3. Neither SMTP nor Resend is configured -> explicit preview mode
+  return { delivered: false, mode: 'preview' };
+}
 
 // Load Firebase projectId from firebase-applet-config.json (or FIREBASE_PROJECT_ID env on Railway)
 let firebaseProjectId = (process.env.FIREBASE_PROJECT_ID || '').trim();
@@ -271,9 +454,16 @@ async function startServer() {
 
   // Railway Healthcheck Endpoint (unauthenticated, zero secrets exposed)
   app.get('/api/health', (_req: Request, res: Response) => {
+    const emailProvider =
+      cleanEnv('SMTP_USER') && cleanEnv('SMTP_PASS')
+        ? 'smtp'
+        : cleanEnv('RESEND_API_KEY')
+        ? 'resend'
+        : 'none';
     res.status(200).json({
       status: 'ok',
       service: 'angel-live-backend',
+      emailProvider,
       timestamp: new Date().toISOString(),
     });
   });
@@ -736,37 +926,29 @@ async function startServer() {
       const codeHash = crypto.createHash('sha256').update(code).digest('hex');
       const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-      const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-      const emailFrom = (process.env.EMAIL_FROM || 'Angel Live <onboarding@resend.dev>').trim();
+      const html = `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">Angel Live Account Recovery</h2><p>Use this 6-digit verification code within 15 minutes to cancel scheduled deletion and reactivate your account:</p><div style="font-size:32px;font-weight:800;letter-spacing:8px;color:#F5C451;background:#1F1638;padding:16px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">If you did not request this code, you can safely ignore this email.</p></div>`;
+      const delivery = await sendAppEmail({
+        to: email,
+        subject: 'Angel Live Account Recovery Verification Code',
+        html,
+      });
 
-      if (resendApiKey) {
-        try {
-          const emailResp = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${resendApiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: emailFrom,
-              to: [email],
-              subject: 'Angel Live Account Recovery Verification Code',
-              html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">Angel Live Account Recovery</h2><p>Use this 6-digit verification code within 15 minutes to cancel scheduled deletion and reactivate your account:</p><div style="font-size:32px;font-weight:800;letter-spacing:8px;color:#F5C451;background:#1F1638;padding:16px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">If you did not request this code, you can safely ignore this email.</p></div>`,
-            }),
-          });
-          if (emailResp.ok) {
-            res.json({
-              sent: true,
-              deliveryMode: 'email',
-              email,
-              codeHash,
-              expiresAt,
-            });
-            return;
-          }
-        } catch (err) {
-          console.error('Resend recovery email error:', err);
-        }
+      if (delivery.delivered) {
+        res.json({
+          sent: true,
+          deliveryMode: 'email',
+          email,
+          codeHash,
+          expiresAt,
+        });
+        return;
+      }
+
+      if (delivery.mode !== 'preview') {
+        res.status(502).json({
+          error: delivery.error || 'Could not deliver recovery code email right now.',
+        });
+        return;
       }
 
       // Preview / unconfigured-email fallback so the 6-digit code recovery flow works end-to-end
@@ -878,9 +1060,6 @@ async function startServer() {
     const codeHmac = computeOtpHmac(rawEmail, purpose, code);
     const expiresAt = now + OTP_TTL_MS;
 
-    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-    const emailFrom = (process.env.EMAIL_FROM || 'Angel Live <onboarding@resend.dev>').trim();
-
     const subject =
       purpose === 'signup'
         ? 'Angel Live — Your Email Verification OTP'
@@ -891,61 +1070,21 @@ async function startServer() {
       purpose === 'signup'
         ? 'Enter this 6-digit verification code in Angel Live to verify your email and finish setting up your account:'
         : 'Enter this 6-digit verification code in Angel Live to confirm your identity and reset your password:';
+    const html = `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">${heading}</h2><p style="font-size:14px;color:#E4DDF5">${subtext}</p><div style="font-size:34px;font-weight:800;letter-spacing:10px;color:#F5C451;background:#1F1638;padding:18px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`;
 
-    if (resendApiKey) {
-      try {
-        const emailResp = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: emailFrom,
-            to: [rawEmail],
-            subject,
-            html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">${heading}</h2><p style="font-size:14px;color:#E4DDF5">${subtext}</p><div style="font-size:34px;font-weight:800;letter-spacing:10px;color:#F5C451;background:#1F1638;padding:18px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`,
-          }),
-        });
+    const delivery = await sendAppEmail({
+      to: rawEmail,
+      subject,
+      html,
+    });
 
-        if (!emailResp.ok) {
-          const errText = await emailResp.text().catch(() => '');
-          console.error('Resend OTP delivery error:', emailResp.status, errText);
-          res.status(502).json({
-            error:
-              'Could not deliver OTP email right now. Check RESEND_API_KEY and verified sender domain in Railway settings.',
-          });
-          return;
-        }
-
-        otpStore.set(storeKey, {
-          email: rawEmail,
-          purpose,
-          codeHmac,
-          expiresAt,
-          lastSentAt: now,
-          sentCount:
-            existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.sentCount + 1 : 1,
-          windowStart:
-            existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.windowStart : now,
-          attempts: 0,
-        });
-
-        res.json({
-          sent: true,
-          deliveryMode: 'email',
-          email: rawEmail,
-          expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
-        });
-        return;
-      } catch (err) {
-        console.error('Resend OTP network error:', err);
-        res.status(502).json({ error: 'Unable to reach email service. Please try again.' });
-        return;
-      }
+    if (!delivery.delivered && delivery.mode !== 'preview') {
+      res.status(502).json({
+        error: delivery.error || 'Could not deliver OTP email right now.',
+      });
+      return;
     }
 
-    // Preview fallback ONLY when RESEND_API_KEY is not configured yet
     otpStore.set(storeKey, {
       email: rawEmail,
       purpose,
@@ -959,6 +1098,17 @@ async function startServer() {
       attempts: 0,
     });
 
+    if (delivery.delivered) {
+      res.json({
+        sent: true,
+        deliveryMode: 'email',
+        email: rawEmail,
+        expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      });
+      return;
+    }
+
+    // Preview fallback ONLY when neither SMTP nor Resend is configured yet
     res.json({
       sent: true,
       deliveryMode: 'preview',
