@@ -782,6 +782,262 @@ async function startServer() {
   );
 
   // -------------------------------------------------------------------------
+  // Email OTP Verification Routes (Signup & Forgot Password)
+  // -------------------------------------------------------------------------
+  const OTP_SIGNING_KEY =
+    (process.env.OTP_SIGNING_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+  const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+  const OTP_RESEND_COOLDOWN_MS = 30 * 1000; // 30 seconds
+  const OTP_MAX_ATTEMPTS = 5;
+  const OTP_MAX_ENTRIES = 5000;
+
+  interface OtpEntry {
+    email: string;
+    purpose: 'signup' | 'reset';
+    codeHmac: string;
+    expiresAt: number;
+    lastSentAt: number;
+    sentCount: number;
+    windowStart: number;
+    attempts: number;
+  }
+
+  const otpStore = new Map<string, OtpEntry>();
+  const otpIpRateMap = new Map<string, { count: number; windowStart: number }>();
+
+  const computeOtpHmac = (email: string, purpose: 'signup' | 'reset', code: string): string =>
+    crypto
+      .createHmac('sha256', OTP_SIGNING_KEY)
+      .update(`${purpose}:${email}:${code}`)
+      .digest('hex');
+
+  const pruneOtpMaps = (now: number) => {
+    if (otpStore.size > OTP_MAX_ENTRIES) {
+      for (const [k, v] of otpStore.entries()) {
+        if (v.expiresAt <= now) otpStore.delete(k);
+      }
+    }
+    if (otpIpRateMap.size > OTP_MAX_ENTRIES) {
+      for (const [k, v] of otpIpRateMap.entries()) {
+        if (now - v.windowStart > 10 * 60 * 1000) otpIpRateMap.delete(k);
+      }
+    }
+  };
+
+  app.post('/api/auth/send-otp', async (req: Request, res: Response) => {
+    const body = (req.body || {}) as { email?: unknown; purpose?: unknown };
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const purpose = body.purpose === 'reset' ? 'reset' : body.purpose === 'signup' ? 'signup' : null;
+
+    if (!rawEmail || rawEmail.length > 160 || !EMAIL_REGEX.test(rawEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (!purpose) {
+      res.status(400).json({ error: 'Invalid OTP verification purpose.' });
+      return;
+    }
+
+    const now = Date.now();
+    pruneOtpMaps(now);
+
+    // Per-IP rate limit (max 15 OTP sends per 10 minutes)
+    const clientIp = req.ip || 'unknown';
+    const ipState = otpIpRateMap.get(clientIp);
+    if (ipState && now - ipState.windowStart < 10 * 60 * 1000) {
+      if (ipState.count >= 15) {
+        res.status(429).json({ error: 'Too many OTP requests. Please wait a few minutes and try again.' });
+        return;
+      }
+      ipState.count += 1;
+    } else {
+      otpIpRateMap.set(clientIp, { count: 1, windowStart: now });
+    }
+
+    // Per-email cooldown & 15-min window cap
+    const storeKey = `${purpose}:${rawEmail}`;
+    const existing = otpStore.get(storeKey);
+    if (existing) {
+      const waitMs = OTP_RESEND_COOLDOWN_MS - (now - existing.lastSentAt);
+      if (waitMs > 0) {
+        res.status(429).json({
+          error: `Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting a new OTP.`,
+        });
+        return;
+      }
+      if (now - existing.windowStart < 15 * 60 * 1000 && existing.sentCount >= 5) {
+        res.status(429).json({
+          error: 'Too many OTP codes sent to this email. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
+    }
+
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHmac = computeOtpHmac(rawEmail, purpose, code);
+    const expiresAt = now + OTP_TTL_MS;
+
+    const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+    const emailFrom = (process.env.EMAIL_FROM || 'Angel Live <onboarding@resend.dev>').trim();
+
+    const subject =
+      purpose === 'signup'
+        ? 'Angel Live — Your Email Verification OTP'
+        : 'Angel Live — Password Reset Verification OTP';
+    const heading =
+      purpose === 'signup' ? 'Verify Your Email Address' : 'Password Reset Verification';
+    const subtext =
+      purpose === 'signup'
+        ? 'Enter this 6-digit verification code in Angel Live to verify your email and finish setting up your account:'
+        : 'Enter this 6-digit verification code in Angel Live to confirm your identity and reset your password:';
+
+    if (resendApiKey) {
+      try {
+        const emailResp = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: emailFrom,
+            to: [rawEmail],
+            subject,
+            html: `<div style="font-family:sans-serif;max-width:480px;margin:0 auto;padding:24px;background:#130D24;color:#ffffff;border-radius:16px"><h2 style="color:#F5C451;margin-top:0">${heading}</h2><p style="font-size:14px;color:#E4DDF5">${subtext}</p><div style="font-size:34px;font-weight:800;letter-spacing:10px;color:#F5C451;background:#1F1638;padding:18px;text-align:center;border-radius:12px;margin:20px 0">${code}</div><p style="font-size:12px;color:#A89EC2">This code expires in 10 minutes. If you did not request it, you can ignore this email.</p></div>`,
+          }),
+        });
+
+        if (!emailResp.ok) {
+          const errText = await emailResp.text().catch(() => '');
+          console.error('Resend OTP delivery error:', emailResp.status, errText);
+          res.status(502).json({
+            error:
+              'Could not deliver OTP email right now. Check RESEND_API_KEY and verified sender domain in Railway settings.',
+          });
+          return;
+        }
+
+        otpStore.set(storeKey, {
+          email: rawEmail,
+          purpose,
+          codeHmac,
+          expiresAt,
+          lastSentAt: now,
+          sentCount:
+            existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.sentCount + 1 : 1,
+          windowStart:
+            existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.windowStart : now,
+          attempts: 0,
+        });
+
+        res.json({
+          sent: true,
+          deliveryMode: 'email',
+          email: rawEmail,
+          expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+        });
+        return;
+      } catch (err) {
+        console.error('Resend OTP network error:', err);
+        res.status(502).json({ error: 'Unable to reach email service. Please try again.' });
+        return;
+      }
+    }
+
+    // Preview fallback ONLY when RESEND_API_KEY is not configured yet
+    otpStore.set(storeKey, {
+      email: rawEmail,
+      purpose,
+      codeHmac,
+      expiresAt,
+      lastSentAt: now,
+      sentCount:
+        existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.sentCount + 1 : 1,
+      windowStart:
+        existing && now - existing.windowStart < 15 * 60 * 1000 ? existing.windowStart : now,
+      attempts: 0,
+    });
+
+    res.json({
+      sent: true,
+      deliveryMode: 'preview',
+      email: rawEmail,
+      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+      previewCode: code,
+    });
+  });
+
+  app.post('/api/auth/verify-otp', (req: Request, res: Response) => {
+    const body = (req.body || {}) as { email?: unknown; code?: unknown; purpose?: unknown };
+    const rawEmail = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
+    const purpose = body.purpose === 'reset' ? 'reset' : body.purpose === 'signup' ? 'signup' : null;
+
+    if (!rawEmail || !EMAIL_REGEX.test(rawEmail) || !purpose) {
+      res.status(400).json({ error: 'Invalid verification request.' });
+      return;
+    }
+    if (!/^\d{6}$/.test(code)) {
+      res.status(400).json({ error: 'Please enter the 6-digit numeric OTP code.' });
+      return;
+    }
+
+    const storeKey = `${purpose}:${rawEmail}`;
+    const entry = otpStore.get(storeKey);
+    const now = Date.now();
+
+    if (!entry || entry.expiresAt <= now) {
+      otpStore.delete(storeKey);
+      res.status(400).json({ error: 'OTP expired or not found. Please request a new code.' });
+      return;
+    }
+
+    if (entry.attempts >= OTP_MAX_ATTEMPTS) {
+      otpStore.delete(storeKey);
+      res.status(429).json({ error: 'Too many incorrect attempts. Please request a new OTP.' });
+      return;
+    }
+
+    const candidateHmac = computeOtpHmac(rawEmail, purpose, code);
+    const expectedBuf = Buffer.from(entry.codeHmac, 'hex');
+    const actualBuf = Buffer.from(candidateHmac, 'hex');
+    const matched =
+      expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+    if (!matched) {
+      entry.attempts += 1;
+      const remaining = Math.max(0, OTP_MAX_ATTEMPTS - entry.attempts);
+      if (remaining === 0) {
+        otpStore.delete(storeKey);
+        res.status(429).json({ error: 'Too many incorrect attempts. Please request a new OTP.' });
+        return;
+      }
+      res.status(400).json({
+        error: `Incorrect OTP code. ${remaining} attempt${remaining === 1 ? '' : 's'} left.`,
+      });
+      return;
+    }
+
+    // Consume OTP on success (single-use)
+    otpStore.delete(storeKey);
+
+    const issuedAt = now;
+    const tokenPayload = `${purpose}:${rawEmail}:${issuedAt}`;
+    const signature = crypto
+      .createHmac('sha256', OTP_SIGNING_KEY)
+      .update(tokenPayload)
+      .digest('hex');
+
+    res.json({
+      verified: true,
+      email: rawEmail,
+      purpose,
+      verificationToken: `${issuedAt}.${signature}`,
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // Vite Dev Middleware or Static Production Bundle
   // -------------------------------------------------------------------------
   if (!IS_PROD) {

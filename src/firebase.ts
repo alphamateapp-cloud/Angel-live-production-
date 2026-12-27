@@ -1,5 +1,6 @@
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   deleteUser,
   EmailAuthProvider,
@@ -7,6 +8,7 @@ import {
   getRedirectResult,
   GoogleAuthProvider,
   linkWithCredential,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -97,7 +99,7 @@ export async function signInAccountIntoSlot(params: {
   if (params.mode === 'email_signup') {
     const cred = await createUserWithEmailAndPassword(
       slotAuth,
-      (params.email || '').trim(),
+      (params.email || '').trim().toLowerCase(),
       params.password || ''
     );
     if (params.displayName?.trim()) {
@@ -107,7 +109,7 @@ export async function signInAccountIntoSlot(params: {
   }
   const cred = await signInWithEmailAndPassword(
     slotAuth,
-    (params.email || '').trim(),
+    (params.email || '').trim().toLowerCase(),
     params.password || ''
   );
   return cred.user;
@@ -242,7 +244,7 @@ export async function signUpWithEmail(params: {
 }): Promise<User> {
   const cred = await createUserWithEmailAndPassword(
     auth,
-    params.email.trim(),
+    params.email.trim().toLowerCase(),
     params.password
   );
   if (params.displayName.trim()) {
@@ -252,8 +254,20 @@ export async function signUpWithEmail(params: {
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
-  const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
+  const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
   return cred.user;
+}
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  const normalized = email.trim().toLowerCase();
+  await sendPasswordResetEmail(auth, normalized);
+}
+
+export async function completePasswordResetWithCode(
+  oobCode: string,
+  newPassword: string
+): Promise<void> {
+  await confirmPasswordReset(auth, oobCode.trim(), newPassword);
 }
 
 export async function setOrUpdateAccountPassword(newPassword: string): Promise<void> {
@@ -281,7 +295,7 @@ export function formatAuthError(error: unknown): string {
     case 'auth/operation-not-allowed':
       return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password -> Enable).';
     case 'auth/email-already-in-use':
-      return 'This email is already registered. Please sign in instead.';
+      return 'This email already exists in Firebase Authentication (e.g. from Google Sign-In or an existing account). Sign in below or use Forgot Password to set a new password.';
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/weak-password':
@@ -289,7 +303,12 @@ export function formatAuthError(error: unknown): string {
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
-      return 'Invalid email or password. Please check your credentials and try again.';
+      return 'Invalid email or password. Please check your credentials or use Forgot Password.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a few minutes and try again.';
+    case 'auth/expired-action-code':
+    case 'auth/invalid-action-code':
+      return 'This password reset link has expired or was already used. Please request a new reset OTP.';
     case 'auth/requires-recent-login':
       return 'For security, please sign out and sign in again before changing your password.';
     case 'auth/popup-closed-by-user':
