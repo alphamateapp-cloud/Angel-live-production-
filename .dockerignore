@@ -1,0 +1,13 @@
+node_modules
+dist
+dev-dist
+android
+.git
+.github
+.aistudio
+uploads
+*.log
+.env
+.env.local
+.env.*.local
+bun.lock
