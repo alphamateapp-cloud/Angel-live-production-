@@ -13,10 +13,10 @@ import {
   Mail,
   ShieldCheck,
   User as UserIcon,
-  X,
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { ANGEL_LOGO_URL } from '../data/angelCatalog';
+import { type LegalPolicyId } from '../data/legalPolicies';
 import { apiUrl } from '../config/api';
 import {
   completePasswordResetWithCode,
@@ -24,6 +24,7 @@ import {
   requestPasswordReset,
   sanitizeUsername,
 } from '../firebase';
+import { LegalPolicyModal } from './LegalPolicyModal';
 
 type AuthStep =
   | 'choice'
@@ -65,7 +66,7 @@ export const AuthScreen: React.FC = () => {
 
   // Terms & feedback state
   const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [termsModalOpen, setTermsModalOpen] = useState(false);
+  const [legalModalPolicy, setLegalModalPolicy] = useState<LegalPolicyId | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [emailAlreadyExistsHint, setEmailAlreadyExistsHint] = useState(false);
   const [infoMsg, setInfoMsg] = useState('');
@@ -585,15 +586,31 @@ export const AuthScreen: React.FC = () => {
                 <Check className="w-3.5 h-3.5 stroke-[3]" />
               </button>
               <p className="text-xs text-[#B8AED1] leading-relaxed">
-                I agree to the{' '}
+                I am 18+ and agree to the{' '}
                 <button
                   type="button"
-                  onClick={() => setTermsModalOpen(true)}
+                  onClick={() => setLegalModalPolicy('terms')}
                   className="text-[#F5C451] font-semibold hover:underline cursor-pointer"
                 >
-                  Angel Live Terms &amp; Conditions
+                  Terms &amp; Conditions
+                </button>
+                ,{' '}
+                <button
+                  type="button"
+                  onClick={() => setLegalModalPolicy('privacy')}
+                  className="text-[#F5C451] font-semibold hover:underline cursor-pointer"
+                >
+                  Privacy Policy
                 </button>{' '}
-                and Community Guidelines.
+                and{' '}
+                <button
+                  type="button"
+                  onClick={() => setLegalModalPolicy('child-safety')}
+                  className="text-[#F5C451] font-semibold hover:underline cursor-pointer"
+                >
+                  Child Safety Standards
+                </button>
+                .
               </p>
             </div>
 
@@ -1089,66 +1106,52 @@ export const AuthScreen: React.FC = () => {
             </button>
           </form>
         )}
+        {/* Subtle Official Legal Links */}
+        <div className="pt-2 border-t border-white/8 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-[11px] text-[#9B8FC0]">
+          <button
+            type="button"
+            onClick={() => setLegalModalPolicy('privacy')}
+            className="hover:text-[#F5C451] transition cursor-pointer"
+          >
+            Privacy Policy
+          </button>
+          <span className="text-white/20">·</span>
+          <button
+            type="button"
+            onClick={() => setLegalModalPolicy('account-deletion')}
+            className="hover:text-[#F5C451] transition cursor-pointer"
+          >
+            Account Deletion
+          </button>
+          <span className="text-white/20">·</span>
+          <button
+            type="button"
+            onClick={() => setLegalModalPolicy('child-safety')}
+            className="hover:text-[#F5C451] transition cursor-pointer"
+          >
+            Child Safety
+          </button>
+          <span className="text-white/20">·</span>
+          <button
+            type="button"
+            onClick={() => setLegalModalPolicy('terms')}
+            className="hover:text-[#F5C451] transition cursor-pointer"
+          >
+            Terms
+          </button>
+        </div>
       </motion.div>
 
-      {/* Terms & Conditions Modal */}
-      {termsModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setTermsModalOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-lg max-h-[80vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#151024] border border-white/10 overflow-hidden"
-          >
-            <div className="p-4 border-b border-white/10 flex items-center justify-between">
-              <h2 className="font-display text-base font-bold text-white">
-                Angel Live Terms &amp; Conditions
-              </h2>
-              <button
-                type="button"
-                onClick={() => setTermsModalOpen(false)}
-                className="min-h-[38px] min-w-[38px] rounded-xl bg-white/5 flex items-center justify-center text-[#B8AED1] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-5 overflow-y-auto space-y-3 text-xs text-[#C8BEE3] leading-relaxed">
-              <p>
-                Welcome to Angel Live. By creating an account or entering live rooms, party lounges,
-                1v1 PK battles, reels, or real-time chat, you agree to maintain a respectful and
-                safe community.
-              </p>
-              <p>
-                1. Account Integrity: You are responsible for keeping your password and account
-                credentials secure. Every new Angel Live ID begins at Level 1 with a 0 Coin and 0
-                Diamond wallet balance.
-              </p>
-              <p>
-                2. Live &amp; Community Conduct: Harassment, hate speech, impersonation, or
-                unauthorized content in Solo Live, 1v1 PK, Party Rooms, Reels, or Chat is strictly
-                prohibited.
-              </p>
-              <p>
-                3. Virtual Items &amp; Agencies: VIP frames, tags, custom gifts, and agency
-                memberships are tied to your Angel Live account and synced via Firebase.
-              </p>
-            </div>
-            <div className="p-4 border-t border-white/10">
-              <button
-                type="button"
-                onClick={() => {
-                  setAcceptedTerms(true);
-                  setTermsModalOpen(false);
-                }}
-                className="w-full min-h-[44px] rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] font-bold text-xs cursor-pointer"
-              >
-                Accept Terms &amp; Continue
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Official Legal, Safety & Policies Modal */}
+      <LegalPolicyModal
+        open={legalModalPolicy !== null}
+        initialPolicyId={legalModalPolicy ?? 'terms'}
+        onClose={() => setLegalModalPolicy(null)}
+        onAcceptTerms={() => {
+          setAcceptedTerms(true);
+          setLegalModalPolicy(null);
+        }}
+      />
     </div>
   );
 };

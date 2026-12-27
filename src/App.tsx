@@ -26,7 +26,9 @@ import { DeactivatedAccountGate } from './components/DeactivatedAccountGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { GoogleOnboardingModal } from './components/GoogleOnboardingModal';
 import { HomeTab as LiveStreamingTab } from './components/HomeTab';
+import { LegalPublicPage } from './components/LegalPolicyModal';
 import { LiveRoomOverlay } from './components/LiveRoomOverlay';
+import { getLegalPolicyFromPath, type LegalPolicyId } from './data/legalPolicies';
 import { NotificationsModal } from './components/NotificationsModal';
 import { PartyTab } from './components/PartyTab';
 import { ProfileTab } from './components/ProfileTab';
@@ -80,6 +82,10 @@ const AngelLiveShell: React.FC = () => {
     startDirectChat,
   } = useAngelLive();
 
+  const [publicPolicyId, setPublicPolicyId] = useState<LegalPolicyId | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return getLegalPolicyFromPath(window.location.pathname);
+  });
   const [showSplash, setShowSplash] = useState(() => !consumeSkipSplashFlag());
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [activeRoom, setActiveRoom] = useState<LiveRoom | null>(null);
@@ -154,6 +160,21 @@ const AngelLiveShell: React.FC = () => {
     }
     setActiveTab(id);
   };
+
+  // Public standalone legal & safety pages (/privacy-policy, /account-deletion, /child-safety, /terms)
+  if (publicPolicyId) {
+    return (
+      <LegalPublicPage
+        initialPolicyId={publicPolicyId}
+        onExitPublicPage={() => {
+          if (typeof window !== 'undefined') {
+            window.history.replaceState({}, '', '/');
+          }
+          setPublicPolicyId(null);
+        }}
+      />
+    );
+  }
 
   // Show 3D Sideways-Spin Splash Screen first
   if (showSplash) {

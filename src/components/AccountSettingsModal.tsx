@@ -4,23 +4,31 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Check,
+  ChevronRight,
+  Copy,
   Eye,
   EyeOff,
   FileBadge,
   KeyRound,
   LogOut,
+  Mail,
   Plus,
+  Scale,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
+  UserX,
   Users,
   X,
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
+import { OFFICIAL_SUPPORT_EMAIL, type LegalPolicyId } from '../data/legalPolicies';
 import { MAX_ACCOUNT_SLOTS } from '../utils/multiAccount';
 import { AngelAvatar } from './AngelAvatar';
 import { KycVerificationModal } from './KycVerificationModal';
+import { LegalPolicyModal } from './LegalPolicyModal';
 import { PWAInstallButton } from './PWAInstallControls';
 
 interface AccountSettingsModalProps {
@@ -75,7 +83,19 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deletingAccount, setDeletingAccount] = useState(false);
 
+  // Legal & safety policy viewer state
+  const [activePolicyId, setActivePolicyId] = useState<LegalPolicyId | null>(null);
+  const [copiedSupportEmail, setCopiedSupportEmail] = useState(false);
+
   if (!open) return null;
+
+  const handleCopySupportEmail = () => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(OFFICIAL_SUPPORT_EMAIL);
+      setCopiedSupportEmail(true);
+      window.setTimeout(() => setCopiedSupportEmail(false), 2000);
+    }
+  };
 
   const hasPasswordProvider =
     firebaseUser?.providerData?.some((p) => p.providerId === 'password') ?? false;
@@ -545,6 +565,111 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
           </button>
         </form>
 
+        {/* Legal, Safety & Policies */}
+        <div className="rounded-2xl bg-[#0D0918] border border-white/10 p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-bold text-white">Legal, Safety &amp; Policies</h4>
+              <p className="text-[11px] text-[#9B8FC0]">
+                Official Angel Live policies &amp; child safety standards
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            {(
+              [
+                {
+                  id: 'privacy' as LegalPolicyId,
+                  title: 'Privacy Policy',
+                  desc: 'Data collection, permissions & user rights',
+                  icon: ShieldCheck,
+                  tone: 'text-emerald-300 bg-emerald-500/15 border-emerald-500/30',
+                },
+                {
+                  id: 'account-deletion' as LegalPolicyId,
+                  title: 'Account Deletion Policy',
+                  desc: '15-day permanent deletion & recovery process',
+                  icon: UserX,
+                  tone: 'text-rose-300 bg-rose-500/15 border-rose-500/30',
+                },
+                {
+                  id: 'child-safety' as LegalPolicyId,
+                  title: 'Child Safety & Protection Standards',
+                  desc: '18+ only · Zero tolerance for CSAE & CSAM',
+                  icon: ShieldAlert,
+                  tone: 'text-amber-300 bg-amber-500/15 border-amber-500/30',
+                },
+                {
+                  id: 'terms' as LegalPolicyId,
+                  title: 'Terms & Conditions',
+                  desc: 'Platform rules, virtual coins & withdrawals',
+                  icon: Scale,
+                  tone: 'text-[#C084FC] bg-[#9B5CFF]/15 border-[#C084FC]/30',
+                },
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActivePolicyId(item.id)}
+                  className="w-full min-h-[48px] px-3 py-2 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/8 flex items-center justify-between gap-2.5 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`w-8 h-8 rounded-lg border flex items-center justify-center shrink-0 ${item.tone}`}
+                    >
+                      <Icon className="w-4 h-4" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-white truncate">{item.title}</p>
+                      <p className="text-[10px] text-[#9B8FC0] truncate">{item.desc}</p>
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[#8C7FB5] shrink-0" />
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Official Support & Safety Email */}
+          <div className="pt-2 border-t border-white/8 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-7 h-7 rounded-lg bg-[#F5C451]/15 border border-[#F5C451]/30 flex items-center justify-center shrink-0">
+                <Mail className="w-3.5 h-3.5 text-[#F5C451]" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-[10px] text-[#9B8FC0]">Official Support Email</p>
+                <a
+                  href={`mailto:${OFFICIAL_SUPPORT_EMAIL}`}
+                  className="text-[11px] font-bold text-[#F5C451] hover:underline truncate block"
+                >
+                  {OFFICIAL_SUPPORT_EMAIL}
+                </a>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopySupportEmail}
+              className="min-h-[30px] px-2.5 rounded-lg bg-white/8 hover:bg-white/15 text-[10px] font-bold text-white flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              {copiedSupportEmail ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-300" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3 text-[#F5C451]" />
+                  Copy
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
         {/* Delete Account (15-Day Deactivation & Email Recovery) */}
         <div className="rounded-2xl bg-rose-950/20 border border-rose-500/25 p-4 space-y-3">
           <div className="flex items-start gap-2.5">
@@ -556,7 +681,14 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
               <p className="text-[11px] text-[#B8AED1] leading-relaxed mt-0.5">
                 Your account will be deactivated immediately and hidden from everyone. You have{' '}
                 <span className="text-[#F5C451] font-bold">15 days</span> to recover it with an
-                email verification code before permanent deletion.
+                email verification code before permanent deletion.{' '}
+                <button
+                  type="button"
+                  onClick={() => setActivePolicyId('account-deletion')}
+                  className="text-[#F5C451] font-semibold underline cursor-pointer"
+                >
+                  Read Account Deletion Policy
+                </button>
               </p>
             </div>
           </div>
@@ -624,6 +756,11 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
       </div>
 
       <KycVerificationModal open={kycOpen} onClose={() => setKycOpen(false)} />
+      <LegalPolicyModal
+        open={activePolicyId !== null}
+        initialPolicyId={activePolicyId ?? 'privacy'}
+        onClose={() => setActivePolicyId(null)}
+      />
     </div>
   );
 };
