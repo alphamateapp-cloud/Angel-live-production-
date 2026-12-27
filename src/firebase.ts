@@ -4,10 +4,12 @@ import {
   deleteUser,
   EmailAuthProvider,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   linkWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updatePassword,
   updateProfile,
@@ -23,6 +25,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import { isNativeCapacitorApp } from './config/api';
 import { getActiveSlotIndex, getSlotAppName } from './utils/multiAccount';
 
 export const activeSlotIndex = getActiveSlotIndex();
@@ -41,7 +44,7 @@ try {
   dbInstance = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       ignoreUndefinedProperties: true,
     },
     firebaseConfig.firestoreDatabaseId
@@ -53,6 +56,11 @@ try {
 export const db = dbInstance;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+// Complete any pending native Capacitor Google redirect login cleanly on app boot
+if (isNativeCapacitorApp()) {
+  void getRedirectResult(auth).catch(() => undefined);
+}
 
 export function getAuthForSlot(slotIndex: number): Auth {
   if (slotIndex === activeSlotIndex) return auth;
@@ -71,8 +79,20 @@ export async function signInAccountIntoSlot(params: {
   if (params.mode === 'google') {
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
-    const cred = await signInWithPopup(slotAuth, provider);
-    return cred.user;
+    try {
+      const cred = await signInWithPopup(slotAuth, provider);
+      return cred.user;
+    } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (
+        isNativeCapacitorApp() &&
+        (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+      ) {
+        await signInWithRedirect(slotAuth, provider);
+        throw new Error('Redirecting to Google Sign-In...');
+      }
+      throw err;
+    }
   }
   if (params.mode === 'email_signup') {
     const cred = await createUserWithEmailAndPassword(
@@ -199,8 +219,20 @@ export async function testConnection(): Promise<boolean> {
 
 export async function signInWithGoogle(): Promise<User> {
   googleProvider.setCustomParameters({ prompt: 'select_account' });
-  const cred = await signInWithPopup(auth, googleProvider);
-  return cred.user;
+  try {
+    const cred = await signInWithPopup(auth, googleProvider);
+    return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (
+      isNativeCapacitorApp() &&
+      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      throw new Error('Redirecting to Google Sign-In...');
+    }
+    throw err;
+  }
 }
 
 export async function signUpWithEmail(params: {
@@ -262,6 +294,12 @@ export function formatAuthError(error: unknown): string {
       return 'For security, please sign out and sign in again before changing your password.';
     case 'auth/popup-closed-by-user':
       return 'Google sign-in popup was closed before completing.';
+    case 'auth/popup-blocked':
+      return 'Popup was blocked by the browser. Please allow popups or sign in with Email & Password.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not yet authorized in Firebase Console (Authentication -> Settings -> Authorized domains). You can add your live domain there or sign in with Email & Password.';
+    case 'auth/network-request-failed':
+      return 'Network connection error. Please check your internet connection and try again.';
     default:
       return error instanceof Error ? error.message : 'Authentication failed. Please try again.';
   }

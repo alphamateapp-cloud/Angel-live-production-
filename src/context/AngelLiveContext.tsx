@@ -583,9 +583,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setProfileLoaded(true);
     } catch (error) {
       if (isOfflineError(error)) {
-        if (attempt < 1) {
+        if (attempt < 2) {
           await reconnectFirestore();
-          await new Promise((resolve) => window.setTimeout(resolve, 1200));
+          await new Promise((resolve) => window.setTimeout(resolve, 1200 * (attempt + 1)));
           return ensureUserDocuments(user, attempt + 1);
         }
         setConnectionError(
@@ -635,6 +635,19 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
   };
+
+  useEffect(() => {
+    const handleOnline = () => {
+      void reconnectFirestore().then(() => {
+        if (connectionError && auth.currentUser) {
+          setConnectionError(null);
+          void ensureUserDocuments(auth.currentUser).catch(() => undefined);
+        }
+      });
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [connectionError]);
 
   // Subscribe strictly to real Firestore collections once authenticated
   useEffect(() => {
