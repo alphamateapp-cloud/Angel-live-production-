@@ -215,6 +215,54 @@ jobs:
             process.exit(1);
           }
 
+          if (isJks && buf.length >= 12) {
+            try {
+              const version = buf.readUInt32BE(4);
+              const count = buf.readUInt32BE(8);
+              if ((version === 1 || version === 2) && count >= 1 && count <= 100) {
+                let off = 12;
+                let parsedOk = true;
+                for (let i = 0; i < count; i++) {
+                  if (off + 6 > buf.length) { parsedOk = false; break; }
+                  const tag = buf.readUInt32BE(off); off += 4;
+                  const aliasLen = buf.readUInt16BE(off); off += 2 + aliasLen + 8;
+                  if (tag === 1) {
+                    if (off + 4 > buf.length) { parsedOk = false; break; }
+                    const keyLen = buf.readUInt32BE(off); off += 4 + keyLen;
+                    if (off + 4 > buf.length) { parsedOk = false; break; }
+                    const certCount = buf.readUInt32BE(off); off += 4;
+                    for (let c = 0; c < certCount; c++) {
+                      if (version === 2) {
+                        if (off + 2 > buf.length) { parsedOk = false; break; }
+                        const tLen = buf.readUInt16BE(off); off += 2 + tLen;
+                      }
+                      if (off + 4 > buf.length) { parsedOk = false; break; }
+                      const cLen = buf.readUInt32BE(off); off += 4 + cLen;
+                    }
+                  } else if (tag === 2) {
+                    if (version === 2) {
+                      if (off + 2 > buf.length) { parsedOk = false; break; }
+                      const tLen = buf.readUInt16BE(off); off += 2 + tLen;
+                    }
+                    if (off + 4 > buf.length) { parsedOk = false; break; }
+                    const cLen = buf.readUInt32BE(off); off += 4 + cLen;
+                  } else {
+                    parsedOk = false; break;
+                  }
+                }
+                const expectedTotal = off + 20; // trailing 20-byte JKS SHA-1 integrity digest
+                if (parsedOk && buf.length < expectedTotal) {
+                  console.error(
+                    `::error::Decoded JKS keystore is TRUNCATED: got ${buf.length} bytes, expected ${expectedTotal} bytes (missing ${expectedTotal - buf.length} byte(s) at the end). Your GitHub Secret SIGNING_KEYSTORE_BASE64 is missing character(s) (for example a trailing '/' or '='). Re-paste the COMPLETE Base64 string into GitHub Repository Secret SIGNING_KEYSTORE_BASE64.`
+                  );
+                  process.exit(1);
+                }
+              }
+            } catch (_) {
+              // Fall through to keytool validation
+            }
+          }
+
           fs.writeFileSync(outPath, buf, { mode: 0o600 });
           console.log(`Decoded release keystore successfully (${buf.length} bytes, format: ${isJks ? 'JKS' : 'PKCS12'}).`);
           EOF
