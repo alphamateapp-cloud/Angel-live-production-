@@ -150,6 +150,7 @@ jobs:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
           KEYSTORE_FILE="${RUNNER_TEMP}/angel-live-release.jks"
@@ -225,19 +226,155 @@ jobs:
             exit 1
           fi
 
-          KEYTOOL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${KEY_ALIAS}")"
-          KEYSTORE_SHA1_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iE 'SHA-?1:' | head -n 1 | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d '[:space:]')"
-          KEYSTORE_SHA256_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iE 'SHA-?256:' | head -n 1 | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d '[:space:]')"
+          STOREPASS_EXACT="${KEYSTORE_PASSWORD}"
+          STOREPASS_TRIMMED="$(printf '%s' "${KEYSTORE_PASSWORD}" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+          ALIAS_EXACT="${KEY_ALIAS}"
+          ALIAS_TRIMMED="$(printf '%s' "${KEY_ALIAS}" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+          KEYPASS_EXACT="${KEY_PASSWORD}"
+          KEYPASS_TRIMMED="$(printf '%s' "${KEY_PASSWORD}" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+
+          extract_keytool_err() {
+            printf '%s\n' "$1" | grep -iE 'keytool error:|exception|illegal option|tampered|incorrect|does not exist|invalid keystore' | head -n 3 | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//' || true
+          }
+
+          # Step 1: Open keystore with KEYSTORE_PASSWORD (using -storepass:env so passwords never appear on CLI)
+          export KT_STOREPASS="${STOREPASS_EXACT}"
+          set +e
+          KEYSTORE_ALL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass:env KT_STOREPASS 2>&1)"
+          KT_RC=$?
+          set -e
+
+          if [ "${KT_RC}" -ne 0 ] && [ -n "${STOREPASS_TRIMMED}" ] && [ "${STOREPASS_TRIMMED}" != "${STOREPASS_EXACT}" ]; then
+            export KT_STOREPASS="${STOREPASS_TRIMMED}"
+            set +e
+            KEYSTORE_ALL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass:env KT_STOREPASS 2>&1)"
+            KT_RC=$?
+            set -e
+            if [ "${KT_RC}" -eq 0 ]; then
+              echo "Note: KEYSTORE_PASSWORD matched after trimming surrounding whitespace/newlines."
+            fi
+          fi
+
+          if [ "${KT_RC}" -ne 0 ]; then
+            ERR_SUMMARY="$(extract_keytool_err "${KEYSTORE_ALL_OUT}")"
+            # Check if KEY_PASSWORD accidentally opens the keystore instead
+            ALT_WORKS=0
+            for CAND in "${KEYPASS_EXACT}" "${KEYPASS_TRIMMED}"; do
+              if [ -n "${CAND}" ]; then
+                export KT_TEST_PASS="${CAND}"
+                if keytool -list -keystore "${KEYSTORE_FILE}" -storepass:env KT_TEST_PASS >/dev/null 2>&1; then
+                  ALT_WORKS=1
+                  break
+                fi
+              fi
+            done
+            unset KT_TEST_PASS || true
+
+            if [ "${ALT_WORKS}" -eq 1 ]; then
+              echo "::error::GitHub Secret KEYSTORE_PASSWORD failed to open the .jks keystore, whereas KEY_PASSWORD succeeded. Check if KEYSTORE_PASSWORD has a typo or is swapped with KEY_PASSWORD in Repository Secrets."
+            else
+              echo "::error::Failed to open release keystore with KEYSTORE_PASSWORD (${ERR_SUMMARY:-keytool exit code ${KT_RC}}). Verify that GitHub Secret KEYSTORE_PASSWORD matches your .jks keystore file."
+            fi
+            exit 1
+          fi
+
+          # Step 2: Verify KEY_ALIAS exists in the keystore and extract certificate details via keytool
+          KT_ALIAS="${ALIAS_EXACT}"
+          set +e
+          KEYTOOL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass:env KT_STOREPASS -alias "${KT_ALIAS}" 2>&1)"
+          ALIAS_RC=$?
+          set -e
+
+          if [ "${ALIAS_RC}" -ne 0 ] && [ -n "${ALIAS_TRIMMED}" ] && [ "${ALIAS_TRIMMED}" != "${ALIAS_EXACT}" ]; then
+            KT_ALIAS="${ALIAS_TRIMMED}"
+            set +e
+            KEYTOOL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass:env KT_STOREPASS -alias "${KT_ALIAS}" 2>&1)"
+            ALIAS_RC=$?
+            set -e
+            if [ "${ALIAS_RC}" -eq 0 ]; then
+              echo "Note: KEY_ALIAS matched after trimming surrounding whitespace/newlines."
+            fi
+          fi
+
+          if [ "${ALIAS_RC}" -ne 0 ]; then
+            AVAILABLE_ALIASES="$(printf '%s\n' "${KEYSTORE_ALL_OUT}" | grep -i '^Alias name:' | sed -E 's/^Alias name:[[:space:]]*//I' | paste -sd ', ' - || true)"
+            ERR_SUMMARY="$(extract_keytool_err "${KEYTOOL_OUT}")"
+            echo "::error::GitHub Secret KEY_ALIAS was not found in the release keystore (${ERR_SUMMARY:-alias lookup failed}). Available alias(es) inside this keystore: [${AVAILABLE_ALIASES:-none}]. Update the KEY_ALIAS GitHub Secret to match."
+            exit 1
+          fi
+
+          # Step 3: Verify KEY_PASSWORD unlocks the private key for this alias before running Gradle
+          VERIFY_JAVA="${RUNNER_TEMP}/VerifyKeyPassword.java"
+          cat <<'JAVAEOF' > "${VERIFY_JAVA}"
+          import java.io.File;
+          import java.security.KeyStore;
+          import java.security.Key;
+          public class VerifyKeyPassword {
+            public static void main(String[] args) throws Exception {
+              String path = System.getenv("KEYSTORE_FILE");
+              String storePass = System.getenv("KT_STOREPASS");
+              String alias = System.getenv("KT_VERIFY_ALIAS");
+              String keyPass = System.getenv("KT_VERIFY_KEYPASS");
+              KeyStore ks = KeyStore.getInstance(new File(path), storePass.toCharArray());
+              Key key = ks.getKey(alias, keyPass.toCharArray());
+              if (key == null) {
+                System.err.println("Alias exists but does not contain a private key entry.");
+                System.exit(2);
+              }
+            }
+          }
+          JAVAEOF
+
+          export KT_VERIFY_ALIAS="${KT_ALIAS}"
+          export KT_VERIFY_KEYPASS="${KEYPASS_EXACT}"
+          set +e
+          KEYPASS_OUT="$(java "${VERIFY_JAVA}" 2>&1)"
+          KEYPASS_RC=$?
+          set -e
+
+          if [ "${KEYPASS_RC}" -ne 0 ] && [ -n "${KEYPASS_TRIMMED}" ] && [ "${KEYPASS_TRIMMED}" != "${KEYPASS_EXACT}" ]; then
+            export KT_VERIFY_KEYPASS="${KEYPASS_TRIMMED}"
+            set +e
+            KEYPASS_OUT="$(java "${VERIFY_JAVA}" 2>&1)"
+            KEYPASS_RC=$?
+            set -e
+            if [ "${KEYPASS_RC}" -eq 0 ]; then
+              echo "Note: KEY_PASSWORD matched after trimming surrounding whitespace/newlines."
+            fi
+          fi
+
+          if [ "${KEYPASS_RC}" -ne 0 ]; then
+            STOREPASS_UNLOCKS_KEY=0
+            export KT_VERIFY_KEYPASS="${KT_STOREPASS}"
+            if java "${VERIFY_JAVA}" >/dev/null 2>&1; then
+              STOREPASS_UNLOCKS_KEY=1
+            fi
+            rm -f "${VERIFY_JAVA}"
+            unset KT_VERIFY_KEYPASS KT_VERIFY_ALIAS KT_STOREPASS || true
+            if [ "${STOREPASS_UNLOCKS_KEY}" -eq 1 ]; then
+              echo "::error::GitHub Secret KEY_PASSWORD failed to unlock the private key, whereas KEYSTORE_PASSWORD unlocked it. Update GitHub Secret KEY_PASSWORD to match your key password."
+            else
+              KEYPASS_ERR="$(printf '%s\n' "${KEYPASS_OUT}" | head -n 2 | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g')"
+              echo "::error::GitHub Secret KEY_PASSWORD failed to unlock the private key in the release keystore (${KEYPASS_ERR:-exit ${KEYPASS_RC}}). Verify GitHub Secret KEY_PASSWORD."
+            fi
+            exit 1
+          fi
+
+          rm -f "${VERIFY_JAVA}"
+          unset KT_VERIFY_KEYPASS KT_VERIFY_ALIAS KT_STOREPASS || true
+
+          KEYSTORE_SHA1_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?1:' | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d '[:space:]' || true)"
+          KEYSTORE_SHA256_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?256:' | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d '[:space:]' || true)"
 
           KEYSTORE_SHA1_HEX="$(printf '%s' "${KEYSTORE_SHA1_RAW}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
           KEYSTORE_SHA256_HEX="$(printf '%s' "${KEYSTORE_SHA256_RAW}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
 
           if ! [[ "${KEYSTORE_SHA1_HEX}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Could not extract valid SHA-1 certificate fingerprint from keystore for alias '${KEY_ALIAS}'."
+            echo "::error::Could not extract valid SHA-1 certificate fingerprint from keytool output."
             exit 1
           fi
           if ! [[ "${KEYSTORE_SHA256_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not extract valid SHA-256 certificate fingerprint from keystore for alias '${KEY_ALIAS}'."
+            echo "::error::Could not extract valid SHA-256 certificate fingerprint from keytool output."
             exit 1
           fi
 
@@ -308,8 +445,8 @@ jobs:
           echo "Verifying APK signature with ${APKSIGNER}..."
           APK_VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
           echo "${APK_VERIFY_OUT}"
-          APK_SHA1="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -i 'Signer #1 certificate SHA-1 digest:' | head -n 1 | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
-          APK_SHA256="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -i 'Signer #1 certificate SHA-256 digest:' | head -n 1 | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          APK_SHA1="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -im 1 'Signer #1 certificate SHA-1 digest:' | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)"
+          APK_SHA256="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -im 1 'Signer #1 certificate SHA-256 digest:' | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)"
 
           if printf '%s\n' "${APK_VERIFY_OUT}" | grep -qi 'CN=Android Debug'; then
             echo "::error::APK was signed with Android Debug certificate instead of the release keystore!"
@@ -324,8 +461,8 @@ jobs:
             exit 1
           fi
           AAB_CERT_OUT="$(keytool -printcert -jarfile "${AAB_PATH}")"
-          AAB_SHA1="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iE 'SHA-?1:' | head -n 1 | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
-          AAB_SHA256="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iE 'SHA-?256:' | head -n 1 | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          AAB_SHA1="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?1:' | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+          AAB_SHA256="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?256:' | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
 
           if printf '%s\n' "${AAB_CERT_OUT}" | grep -qi 'CN=Android Debug'; then
             echo "::error::AAB was signed with Android Debug certificate instead of the release keystore!"
@@ -447,4 +584,4 @@ jobs:
 
       - name: Clean Up Temporary Keystore
         if: always()
-        run: rm -f "${RUNNER_TEMP}/angel-live-release.jks"
+        run: rm -f "${RUNNER_TEMP}/angel-live-release.jks" "${RUNNER_TEMP}/VerifyKeyPassword.java"
