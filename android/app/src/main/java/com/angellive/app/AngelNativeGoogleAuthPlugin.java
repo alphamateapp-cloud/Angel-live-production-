@@ -138,9 +138,11 @@ public class AngelNativeGoogleAuthPlugin extends Plugin {
                 return;
             }
             call.reject("Unexpected credential type returned by Google Sign-In.", "UNEXPECTED_CREDENTIAL");
-        } catch (GoogleIdTokenParsingException e) {
-            call.reject("Failed to read Google Sign-In token. Please try again.", "TOKEN_PARSE_ERROR");
         } catch (Exception e) {
+            if (e instanceof GoogleIdTokenParsingException) {
+                call.reject("Failed to read Google Sign-In token. Please try again.", "TOKEN_PARSE_ERROR");
+                return;
+            }
             String msg = e.getMessage() != null ? e.getMessage() : "Google Sign-In failed.";
             call.reject(msg, "NATIVE_ERROR");
         }
