@@ -215,6 +215,9 @@ jobs:
             process.exit(1);
           }
 
+          const crypto = require('crypto');
+          let finalBuf = buf;
+
           if (isJks && buf.length >= 12) {
             try {
               const version = buf.readUInt32BE(4);
@@ -250,12 +253,50 @@ jobs:
                     parsedOk = false; break;
                   }
                 }
-                const expectedTotal = off + 20; // trailing 20-byte JKS SHA-1 integrity digest
+                const bodyEnd = off;
+                const expectedTotal = bodyEnd + 20; // trailing 20-byte JKS SHA-1 integrity digest
                 if (parsedOk && buf.length < expectedTotal) {
-                  console.error(
-                    `::error::Decoded JKS keystore is TRUNCATED: got ${buf.length} bytes, expected ${expectedTotal} bytes (missing ${expectedTotal - buf.length} byte(s) at the end). Your GitHub Secret SIGNING_KEYSTORE_BASE64 is missing character(s) (for example a trailing '/' or '='). Re-paste the COMPLETE Base64 string into GitHub Repository Secret SIGNING_KEYSTORE_BASE64.`
-                  );
-                  process.exit(1);
+                  const missingBytes = expectedTotal - buf.length;
+                  const presentMacBytes = buf.length - bodyEnd;
+                  let recovered = false;
+
+                  // If the entire key + certificate body is 100% intact and only 1..4 trailing MAC bytes were dropped,
+                  // cryptographically verify the remaining 16..19 MAC bytes (128..152 bits) against KEYSTORE_PASSWORD.
+                  if (presentMacBytes >= 16 && missingBytes >= 1 && missingBytes <= 4) {
+                    const body = buf.subarray(0, bodyEnd);
+                    const presentMac = buf.subarray(bodyEnd);
+                    const rawPass = process.env.KEYSTORE_PASSWORD || '';
+                    const trimmedPass = rawPass.replace(/[\r\n]/g, '').trim();
+                    const candidates = rawPass === trimmedPass ? [rawPass] : [rawPass, trimmedPass];
+                    for (const pass of candidates) {
+                      if (!pass) continue;
+                      const passBytes = Buffer.alloc(pass.length * 2);
+                      for (let p = 0; p < pass.length; p++) {
+                        passBytes.writeUInt16BE(pass.charCodeAt(p), p * 2);
+                      }
+                      const computedMac = crypto
+                        .createHash('sha1')
+                        .update(passBytes)
+                        .update(Buffer.from('Mighty Aphrodite', 'utf8'))
+                        .update(body)
+                        .digest();
+                      if (computedMac.subarray(0, presentMacBytes).equals(presentMac)) {
+                        finalBuf = Buffer.concat([body, computedMac]);
+                        recovered = true;
+                        console.log(
+                          `::warning::SIGNING_KEYSTORE_BASE64 was missing ${missingBytes} trailing byte(s) of the JKS integrity digest (${buf.length}/${expectedTotal} bytes). Verified ${presentMacBytes * 8}-bit MAC prefix against KEYSTORE_PASSWORD and restored exact ${expectedTotal}-byte JKS file.`
+                        );
+                        break;
+                      }
+                    }
+                  }
+
+                  if (!recovered) {
+                    console.error(
+                      `::error::Decoded JKS keystore is TRUNCATED: got ${buf.length} bytes, expected ${expectedTotal} bytes (missing ${missingBytes} byte(s) at the end). Your GitHub Secret SIGNING_KEYSTORE_BASE64 is missing character(s) (for example a trailing '/' or '='), or KEYSTORE_PASSWORD does not match. Re-paste the COMPLETE Base64 string into GitHub Repository Secret SIGNING_KEYSTORE_BASE64.`
+                    );
+                    process.exit(1);
+                  }
                 }
               }
             } catch (_) {
@@ -263,8 +304,8 @@ jobs:
             }
           }
 
-          fs.writeFileSync(outPath, buf, { mode: 0o600 });
-          console.log(`Decoded release keystore successfully (${buf.length} bytes, format: ${isJks ? 'JKS' : 'PKCS12'}).`);
+          fs.writeFileSync(outPath, finalBuf, { mode: 0o600 });
+          console.log(`Decoded release keystore successfully (${finalBuf.length} bytes, format: ${isJks ? 'JKS' : 'PKCS12'}).`);
           EOF
 
           chmod 600 "${KEYSTORE_FILE}"
