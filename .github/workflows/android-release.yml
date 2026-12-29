@@ -511,106 +511,173 @@ jobs:
           RELEASE_TAG: ${{ env.RELEASE_TAG }}
         run: |
           set -euo pipefail
-          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
-          AAB_PATH="android/app/build/outputs/bundle/release/app-release.aab"
-          FINGERPRINT_FILE="${RUNNER_TEMP}/angel-live-signing-fingerprints.txt"
+          node <<'VERIFYEOF'
+          const fs = require('fs');
+          const path = require('path');
+          const { execFileSync } = require('child_process');
 
-          if [ ! -s "${APK_PATH}" ]; then
-            echo "::error::Expected signed APK not found at ${APK_PATH}"
-            exit 1
-          fi
-          if [ ! -s "${AAB_PATH}" ]; then
-            echo "::error::Expected signed AAB not found at ${AAB_PATH}"
-            exit 1
-          fi
+          const apkPath = 'android/app/build/outputs/apk/release/app-release.apk';
+          const aabPath = 'android/app/build/outputs/bundle/release/app-release.aab';
+          const runnerTemp = process.env.RUNNER_TEMP || '/tmp';
+          const fingerprintFile = path.join(runnerTemp, 'angel-live-signing-fingerprints.txt');
 
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
-            echo "::error::Could not locate Android SDK apksigner under ${SDK_ROOT}/build-tools"
-            exit 1
-          fi
+          const expectedSha1 = (process.env.EXPECTED_CERT_SHA1 || '').trim().toLowerCase();
+          const expectedSha256 = (process.env.EXPECTED_CERT_SHA256 || '').trim().toLowerCase();
+          const certSha1Firebase = (process.env.CERT_SHA1_FIREBASE || '').trim();
+          const certSha256Firebase = (process.env.CERT_SHA256_FIREBASE || '').trim();
+          const versionName = (process.env.ANDROID_VERSION_NAME || '').trim();
+          const versionCode = (process.env.ANDROID_VERSION_CODE || '').trim();
+          const releaseTag = (process.env.RELEASE_TAG || '').trim();
 
-          echo "Verifying APK signature with ${APKSIGNER}..."
-          APK_VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
-          echo "${APK_VERIFY_OUT}"
-          APK_SHA1="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -iEm 1 'certificate SHA-?1 digest:' | sed -E 's/.*certificate SHA-?1 digest:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
-          APK_SHA256="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -iEm 1 'certificate SHA-?256 digest:' | sed -E 's/.*certificate SHA-?256 digest:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+          const fail = (msg) => {
+            console.error(`::error::${msg}`);
+            process.exit(1);
+          };
 
-          if printf '%s\n' "${APK_VERIFY_OUT}" | grep -qi 'CN=Android Debug'; then
-            echo "::error::APK was signed with Android Debug certificate instead of the release keystore!"
-            exit 1
-          fi
+          if (!fs.existsSync(apkPath) || fs.statSync(apkPath).size === 0) {
+            fail(`Expected signed APK not found at ${apkPath}`);
+          }
+          if (!fs.existsSync(aabPath) || fs.statSync(aabPath).size === 0) {
+            fail(`Expected signed AAB not found at ${aabPath}`);
+          }
 
-          echo "Verifying AAB signature with jarsigner..."
-          JARSIGNER_OUT="$(jarsigner -verify "${AAB_PATH}")"
-          echo "${JARSIGNER_OUT}"
-          if ! printf '%s\n' "${JARSIGNER_OUT}" | grep -q 'jar verified.'; then
-            echo "::error::AAB signature verification failed (jar not verified)."
-            exit 1
-          fi
-          AAB_CERT_OUT="$(keytool -printcert -jarfile "${AAB_PATH}")"
-          AAB_SHA1="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?1:' | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
-          AAB_SHA256="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iEm 1 '^[[:space:]]*SHA-?256:' | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]' || true)"
+          // Locate latest Android SDK apksigner
+          const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '/usr/local/lib/android/sdk';
+          const buildToolsDir = path.join(sdkRoot, 'build-tools');
+          let apksigner = '';
+          if (fs.existsSync(buildToolsDir)) {
+            const versions = fs
+              .readdirSync(buildToolsDir)
+              .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+            for (let i = versions.length - 1; i >= 0; i--) {
+              const candidate = path.join(buildToolsDir, versions[i], 'apksigner');
+              if (fs.existsSync(candidate)) {
+                apksigner = candidate;
+                break;
+              }
+            }
+          }
+          if (!apksigner) {
+            fail(`Could not locate Android SDK apksigner under ${buildToolsDir}`);
+          }
 
-          if printf '%s\n' "${AAB_CERT_OUT}" | grep -qi 'CN=Android Debug'; then
-            echo "::error::AAB was signed with Android Debug certificate instead of the release keystore!"
-            exit 1
-          fi
+          const runCmd = (cmd, args, label) => {
+            try {
+              return execFileSync(cmd, args, {
+                encoding: 'utf8',
+                maxBuffer: 50 * 1024 * 1024,
+                stdio: ['ignore', 'pipe', 'pipe'],
+              });
+            } catch (err) {
+              const out = `${err.stdout || ''}\n${err.stderr || ''}`.trim();
+              const snippet = out.split(/\r?\n/).slice(0, 10).join(' | ');
+              fail(`${label} failed (exit ${err.status ?? 1}): ${snippet || err.message}`);
+            }
+          };
 
-          if [ -z "${APK_SHA1}" ] || [ "${APK_SHA1}" != "${EXPECTED_CERT_SHA1}" ]; then
-            echo "::error::APK SHA-1 fingerprint (${APK_SHA1:-empty}) does not match the configured release keystore (${EXPECTED_CERT_SHA1})!"
-            exit 1
-          fi
-          if [ -z "${APK_SHA256}" ] || [ "${APK_SHA256}" != "${EXPECTED_CERT_SHA256}" ]; then
-            echo "::error::APK SHA-256 fingerprint (${APK_SHA256:-empty}) does not match the configured release keystore (${EXPECTED_CERT_SHA256})!"
-            exit 1
-          fi
-          if [ -z "${AAB_SHA1}" ] || [ "${AAB_SHA1}" != "${EXPECTED_CERT_SHA1}" ]; then
-            echo "::error::AAB SHA-1 fingerprint (${AAB_SHA1:-empty}) does not match the configured release keystore (${EXPECTED_CERT_SHA1})!"
-            exit 1
-          fi
-          if [ -z "${AAB_SHA256}" ] || [ "${AAB_SHA256}" != "${EXPECTED_CERT_SHA256}" ]; then
-            echo "::error::AAB SHA-256 fingerprint (${AAB_SHA256:-empty}) does not match the configured release keystore (${EXPECTED_CERT_SHA256})!"
-            exit 1
-          fi
+          // 1. Verify APK signature with apksigner (supports build-tools 30..37+)
+          console.log(`Verifying APK signature with ${apksigner}...`);
+          const apkOut = runCmd(apksigner, ['verify', '--verbose', '--print-certs', apkPath], 'apksigner verify');
+          const apkHeaderLines = apkOut
+            .split(/\r?\n/)
+            .filter((line) => !line.startsWith('WARNING:'))
+            .slice(0, 25);
+          console.log(apkHeaderLines.join('\n'));
 
-          printf '%s\n' \
-            "ANGEL LIVE — ANDROID RELEASE SIGNING FINGERPRINTS" \
-            "=================================================" \
-            "Application ID : com.angellive.app" \
-            "Version Name   : ${ANDROID_VERSION_NAME}" \
-            "Version Code   : ${ANDROID_VERSION_CODE}" \
-            "Release Tag    : ${RELEASE_TAG:-manual-dispatch}" \
-            "" \
-            "Firebase Console Fingerprints (Register Manually under Project Settings -> Your apps -> com.angellive.app):" \
-            "SHA-1   : ${CERT_SHA1_FIREBASE}" \
-            "SHA-256 : ${CERT_SHA256_FIREBASE}" \
-            "" \
-            "Signature Verification Status:" \
-            "- Keystore SHA-1 & SHA-256 : Verified" \
-            "- app-release.apk          : Verified (matches release keystore)" \
-            "- app-release.aab          : Verified (matches release keystore)" \
-            > "${FINGERPRINT_FILE}"
+          if (/CN=Android Debug/i.test(apkOut)) {
+            fail('APK was signed with Android Debug certificate instead of the release keystore!');
+          }
 
-          echo "============================================================"
-          echo "VERIFIED RELEASE SIGNING FINGERPRINTS (APK & AAB MATCH)"
-          echo "SHA-1   : ${CERT_SHA1_FIREBASE}"
-          echo "SHA-256 : ${CERT_SHA256_FIREBASE}"
-          echo "============================================================"
-          ls -lh "${APK_PATH}" "${AAB_PATH}" "${FINGERPRINT_FILE}"
+          const apkSha1Match = apkOut.match(/certificate\s+SHA-?1\s+digest:\s*([0-9a-fA-F:]+)/i);
+          const apkSha256Match = apkOut.match(/certificate\s+SHA-?256\s+digest:\s*([0-9a-fA-F:]+)/i);
+          const apkSha1 = apkSha1Match ? apkSha1Match[1].replace(/:/g, '').toLowerCase() : '';
+          const apkSha256 = apkSha256Match ? apkSha256Match[1].replace(/:/g, '').toLowerCase() : '';
 
-          {
-            echo "## Angel Live Android Release Signing Fingerprints"
-            echo ""
-            echo "- **Application ID:** \`com.angellive.app\`"
-            echo "- **Version Name:** \`${ANDROID_VERSION_NAME}\`"
-            echo "- **Version Code:** \`${ANDROID_VERSION_CODE}\`"
-            echo "- **SHA-1:** \`${CERT_SHA1_FIREBASE}\`"
-            echo "- **SHA-256:** \`${CERT_SHA256_FIREBASE}\`"
-            echo ""
-            echo "Both \`app-release.apk\` and \`app-release.aab\` matched these release keystore fingerprints."
-          } >> "${GITHUB_STEP_SUMMARY}"
+          if (!apkSha1 || apkSha1 !== expectedSha1) {
+            fail(`APK SHA-1 fingerprint (${apkSha1 || 'empty'}) does not match the configured release keystore (${expectedSha1})!`);
+          }
+          if (!apkSha256 || apkSha256 !== expectedSha256) {
+            fail(`APK SHA-256 fingerprint (${apkSha256 || 'empty'}) does not match the configured release keystore (${expectedSha256})!`);
+          }
+
+          // 2. Verify AAB signature with jarsigner (no pipes — safe for large warning output)
+          console.log('Verifying AAB signature with jarsigner...');
+          const jarsignerOut = runCmd('jarsigner', ['-verify', aabPath], 'jarsigner -verify');
+          const jarsignerFirstLine = jarsignerOut.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+          console.log(`jarsigner result: ${jarsignerFirstLine}`);
+          if (!/jar verified\./i.test(jarsignerOut)) {
+            fail(`AAB signature verification failed (jar not verified). Output: ${jarsignerFirstLine}`);
+          }
+
+          // 3. Extract & verify AAB certificate fingerprints with keytool
+          const aabCertOut = runCmd('keytool', ['-printcert', '-jarfile', aabPath], 'keytool -printcert');
+          if (/CN=Android Debug/i.test(aabCertOut)) {
+            fail('AAB was signed with Android Debug certificate instead of the release keystore!');
+          }
+
+          const aabSha1Match = aabCertOut.match(/^\s*SHA-?1:\s*([0-9a-fA-F:]+)/im);
+          const aabSha256Match = aabCertOut.match(/^\s*SHA-?256:\s*([0-9a-fA-F:]+)/im);
+          const aabSha1 = aabSha1Match ? aabSha1Match[1].replace(/:/g, '').toLowerCase() : '';
+          const aabSha256 = aabSha256Match ? aabSha256Match[1].replace(/:/g, '').toLowerCase() : '';
+
+          if (!aabSha1 || aabSha1 !== expectedSha1) {
+            fail(`AAB SHA-1 fingerprint (${aabSha1 || 'empty'}) does not match the configured release keystore (${expectedSha1})!`);
+          }
+          if (!aabSha256 || aabSha256 !== expectedSha256) {
+            fail(`AAB SHA-256 fingerprint (${aabSha256 || 'empty'}) does not match the configured release keystore (${expectedSha256})!`);
+          }
+
+          // 4. Write angel-live-signing-fingerprints.txt
+          const fingerprintText = [
+            'ANGEL LIVE — ANDROID RELEASE SIGNING FINGERPRINTS',
+            '=================================================',
+            'Application ID : com.angellive.app',
+            `Version Name   : ${versionName}`,
+            `Version Code   : ${versionCode}`,
+            `Release Tag    : ${releaseTag || 'manual-dispatch'}`,
+            '',
+            'Firebase Console Fingerprints (Register Manually under Project Settings -> Your apps -> com.angellive.app):',
+            `SHA-1   : ${certSha1Firebase}`,
+            `SHA-256 : ${certSha256Firebase}`,
+            '',
+            'Signature Verification Status:',
+            '- Keystore SHA-1 & SHA-256 : Verified',
+            '- app-release.apk          : Verified (matches release keystore)',
+            '- app-release.aab          : Verified (matches release keystore)',
+            '',
+          ].join('\n');
+
+          fs.writeFileSync(fingerprintFile, fingerprintText, 'utf8');
+
+          const apkMb = (fs.statSync(apkPath).size / (1024 * 1024)).toFixed(2);
+          const aabMb = (fs.statSync(aabPath).size / (1024 * 1024)).toFixed(2);
+
+          console.log('============================================================');
+          console.log('VERIFIED RELEASE SIGNING FINGERPRINTS (APK & AAB MATCH)');
+          console.log(`SHA-1   : ${certSha1Firebase}`);
+          console.log(`SHA-256 : ${certSha256Firebase}`);
+          console.log(`APK     : ${apkPath} (${apkMb} MB)`);
+          console.log(`AAB     : ${aabPath} (${aabMb} MB)`);
+          console.log('============================================================');
+
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            const summary = [
+              '## Angel Live Android Release Signing Fingerprints',
+              '',
+              '- **Application ID:** `com.angellive.app`',
+              `- **Version Name:** \`${versionName}\``,
+              `- **Version Code:** \`${versionCode}\``,
+              `- **SHA-1:** \`${certSha1Firebase}\``,
+              `- **SHA-256:** \`${certSha256Firebase}\``,
+              `- **Signed APK:** \`app-release.apk\` (${apkMb} MB)`,
+              `- **Signed AAB:** \`app-release.aab\` (${aabMb} MB)`,
+              '',
+              'Both `app-release.apk` and `app-release.aab` matched these release keystore fingerprints.',
+              '',
+            ].join('\n');
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary, 'utf8');
+          }
+          VERIFYEOF
 
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
