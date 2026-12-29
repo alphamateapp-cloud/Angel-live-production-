@@ -3,17 +3,75 @@ apply plugin: 'com.android.application'
 def keystorePropertiesFile = rootProject.file("keystore.properties")
 def keystoreProperties = new Properties()
 if (keystorePropertiesFile.exists()) {
-    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+    keystorePropertiesFile.withInputStream { stream ->
+        keystoreProperties.load(stream)
+    }
 }
 
-def releaseStoreFilePath = keystoreProperties.getProperty("storeFile") ?: System.getenv("ANDROID_KEYSTORE_PATH")
-def releaseStorePassword = keystoreProperties.getProperty("storePassword") ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
-def releaseKeyAlias = keystoreProperties.getProperty("keyAlias") ?: System.getenv("ANDROID_KEY_ALIAS")
-def releaseKeyPassword = keystoreProperties.getProperty("keyPassword") ?: System.getenv("ANDROID_KEY_PASSWORD")
-def hasReleaseSigning = releaseStoreFilePath && releaseStorePassword && releaseKeyAlias && releaseKeyPassword && file(releaseStoreFilePath).exists()
+def resolveSigningValue = { String propKey, List<String> envKeys ->
+    def fromProp = keystoreProperties.getProperty(propKey)
+    if (fromProp != null && !fromProp.trim().isEmpty()) {
+        return fromProp.trim()
+    }
+    for (String envKey : envKeys) {
+        def fromEnv = System.getenv(envKey)
+        if (fromEnv != null && !fromEnv.trim().isEmpty()) {
+            return fromEnv.trim()
+        }
+    }
+    return null
+}
 
-def appVersionCode = project.hasProperty("versionCode") ? project.property("versionCode").toInteger() : 1
-def appVersionName = project.hasProperty("versionName") ? project.property("versionName").toString() : "1.0.0"
+def releaseStoreFilePath = resolveSigningValue("storeFile", ["KEYSTORE_PATH", "ANDROID_KEYSTORE_PATH"])
+def releaseStorePassword = resolveSigningValue("storePassword", ["KEYSTORE_PASSWORD", "ANDROID_KEYSTORE_PASSWORD"])
+def releaseKeyAlias = resolveSigningValue("keyAlias", ["KEY_ALIAS", "ANDROID_KEY_ALIAS"])
+def releaseKeyPassword = resolveSigningValue("keyPassword", ["KEY_PASSWORD", "ANDROID_KEY_PASSWORD"])
+def releaseKeystoreFile = releaseStoreFilePath ? file(releaseStoreFilePath) : null
+def hasReleaseSigning = (
+    releaseKeystoreFile != null &&
+    releaseKeystoreFile.exists() &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+)
+
+def rawVersionCode = project.hasProperty("versionCode")
+    ? project.property("versionCode").toString().trim()
+    : (System.getenv("ANDROID_VERSION_CODE") ?: "1").trim()
+if (!rawVersionCode.isInteger() || rawVersionCode.toInteger() < 1) {
+    throw new GradleException("Invalid Android versionCode '${rawVersionCode}'. Must be a positive integer >= 1.")
+}
+def appVersionCode = rawVersionCode.toInteger()
+
+def appVersionName = project.hasProperty("versionName")
+    ? project.property("versionName").toString().trim()
+    : (System.getenv("ANDROID_VERSION_NAME") ?: "1.0.0").trim()
+if (appVersionName.isEmpty()) {
+    appVersionName = "1.0.0"
+}
+
+def isReleaseTaskRequested = gradle.startParameter.taskNames.any { taskName ->
+    taskName.toLowerCase().contains("release")
+}
+def requireReleaseSigning = (
+    (project.hasProperty("requireReleaseSigning") && project.property("requireReleaseSigning").toString().equalsIgnoreCase("true")) ||
+    "true".equalsIgnoreCase(System.getenv("CI") ?: "")
+)
+
+if (isReleaseTaskRequested && requireReleaseSigning && !hasReleaseSigning) {
+    def missing = []
+    if (!releaseStoreFilePath) {
+        missing << "KEYSTORE_PATH (decoded from SIGNING_KEYSTORE_BASE64)"
+    } else if (!releaseKeystoreFile.exists()) {
+        missing << "Keystore file does not exist at KEYSTORE_PATH (${releaseStoreFilePath})"
+    }
+    if (!releaseStorePassword) missing << "KEYSTORE_PASSWORD"
+    if (!releaseKeyAlias) missing << "KEY_ALIAS"
+    if (!releaseKeyPassword) missing << "KEY_PASSWORD"
+    throw new GradleException(
+        "Android release signing configuration is incomplete. Missing: " + missing.join(", ")
+    )
+}
 
 android {
     namespace "com.angellive.app"
@@ -35,12 +93,13 @@ android {
     signingConfigs {
         release {
             if (hasReleaseSigning) {
-                storeFile file(releaseStoreFilePath)
+                storeFile releaseKeystoreFile
                 storePassword releaseStorePassword
                 keyAlias releaseKeyAlias
                 keyPassword releaseKeyPassword
-                v1SigningEnabled true
-                v2SigningEnabled true
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
             }
         }
     }
@@ -52,8 +111,6 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
-            } else {
-                signingConfig signingConfigs.debug
             }
         }
     }

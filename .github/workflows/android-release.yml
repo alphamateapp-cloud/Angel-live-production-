@@ -1,34 +1,121 @@
-name: Build Android Release APK & AAB
+name: Angel Live — Android Release Signing & Build
 
 on:
   push:
-    branches:
-      - main
-      - master
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
-      api_base_url:
-        description: 'Railway Backend HTTPS URL (optional if VITE_API_BASE_URL secret is set)'
+      version_name:
+        description: 'Version Name (optional, e.g. 1.0.1 — auto-detected from git tag if blank)'
         required: false
         default: ''
         type: string
-      version_name:
-        description: 'Android Version Name (e.g. 1.0.0)'
-        required: false
-        default: '1.0.0'
-        type: string
       version_code:
-        description: 'Android Version Code (integer, increment each Play Store upload)'
+        description: 'Version Code (optional integer >= 1 — auto-calculated monotonically if blank)'
         required: false
-        default: '1'
+        default: ''
+        type: string
+      api_base_url:
+        description: 'Railway Backend HTTPS URL (optional — uses VITE_API_BASE_URL secret if blank)'
+        required: false
+        default: ''
         type: string
 
+permissions:
+  contents: write
+
 jobs:
-  build-android:
+  android-release:
+    name: Build & Sign Android Release (APK + AAB)
     runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repository
+      - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Required Signing Secrets
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=()
+          [ -z "${SIGNING_KEYSTORE_BASE64}" ] && MISSING+=("SIGNING_KEYSTORE_BASE64")
+          [ -z "${KEYSTORE_PASSWORD}" ] && MISSING+=("KEYSTORE_PASSWORD")
+          [ -z "${KEY_ALIAS}" ] && MISSING+=("KEY_ALIAS")
+          [ -z "${KEY_PASSWORD}" ] && MISSING+=("KEY_PASSWORD")
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions signing secret(s): ${MISSING[*]}"
+            exit 1
+          fi
+          echo "All four required Android release signing secrets are present."
+
+      - name: Resolve Android versionName & versionCode
+        id: version
+        env:
+          INPUT_VERSION_NAME: ${{ github.event.inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          GITHUB_REF_TYPE_VAL: ${{ github.ref_type }}
+          GITHUB_RUN_NUMBER_VAL: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          RAW_NAME=""
+          RELEASE_TAG=""
+
+          if [ "${GITHUB_REF_TYPE_VAL}" = "tag" ]; then
+            RELEASE_TAG="${GITHUB_REF_NAME_VAL}"
+            RAW_NAME="${RELEASE_TAG#v}"
+          elif [ -n "${INPUT_VERSION_NAME}" ]; then
+            RAW_NAME="${INPUT_VERSION_NAME#v}"
+          else
+            LATEST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+            if [ -n "${LATEST_TAG}" ]; then
+              RAW_NAME="${LATEST_TAG#v}"
+            else
+              RAW_NAME="1.0.0"
+            fi
+          fi
+
+          VERSION_NAME="${RAW_NAME}"
+
+          if [ -n "${INPUT_VERSION_CODE}" ]; then
+            if ! [[ "${INPUT_VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
+              echo "::error::Invalid version_code '${INPUT_VERSION_CODE}'. Must be a positive integer >= 1."
+              exit 1
+            fi
+            VERSION_CODE="${INPUT_VERSION_CODE}"
+          elif [[ "${VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR="${BASH_REMATCH[1]}"
+            MINOR="${BASH_REMATCH[2]}"
+            PATCH="${BASH_REMATCH[3]}"
+            SEMVER_CODE=$(( 10#${MAJOR} * 1000000 + 10#${MINOR} * 10000 + 10#${PATCH} * 100 ))
+            if [ "${GITHUB_REF_TYPE_VAL}" = "tag" ] || [ -n "${INPUT_VERSION_NAME}" ]; then
+              VERSION_CODE="${SEMVER_CODE}"
+            else
+              OFFSET=$(( (10#${GITHUB_RUN_NUMBER_VAL} % 99) + 1 ))
+              VERSION_CODE=$(( SEMVER_CODE + OFFSET ))
+            fi
+          else
+            VERSION_CODE=$(( 1000000 + 10#${GITHUB_RUN_NUMBER_VAL} ))
+          fi
+
+          if [ "${VERSION_CODE}" -lt 1 ] || [ "${VERSION_CODE}" -gt 2100000000 ]; then
+            echo "::error::Calculated versionCode (${VERSION_CODE}) is out of Google Play bounds (1..2100000000)."
+            exit 1
+          fi
+
+          echo "ANDROID_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "ANDROID_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "Resolved release version: versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, tag=${RELEASE_TAG:-none}"
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -41,7 +128,7 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Install dependencies
+      - name: Install Dependencies
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build Web Bundle & Sync Capacitor Android
@@ -49,48 +136,248 @@ jobs:
           INPUT_API_URL: ${{ github.event.inputs.api_base_url }}
           SECRET_API_URL: ${{ secrets.VITE_API_BASE_URL }}
         run: |
+          set -euo pipefail
           API_URL="${INPUT_API_URL:-$SECRET_API_URL}"
-          export VITE_API_BASE_URL="$API_URL"
+          export VITE_API_BASE_URL="${API_URL}"
           npm run build
           npx cap sync android
 
-      - name: Prepare Android Release Keystore (if configured in GitHub Secrets)
+      - name: Decode & Verify Release Keystore Temporarily
         env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/angel-live-release.jks
-            echo "ANDROID_KEYSTORE_PATH=../angel-live-release.jks" >> "$GITHUB_ENV"
-            echo "Release keystore decoded and enabled."
-          else
-            echo "ANDROID_KEYSTORE_PATH=" >> "$GITHUB_ENV"
-            echo "No release keystore secret found; building installable APK signed with debug key."
+          set -euo pipefail
+          KEYSTORE_FILE="${RUNNER_TEMP}/angel-live-release.jks"
+          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_FILE}"
+          chmod 600 "${KEYSTORE_FILE}"
+
+          if [ ! -s "${KEYSTORE_FILE}" ]; then
+            echo "::error::Decoded keystore file is empty. Verify SIGNING_KEYSTORE_BASE64."
+            exit 1
           fi
 
-      - name: Build Release APK & Play Store AAB
+          KEYTOOL_OUT="$(keytool -list -v -keystore "${KEYSTORE_FILE}" -storepass "${KEYSTORE_PASSWORD}" -alias "${KEY_ALIAS}")"
+          KEYSTORE_SHA1_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iE 'SHA-?1:' | head -n 1 | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d '[:space:]')"
+          KEYSTORE_SHA256_RAW="$(printf '%s\n' "${KEYTOOL_OUT}" | grep -iE 'SHA-?256:' | head -n 1 | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d '[:space:]')"
+
+          KEYSTORE_SHA1_HEX="$(printf '%s' "${KEYSTORE_SHA1_RAW}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          KEYSTORE_SHA256_HEX="$(printf '%s' "${KEYSTORE_SHA256_RAW}" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
+          if ! [[ "${KEYSTORE_SHA1_HEX}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not extract valid SHA-1 certificate fingerprint from keystore for alias '${KEY_ALIAS}'."
+            exit 1
+          fi
+          if ! [[ "${KEYSTORE_SHA256_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not extract valid SHA-256 certificate fingerprint from keystore for alias '${KEY_ALIAS}'."
+            exit 1
+          fi
+
+          KEYSTORE_SHA1_COLON="$(printf '%s' "${KEYSTORE_SHA1_HEX}" | tr '[:lower:]' '[:upper:]' | sed -E 's/(..)/\1:/g; s/:$//')"
+          KEYSTORE_SHA256_COLON="$(printf '%s' "${KEYSTORE_SHA256_HEX}" | tr '[:lower:]' '[:upper:]' | sed -E 's/(..)/\1:/g; s/:$//')"
+
+          echo "KEYSTORE_PATH=${KEYSTORE_FILE}" >> "$GITHUB_ENV"
+          echo "EXPECTED_CERT_SHA1=${KEYSTORE_SHA1_HEX}" >> "$GITHUB_ENV"
+          echo "EXPECTED_CERT_SHA256=${KEYSTORE_SHA256_HEX}" >> "$GITHUB_ENV"
+          echo "CERT_SHA1_FIREBASE=${KEYSTORE_SHA1_COLON}" >> "$GITHUB_ENV"
+          echo "CERT_SHA256_FIREBASE=${KEYSTORE_SHA256_COLON}" >> "$GITHUB_ENV"
+
+          echo "============================================================"
+          echo "Angel Live Release Keystore Certificate Fingerprints"
+          echo "Application ID : com.angellive.app"
+          echo "SHA-1          : ${KEYSTORE_SHA1_COLON}"
+          echo "SHA-256        : ${KEYSTORE_SHA256_COLON}"
+          echo "============================================================"
+
+      - name: Build Signed Android Release APK & AAB
         working-directory: android
         env:
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          APP_VERSION_CODE: ${{ github.event.inputs.version_code || '1' }}
-          APP_VERSION_NAME: ${{ github.event.inputs.version_name || '1.0.0' }}
+          KEYSTORE_PATH: ${{ env.KEYSTORE_PATH }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ANDROID_VERSION_CODE: ${{ env.ANDROID_VERSION_CODE }}
+          ANDROID_VERSION_NAME: ${{ env.ANDROID_VERSION_NAME }}
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
           ./gradlew assembleRelease bundleRelease --no-daemon \
-            -PversionCode="${APP_VERSION_CODE}" \
-            -PversionName="${APP_VERSION_NAME}"
+            -PrequireReleaseSigning=true \
+            -PversionCode="${ANDROID_VERSION_CODE}" \
+            -PversionName="${ANDROID_VERSION_NAME}"
 
-      - name: Upload Release APK Artifact
+      - name: Verify Signed APK & AAB Fingerprints & Save Fingerprints File
+        env:
+          EXPECTED_CERT_SHA1: ${{ env.EXPECTED_CERT_SHA1 }}
+          EXPECTED_CERT_SHA256: ${{ env.EXPECTED_CERT_SHA256 }}
+          CERT_SHA1_FIREBASE: ${{ env.CERT_SHA1_FIREBASE }}
+          CERT_SHA256_FIREBASE: ${{ env.CERT_SHA256_FIREBASE }}
+          ANDROID_VERSION_NAME: ${{ env.ANDROID_VERSION_NAME }}
+          ANDROID_VERSION_CODE: ${{ env.ANDROID_VERSION_CODE }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          AAB_PATH="android/app/build/outputs/bundle/release/app-release.aab"
+          FINGERPRINT_FILE="${RUNNER_TEMP}/angel-live-signing-fingerprints.txt"
+
+          if [ ! -s "${APK_PATH}" ]; then
+            echo "::error::Expected signed APK not found at ${APK_PATH}"
+            exit 1
+          fi
+          if [ ! -s "${AAB_PATH}" ]; then
+            echo "::error::Expected signed AAB not found at ${AAB_PATH}"
+            exit 1
+          fi
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${APKSIGNER}" ] || [ ! -x "${APKSIGNER}" ]; then
+            echo "::error::Could not locate Android SDK apksigner under ${SDK_ROOT}/build-tools"
+            exit 1
+          fi
+
+          echo "Verifying APK signature with ${APKSIGNER}..."
+          APK_VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_PATH}")"
+          echo "${APK_VERIFY_OUT}"
+          APK_SHA1="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -i 'Signer #1 certificate SHA-1 digest:' | head -n 1 | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          APK_SHA256="$(printf '%s\n' "${APK_VERIFY_OUT}" | grep -i 'Signer #1 certificate SHA-256 digest:' | head -n 1 | awk '{print $NF}' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+
+          if printf '%s\n' "${APK_VERIFY_OUT}" | grep -qi 'CN=Android Debug'; then
+            echo "::error::APK was signed with Android Debug certificate instead of the release keystore!"
+            exit 1
+          fi
+
+          echo "Verifying AAB signature with jarsigner..."
+          JARSIGNER_OUT="$(jarsigner -verify "${AAB_PATH}")"
+          echo "${JARSIGNER_OUT}"
+          if ! printf '%s\n' "${JARSIGNER_OUT}" | grep -q 'jar verified.'; then
+            echo "::error::AAB signature verification failed (jar not verified)."
+            exit 1
+          fi
+          AAB_CERT_OUT="$(keytool -printcert -jarfile "${AAB_PATH}")"
+          AAB_SHA1="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iE 'SHA-?1:' | head -n 1 | sed -E 's/.*SHA-?1:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+          AAB_SHA256="$(printf '%s\n' "${AAB_CERT_OUT}" | grep -iE 'SHA-?256:' | head -n 1 | sed -E 's/.*SHA-?256:[[:space:]]*//I' | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')"
+
+          if printf '%s\n' "${AAB_CERT_OUT}" | grep -qi 'CN=Android Debug'; then
+            echo "::error::AAB was signed with Android Debug certificate instead of the release keystore!"
+            exit 1
+          fi
+
+          if [ -z "${APK_SHA1}" ] || [ "${APK_SHA1}" != "${EXPECTED_CERT_SHA1}" ]; then
+            echo "::error::APK SHA-1 fingerprint does not match the configured release keystore!"
+            exit 1
+          fi
+          if [ -z "${APK_SHA256}" ] || [ "${APK_SHA256}" != "${EXPECTED_CERT_SHA256}" ]; then
+            echo "::error::APK SHA-256 fingerprint does not match the configured release keystore!"
+            exit 1
+          fi
+          if [ -z "${AAB_SHA1}" ] || [ "${AAB_SHA1}" != "${EXPECTED_CERT_SHA1}" ]; then
+            echo "::error::AAB SHA-1 fingerprint does not match the configured release keystore!"
+            exit 1
+          fi
+          if [ -z "${AAB_SHA256}" ] || [ "${AAB_SHA256}" != "${EXPECTED_CERT_SHA256}" ]; then
+            echo "::error::AAB SHA-256 fingerprint does not match the configured release keystore!"
+            exit 1
+          fi
+
+          printf '%s\n' \
+            "ANGEL LIVE — ANDROID RELEASE SIGNING FINGERPRINTS" \
+            "=================================================" \
+            "Application ID : com.angellive.app" \
+            "Version Name   : ${ANDROID_VERSION_NAME}" \
+            "Version Code   : ${ANDROID_VERSION_CODE}" \
+            "Release Tag    : ${RELEASE_TAG:-manual-dispatch}" \
+            "" \
+            "Firebase Console Fingerprints (Register Manually under Project Settings -> Your apps -> com.angellive.app):" \
+            "SHA-1   : ${CERT_SHA1_FIREBASE}" \
+            "SHA-256 : ${CERT_SHA256_FIREBASE}" \
+            "" \
+            "Signature Verification Status:" \
+            "- Keystore SHA-1 & SHA-256 : Verified" \
+            "- app-release.apk          : Verified (matches release keystore)" \
+            "- app-release.aab          : Verified (matches release keystore)" \
+            > "${FINGERPRINT_FILE}"
+
+          echo "============================================================"
+          echo "VERIFIED RELEASE SIGNING FINGERPRINTS (APK & AAB MATCH)"
+          echo "SHA-1   : ${CERT_SHA1_FIREBASE}"
+          echo "SHA-256 : ${CERT_SHA256_FIREBASE}"
+          echo "============================================================"
+          ls -lh "${APK_PATH}" "${AAB_PATH}" "${FINGERPRINT_FILE}"
+
+          {
+            echo "## Angel Live Android Release Signing Fingerprints"
+            echo ""
+            echo "- **Application ID:** \`com.angellive.app\`"
+            echo "- **Version Name:** \`${ANDROID_VERSION_NAME}\`"
+            echo "- **Version Code:** \`${ANDROID_VERSION_CODE}\`"
+            echo "- **SHA-1:** \`${CERT_SHA1_FIREBASE}\`"
+            echo "- **SHA-256:** \`${CERT_SHA256_FIREBASE}\`"
+            echo ""
+            echo "Both \`app-release.apk\` and \`app-release.aab\` matched these release keystore fingerprints."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: angel-live-release-apk
-          path: android/app/build/outputs/apk/release/*.apk
+          name: angel-live-v${{ env.ANDROID_VERSION_NAME }}-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
 
-      - name: Upload Google Play Release AAB Artifact
+      - name: Upload Signed Release AAB Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: angel-live-release-aab
-          path: android/app/build/outputs/bundle/release/*.aab
+          name: angel-live-v${{ env.ANDROID_VERSION_NAME }}-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
+
+      - name: Upload Signing Fingerprints Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: angel-live-v${{ env.ANDROID_VERSION_NAME }}-signing-fingerprints
+          path: ${{ runner.temp }}/angel-live-signing-fingerprints.txt
+          if-no-files-found: error
+
+      - name: Create or Update GitHub Release on Tag Push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ env.RELEASE_TAG }}
+          ANDROID_VERSION_NAME: ${{ env.ANDROID_VERSION_NAME }}
+          ANDROID_VERSION_CODE: ${{ env.ANDROID_VERSION_CODE }}
+          CERT_SHA1_FIREBASE: ${{ env.CERT_SHA1_FIREBASE }}
+          CERT_SHA256_FIREBASE: ${{ env.CERT_SHA256_FIREBASE }}
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          AAB_PATH="android/app/build/outputs/bundle/release/app-release.aab"
+          FINGERPRINT_FILE="${RUNNER_TEMP}/angel-live-signing-fingerprints.txt"
+
+          NOTES="$(printf '%s\n' \
+            "## Angel Live Android Release ${RELEASE_TAG}" \
+            "" \
+            "- **Application ID:** \`com.angellive.app\`" \
+            "- **Version Name:** \`${ANDROID_VERSION_NAME}\`" \
+            "- **Version Code:** \`${ANDROID_VERSION_CODE}\`" \
+            "- **Signing Key SHA-1:** \`${CERT_SHA1_FIREBASE}\`" \
+            "- **Signing Key SHA-256:** \`${CERT_SHA256_FIREBASE}\`" \
+            "" \
+            "### Attached Signed Release Files" \
+            "- \`app-release.apk\` — Signed Android Release APK (direct install)" \
+            "- \`app-release.aab\` — Signed Android App Bundle (Google Play Console)" \
+            "- \`angel-live-signing-fingerprints.txt\` — Verified SHA-1 & SHA-256 fingerprints for Firebase Console")"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${APK_PATH}" "${AAB_PATH}" "${FINGERPRINT_FILE}" --clobber
+            gh release edit "${RELEASE_TAG}" --title "Angel Live ${RELEASE_TAG}" --notes "${NOTES}"
+          else
+            gh release create "${RELEASE_TAG}" "${APK_PATH}" "${AAB_PATH}" "${FINGERPRINT_FILE}" \
+              --title "Angel Live ${RELEASE_TAG}" \
+              --notes "${NOTES}"
+          fi
+
+      - name: Clean Up Temporary Keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/angel-live-release.jks"
