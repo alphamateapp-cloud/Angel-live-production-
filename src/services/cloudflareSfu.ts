@@ -21,6 +21,8 @@ interface SfuCallbacks {
   onRemoteStreamRemoved?: (uid: string) => void;
   onSpeakingChange?: (speakingUids: Set<string>) => void;
   onAudioAutoplayBlocked?: () => void;
+  onAudioUnlocked?: () => void;
+  onSessionRepublished?: (info: SfuPublishedInfo) => void;
 }
 
 interface RemotePulledMeta {
@@ -30,32 +32,51 @@ interface RemotePulledMeta {
   mid: string;
 }
 
+const DEFAULT_SFU_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.cloudflare.com:3478'] },
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
+
+let cachedSfuIceServers: RTCIceServer[] | null = null;
+let cachedSfuIceFetchedAt = 0;
+const SFU_ICE_CACHE_TTL_MS = 10 * 60 * 1000;
+
 async function sfuFetch<T>(
   path: string,
   method: 'GET' | 'POST' | 'PUT',
-  body?: unknown
+  body?: unknown,
+  timeoutMs = 7000
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const token = await auth.currentUser?.getIdToken();
   if (!token) {
     throw new Error('Authentication required for Cloudflare SFU.');
   }
-  const res = await fetch(apiUrl(path), {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  const data = (await res.json().catch(() => ({}))) as T;
-  return { ok: res.ok, status: res.status, data };
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(apiUrl(path), {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as T;
+    return { ok: res.ok, status: res.status, data };
+  } catch {
+    return { ok: false, status: 0, data: {} as T };
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 /**
  * Complete end-to-end Cloudflare Realtime SFU (Calls) WebRTC client for Party & Live rooms.
  * - Publishes local microphone (and optional camera) tracks to Cloudflare SFU
- * - Pulls every other speaker's remote audio/video tracks via serialized SDP renegotiation
- * - Plays all remote audio streams cleanly with speaker mute & autoplay-unlock support
+ * - Pulls every other speaker's remote audio/video tracks per-publisher with automatic retry backoff
+ * - Plays all remote audio streams cleanly with persistent MediaStreams, speaker mute & autoplay-unlock
  * - Tracks live voice activity (speakingUids) using Web Audio API AnalyserNodes
  */
 export class CloudflareRoomSfuClient {
@@ -66,14 +87,25 @@ export class CloudflareRoomSfuClient {
   private localVideoTransceiver: RTCRtpTransceiver | null = null;
   private localAudioTrackName = '';
   private localVideoTrackName = '';
+  private localMuted = false;
+  private lastPublishOptions: { audio: boolean; video: boolean } | null = null;
 
   private pulledByKey = new Map<string, RemotePulledMeta>(); // key = `${sessionId}:${trackName}`
   private midToUid = new Map<string, string>();
+  private latestRemoteDocs: RoomSfuTrack[] = [];
+  private pullRetryCounts = new Map<string, number>();
+  private pullRetryTimer: number | null = null;
+  private recoveryInProgress = false;
+
   private remoteStreams = new Map<string, MediaStream>();
+  private remoteAudioStreams = new Map<string, MediaStream>();
   private remoteAudioEls = new Map<string, HTMLAudioElement>();
 
   private audioCtx: AudioContext | null = null;
-  private analysers = new Map<string, { analyser: AnalyserNode; data: Uint8Array<ArrayBuffer> }>();
+  private analysers = new Map<
+    string,
+    { analyser: AnalyserNode; source: MediaStreamAudioSourceNode; data: Uint8Array<ArrayBuffer> }
+  >();
   private meterInterval: number | null = null;
   private lastSpeakingSignature = '';
 
@@ -99,27 +131,42 @@ export class CloudflareRoomSfuClient {
     return next;
   }
 
+  private async getIceServers(): Promise<RTCIceServer[]> {
+    if (cachedSfuIceServers && Date.now() - cachedSfuIceFetchedAt < SFU_ICE_CACHE_TTL_MS) {
+      return cachedSfuIceServers;
+    }
+    const iceRes = await sfuFetch<{ iceServers?: RTCIceServer[] }>(
+      '/api/sfu/ice-servers',
+      'GET',
+      undefined,
+      2500
+    );
+    if (iceRes.ok && Array.isArray(iceRes.data.iceServers) && iceRes.data.iceServers.length > 0) {
+      const merged = [...iceRes.data.iceServers, ...DEFAULT_SFU_ICE_SERVERS];
+      cachedSfuIceServers = merged;
+      cachedSfuIceFetchedAt = Date.now();
+      return merged;
+    }
+    return DEFAULT_SFU_ICE_SERVERS;
+  }
+
   private async ensureSession(): Promise<string | null> {
     if (this.destroyed) return null;
-    if (this.pc && this.sessionId) return this.sessionId;
+    if (this.pc && this.sessionId && this.pc.signalingState !== 'closed') return this.sessionId;
 
     this.callbacks.onStateChange?.('connecting');
 
-    const iceRes = await sfuFetch<{ iceServers?: RTCIceServer[] }>(
-      '/api/sfu/ice-servers',
-      'GET'
-    );
-    const iceServers =
-      iceRes.ok && Array.isArray(iceRes.data.iceServers) && iceRes.data.iceServers.length > 0
-        ? iceRes.data.iceServers
-        : [{ urls: ['stun:stun.cloudflare.com:3478'] }];
+    const iceServers = await this.getIceServers();
+    if (this.destroyed) return null;
 
     const pc = new RTCPeerConnection({
       iceServers,
       bundlePolicy: 'max-bundle',
+      iceCandidatePoolSize: 4,
     });
 
     pc.ontrack = (event) => {
+      if (this.destroyed) return;
       const mid = event.transceiver?.mid || '';
       const uid = this.midToUid.get(mid);
       if (!uid) return;
@@ -146,12 +193,28 @@ export class CloudflareRoomSfuClient {
       this.callbacks.onRemoteStream?.(uid, new MediaStream(stream.getTracks()));
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (this.destroyed || this.pc !== pc) return;
+      const state = pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        this.callbacks.onStateChange?.('connected');
+        // Ensure all remote audio elements play once media transport is live
+        this.remoteStreams.forEach((stream, uid) => {
+          if (stream.getAudioTracks().length > 0) {
+            this.attachRemoteAudio(uid, stream);
+          }
+        });
+      } else if (state === 'failed') {
+        void this.recoverSession();
+      }
+    };
+
     pc.onconnectionstatechange = () => {
-      if (this.destroyed) return;
+      if (this.destroyed || this.pc !== pc) return;
       if (pc.connectionState === 'connected') {
         this.callbacks.onStateChange?.('connected');
       } else if (pc.connectionState === 'failed') {
-        this.callbacks.onStateChange?.('error', 'Voice connection interrupted');
+        void this.recoverSession();
       }
     };
 
@@ -186,6 +249,84 @@ export class CloudflareRoomSfuClient {
     return this.sessionId;
   }
 
+  private async waitForIceConnectedBrief(pc: RTCPeerConnection, maxMs = 1100): Promise<void> {
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        pc.removeEventListener('iceconnectionstatechange', onState);
+        resolve();
+      };
+      const onState = () => {
+        if (
+          pc.iceConnectionState === 'connected' ||
+          pc.iceConnectionState === 'completed' ||
+          pc.iceConnectionState === 'failed' ||
+          pc.iceConnectionState === 'closed'
+        ) {
+          done();
+        }
+      };
+      const timer = window.setTimeout(done, maxMs);
+      pc.addEventListener('iceconnectionstatechange', onState);
+    });
+  }
+
+  private async recoverSession(): Promise<void> {
+    if (this.destroyed || this.recoveryInProgress) return;
+    this.recoveryInProgress = true;
+    try {
+      await this.enqueue(async () => {
+        if (this.destroyed) return;
+        await this.resetPeerSessionInternal();
+        const prevPub = this.lastPublishOptions;
+        if (prevPub && (prevPub.audio || prevPub.video)) {
+          const info = await this.publishLocalMediaInternal({
+            audio: prevPub.audio,
+            video: prevPub.video,
+            initialMuted: this.localMuted,
+          });
+          if (info) {
+            this.callbacks.onSessionRepublished?.(info);
+          }
+        }
+        if (this.latestRemoteDocs.length > 0) {
+          await this.syncRemoteTracksInternal(this.latestRemoteDocs);
+        }
+      });
+    } finally {
+      this.recoveryInProgress = false;
+    }
+  }
+
+  private async resetPeerSessionInternal(): Promise<void> {
+    if (this.pc) {
+      try {
+        this.pc.ontrack = null;
+        this.pc.oniceconnectionstatechange = null;
+        this.pc.onconnectionstatechange = null;
+        this.pc.close();
+      } catch {
+        // Ignore
+      }
+      this.pc = null;
+    }
+    this.sessionId = null;
+    this.localAudioTransceiver = null;
+    this.localVideoTransceiver = null;
+    this.localAudioTrackName = '';
+    this.localVideoTrackName = '';
+    this.pulledByKey.clear();
+    this.midToUid.clear();
+    this.pullRetryCounts.clear();
+    for (const uid of Array.from(this.remoteAudioEls.keys())) {
+      this.removeRemoteUserAudio(uid);
+    }
+  }
+
   /**
    * Publishes local microphone (and optional camera) to Cloudflare Realtime SFU.
    */
@@ -194,141 +335,157 @@ export class CloudflareRoomSfuClient {
     video: boolean;
     initialMuted?: boolean;
   }): Promise<SfuPublishedInfo | null> {
-    return this.enqueue(async () => {
-      if (this.destroyed) return null;
+    return this.enqueue(() => this.publishLocalMediaInternal(options));
+  }
 
-      const sessionId = await this.ensureSession();
-      if (!sessionId || !this.pc) return null;
+  private async publishLocalMediaInternal(options: {
+    audio: boolean;
+    video: boolean;
+    initialMuted?: boolean;
+  }): Promise<SfuPublishedInfo | null> {
+    if (this.destroyed) return null;
 
-      // Reuse already published tracks if matching
-      if (this.localStream && this.localAudioTrackName) {
-        const hasVideo = Boolean(this.localVideoTrackName);
-        if (hasVideo === options.video) {
-          this.setLocalAudioMuted(Boolean(options.initialMuted));
-          return {
-            sfuSessionId: sessionId,
-            audioTrackName: this.localAudioTrackName,
-            videoTrackName: this.localVideoTrackName,
-          };
-        }
+    const sessionId = await this.ensureSession();
+    if (!sessionId || !this.pc) return null;
+
+    this.lastPublishOptions = { audio: options.audio, video: options.video };
+
+    // Reuse already published tracks if matching
+    if (this.localStream && this.localAudioTrackName) {
+      const hasVideo = Boolean(this.localVideoTrackName);
+      if (hasVideo === options.video) {
+        this.setLocalAudioMuted(Boolean(options.initialMuted));
+        return {
+          sfuSessionId: sessionId,
+          audioTrackName: this.localAudioTrackName,
+          videoTrackName: this.localVideoTrackName,
+        };
       }
+    }
 
-      // Stop any previous local media before republishing
-      await this.unpublishLocalMediaInternal();
+    // Stop any previous local media cleanly before republishing
+    await this.unpublishLocalMediaInternal(false);
 
-      const isPortraitViewport =
-        typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
-      const naturalVideoConstraints: MediaTrackConstraints = isPortraitViewport
+    const activeSessionId = await this.ensureSession();
+    if (!activeSessionId || !this.pc) return null;
+
+    const isPortraitViewport =
+      typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    const naturalVideoConstraints: MediaTrackConstraints = isPortraitViewport
+      ? {
+          facingMode: this.facingMode,
+          frameRate: { ideal: 24, max: 30 },
+        }
+      : {
+          facingMode: this.facingMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 24, max: 30 },
+        };
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: options.audio
         ? {
-            facingMode: this.facingMode,
-            frameRate: { ideal: 24, max: 30 },
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
           }
-        : {
-            facingMode: this.facingMode,
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 24, max: 30 },
-          };
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: options.audio
-          ? {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            }
-          : false,
-        video: options.video ? naturalVideoConstraints : false,
-      });
-
-      if (this.destroyed) {
-        stream.getTracks().forEach((t) => t.stop());
-        return null;
-      }
-
-      this.localStream = stream;
-      const audioTrack = stream.getAudioTracks()[0];
-      const videoTrack = stream.getVideoTracks()[0];
-
-      if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
-        try {
-          const caps = videoTrack.getCapabilities() as { zoom?: { min?: number; max?: number } };
-          if (caps?.zoom && typeof caps.zoom.min === 'number') {
-            await videoTrack.applyConstraints({
-              advanced: [{ zoom: caps.zoom.min } as MediaTrackConstraintSet],
-            });
-          }
-        } catch {
-          // Safe fallback if zoom constraint unsupported
-        }
-      }
-
-      if (audioTrack) {
-        audioTrack.enabled = !options.initialMuted;
-        this.localAudioTransceiver = this.pc.addTransceiver(audioTrack, {
-          direction: 'sendonly',
-        });
-        this.attachVoiceMeter(this.selfUid, new MediaStream([audioTrack]));
-      }
-      if (videoTrack) {
-        this.localVideoTransceiver = this.pc.addTransceiver(videoTrack, {
-          direction: 'sendonly',
-        });
-      }
-
-      const offer = await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
-
-      const tracksPayload: Array<{ location: 'local'; mid: string; trackName: string }> = [];
-      const nonce = Date.now().toString(36);
-
-      if (audioTrack && this.localAudioTransceiver?.mid) {
-        this.localAudioTrackName = `aud_${this.selfUid}_${nonce}`;
-        tracksPayload.push({
-          location: 'local',
-          mid: this.localAudioTransceiver.mid,
-          trackName: this.localAudioTrackName,
-        });
-      }
-      if (videoTrack && this.localVideoTransceiver?.mid) {
-        this.localVideoTrackName = `vid_${this.selfUid}_${nonce}`;
-        tracksPayload.push({
-          location: 'local',
-          mid: this.localVideoTransceiver.mid,
-          trackName: this.localVideoTrackName,
-        });
-      }
-
-      if (tracksPayload.length === 0) return null;
-
-      const pubRes = await sfuFetch<{
-        sessionDescription?: RTCSessionDescriptionInit;
-        error?: string;
-      }>(`/api/sfu/sessions/${encodeURIComponent(sessionId)}/tracks/new`, 'POST', {
-        sessionDescription: {
-          type: this.pc.localDescription?.type || 'offer',
-          sdp: this.pc.localDescription?.sdp || offer.sdp,
-        },
-        tracks: tracksPayload,
-      });
-
-      if (!pubRes.ok || !pubRes.data.sessionDescription) {
-        this.callbacks.onStateChange?.(
-          'error',
-          pubRes.data.error || 'Failed to publish voice to SFU'
-        );
-        return null;
-      }
-
-      await this.pc.setRemoteDescription(pubRes.data.sessionDescription);
-      this.callbacks.onStateChange?.('connected');
-
-      return {
-        sfuSessionId: sessionId,
-        audioTrackName: this.localAudioTrackName,
-        videoTrackName: this.localVideoTrackName,
-      };
+        : false,
+      video: options.video ? naturalVideoConstraints : false,
     });
+
+    if (this.destroyed || !this.pc) {
+      stream.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+
+    this.localStream = stream;
+    const audioTrack = stream.getAudioTracks()[0];
+    const videoTrack = stream.getVideoTracks()[0];
+
+    if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+      try {
+        const caps = videoTrack.getCapabilities() as { zoom?: { min?: number; max?: number } };
+        if (caps?.zoom && typeof caps.zoom.min === 'number') {
+          await videoTrack.applyConstraints({
+            advanced: [{ zoom: caps.zoom.min } as MediaTrackConstraintSet],
+          });
+        }
+      } catch {
+        // Safe fallback if zoom constraint unsupported
+      }
+    }
+
+    this.localMuted = Boolean(options.initialMuted);
+    if (audioTrack) {
+      audioTrack.enabled = !this.localMuted;
+      this.localAudioTransceiver = this.pc.addTransceiver(audioTrack, {
+        direction: 'sendonly',
+      });
+      this.attachVoiceMeter(this.selfUid, new MediaStream([audioTrack]));
+    }
+    if (videoTrack) {
+      this.localVideoTransceiver = this.pc.addTransceiver(videoTrack, {
+        direction: 'sendonly',
+      });
+    }
+
+    const offer = await this.pc.createOffer();
+    await this.pc.setLocalDescription(offer);
+
+    const tracksPayload: Array<{ location: 'local'; mid: string; trackName: string }> = [];
+    const nonce = Date.now().toString(36);
+
+    if (audioTrack && this.localAudioTransceiver?.mid) {
+      this.localAudioTrackName = `aud_${this.selfUid}_${nonce}`;
+      tracksPayload.push({
+        location: 'local',
+        mid: this.localAudioTransceiver.mid,
+        trackName: this.localAudioTrackName,
+      });
+    }
+    if (videoTrack && this.localVideoTransceiver?.mid) {
+      this.localVideoTrackName = `vid_${this.selfUid}_${nonce}`;
+      tracksPayload.push({
+        location: 'local',
+        mid: this.localVideoTransceiver.mid,
+        trackName: this.localVideoTrackName,
+      });
+    }
+
+    if (tracksPayload.length === 0) return null;
+
+    const pubRes = await sfuFetch<{
+      sessionDescription?: RTCSessionDescriptionInit;
+      error?: string;
+    }>(`/api/sfu/sessions/${encodeURIComponent(activeSessionId)}/tracks/new`, 'POST', {
+      sessionDescription: {
+        type: this.pc.localDescription?.type || 'offer',
+        sdp: this.pc.localDescription?.sdp || offer.sdp,
+      },
+      tracks: tracksPayload,
+    });
+
+    if (!pubRes.ok || !pubRes.data.sessionDescription) {
+      this.callbacks.onStateChange?.(
+        'error',
+        pubRes.data.error || 'Failed to publish voice to SFU'
+      );
+      return null;
+    }
+
+    await this.pc.setRemoteDescription(pubRes.data.sessionDescription);
+    // Wait briefly (max 1.1s) for DTLS/ICE to reach Cloudflare edge so viewers pulling this
+    // track immediately get live audio on their very first pull.
+    await this.waitForIceConnectedBrief(this.pc, 1100);
+    this.callbacks.onStateChange?.('connected');
+
+    return {
+      sfuSessionId: activeSessionId,
+      audioTrackName: this.localAudioTrackName,
+      videoTrackName: this.localVideoTrackName,
+    };
   }
 
   public getFacingMode(): 'user' | 'environment' {
@@ -397,11 +554,15 @@ export class CloudflareRoomSfuClient {
 
   public unpublishLocalMedia(): Promise<void> {
     return this.enqueue(async () => {
-      await this.unpublishLocalMediaInternal();
+      await this.unpublishLocalMediaInternal(true);
     });
   }
 
-  private async unpublishLocalMediaInternal(): Promise<void> {
+  private async unpublishLocalMediaInternal(clearLastOptions = true): Promise<void> {
+    if (clearLastOptions) {
+      this.lastPublishOptions = null;
+    }
+
     const midsToClose: Array<{ mid: string }> = [];
     if (this.localAudioTransceiver?.mid) {
       midsToClose.push({ mid: this.localAudioTransceiver.mid });
@@ -415,29 +576,66 @@ export class CloudflareRoomSfuClient {
       this.localStream = null;
     }
 
-    this.analysers.delete(this.selfUid);
+    this.detachVoiceMeter(this.selfUid);
     this.localAudioTrackName = '';
     this.localVideoTrackName = '';
 
     if (this.pc && this.sessionId && midsToClose.length > 0) {
       try {
-        this.localAudioTransceiver?.stop();
-        this.localVideoTransceiver?.stop();
+        if (this.localAudioTransceiver) {
+          this.localAudioTransceiver.direction = 'inactive';
+          await this.localAudioTransceiver.sender.replaceTrack(null).catch(() => undefined);
+        }
+        if (this.localVideoTransceiver) {
+          this.localVideoTransceiver.direction = 'inactive';
+          await this.localVideoTransceiver.sender.replaceTrack(null).catch(() => undefined);
+        }
       } catch {
-        // Ignore transceiver stop errors during teardown
+        // Ignore transceiver mute errors during teardown
       }
       this.localAudioTransceiver = null;
       this.localVideoTransceiver = null;
 
       try {
-        await sfuFetch(
+        // Properly renegotiate track closure with Cloudflare SFU so local & remote SDP stay 100% synced
+        const offer = await this.pc.createOffer();
+        await this.pc.setLocalDescription(offer);
+        const closeRes = await sfuFetch<{ sessionDescription?: RTCSessionDescriptionInit }>(
           `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/tracks/close`,
           'PUT',
-          { tracks: midsToClose, force: true }
+          {
+            tracks: midsToClose,
+            sessionDescription: {
+              type: this.pc.localDescription?.type || 'offer',
+              sdp: this.pc.localDescription?.sdp || offer.sdp,
+            },
+            force: false,
+          }
         );
+        if (closeRes.ok && closeRes.data.sessionDescription) {
+          await this.pc.setRemoteDescription(closeRes.data.sessionDescription);
+        } else {
+          // Fallback: force close and rebuild session cleanly so future seat joins never fail SDP sync
+          await sfuFetch(
+            `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/tracks/close`,
+            'PUT',
+            { tracks: midsToClose, force: true }
+          );
+          await this.resetPeerSessionInternal();
+          if (clearLastOptions && this.latestRemoteDocs.length > 0) {
+            await this.syncRemoteTracksInternal(this.latestRemoteDocs);
+          }
+        }
       } catch {
-        // Ignore network errors on close
+        // Rebuild session cleanly if close renegotiation failed
+        await this.resetPeerSessionInternal();
+        if (clearLastOptions && this.latestRemoteDocs.length > 0) {
+          await this.syncRemoteTracksInternal(this.latestRemoteDocs);
+        }
       }
+    } else {
+      this.localAudioTransceiver = null;
+      this.localVideoTransceiver = null;
     }
   }
 
@@ -446,6 +644,7 @@ export class CloudflareRoomSfuClient {
   }
 
   public setLocalAudioMuted(muted: boolean): void {
+    this.localMuted = muted;
     if (!this.localStream) return;
     this.localStream.getAudioTracks().forEach((track) => {
       track.enabled = !muted;
@@ -456,125 +655,205 @@ export class CloudflareRoomSfuClient {
     this.speakerEnabled = enabled;
     this.remoteAudioEls.forEach((audio) => {
       audio.muted = !enabled;
+      audio.volume = 1.0;
       if (enabled && audio.paused) {
-        void audio.play().catch(() => {
-          this.callbacks.onAudioAutoplayBlocked?.();
-        });
+        void audio
+          .play()
+          .then(() => {
+            this.callbacks.onAudioUnlocked?.();
+          })
+          .catch(() => {
+            this.callbacks.onAudioAutoplayBlocked?.();
+          });
       }
     });
   }
 
   public unlockAudioPlayback(): void {
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
-      void this.audioCtx.resume();
+      void this.audioCtx.resume().catch(() => undefined);
     }
+    let anyUnblocked = false;
     this.remoteAudioEls.forEach((audio) => {
       audio.muted = !this.speakerEnabled;
-      void audio.play().catch(() => undefined);
+      audio.volume = 1.0;
+      if (this.speakerEnabled) {
+        void audio
+          .play()
+          .then(() => {
+            if (!anyUnblocked) {
+              anyUnblocked = true;
+              this.callbacks.onAudioUnlocked?.();
+            }
+          })
+          .catch(() => {
+            this.callbacks.onAudioAutoplayBlocked?.();
+          });
+      }
     });
   }
 
   /**
    * Synchronizes remote speakers from Firestore `/rooms/{roomId}/sfu_tracks`.
-   * Automatically pulls every new remote audio/video track into this participant's WebRTC connection
-   * and cleans up tracks for speakers who left.
+   * Pulls tracks per-publisher so one stale/expired speaker doc can NEVER silence other active speakers,
+   * and retries transient `track_not_found` errors with backoff while the publisher's ICE finishes connecting.
    */
   public syncRemoteTracks(remoteDocs: RoomSfuTrack[]): Promise<void> {
-    return this.enqueue(async () => {
-      if (this.destroyed) return;
+    this.latestRemoteDocs = remoteDocs;
+    return this.enqueue(() => this.syncRemoteTracksInternal(remoteDocs));
+  }
 
-      const others = remoteDocs.filter(
-        (doc) => doc.uid !== this.selfUid && Boolean(doc.sfuSessionId)
-      );
+  private schedulePullRetry(): void {
+    if (this.destroyed || this.pullRetryTimer !== null) return;
+    this.pullRetryTimer = window.setTimeout(() => {
+      this.pullRetryTimer = null;
+      if (!this.destroyed && this.latestRemoteDocs.length > 0) {
+        void this.enqueue(() => this.syncRemoteTracksInternal(this.latestRemoteDocs));
+      }
+    }, 1400);
+  }
 
-      const desiredKeys = new Set<string>();
-      const tracksToPull: Array<{
+  private async syncRemoteTracksInternal(remoteDocs: RoomSfuTrack[]): Promise<void> {
+    if (this.destroyed) return;
+
+    const others = remoteDocs.filter(
+      (doc) => doc.uid !== this.selfUid && Boolean(doc.sfuSessionId)
+    );
+
+    const desiredKeys = new Set<string>();
+    const pendingByPublisher = new Map<
+      string,
+      Array<{
+        uid: string;
+        key: string;
+        remoteSessionId: string;
+        trackName: string;
+      }>
+    >();
+
+    for (const doc of others) {
+      const pubTracks: Array<{
         uid: string;
         key: string;
         remoteSessionId: string;
         trackName: string;
       }> = [];
 
-      for (const doc of others) {
-        if (doc.audioTrackName) {
-          const key = `${doc.sfuSessionId}:${doc.audioTrackName}`;
-          desiredKeys.add(key);
-          if (!this.pulledByKey.has(key)) {
-            tracksToPull.push({
-              uid: doc.uid,
-              key,
-              remoteSessionId: doc.sfuSessionId,
-              trackName: doc.audioTrackName,
-            });
-          }
-        }
-        if (doc.videoTrackName) {
-          const key = `${doc.sfuSessionId}:${doc.videoTrackName}`;
-          desiredKeys.add(key);
-          if (!this.pulledByKey.has(key)) {
-            tracksToPull.push({
-              uid: doc.uid,
-              key,
-              remoteSessionId: doc.sfuSessionId,
-              trackName: doc.videoTrackName,
-            });
-          }
+      if (doc.audioTrackName) {
+        const key = `${doc.sfuSessionId}:${doc.audioTrackName}`;
+        desiredKeys.add(key);
+        if (!this.pulledByKey.has(key)) {
+          pubTracks.push({
+            uid: doc.uid,
+            key,
+            remoteSessionId: doc.sfuSessionId,
+            trackName: doc.audioTrackName,
+          });
         }
       }
-
-      // Remove stale remote tracks whose publishers left
-      const staleMids: Array<{ mid: string }> = [];
-      for (const [key, meta] of Array.from(this.pulledByKey.entries())) {
-        if (!desiredKeys.has(key)) {
-          this.pulledByKey.delete(key);
-          this.midToUid.delete(meta.mid);
-          staleMids.push({ mid: meta.mid });
-
-          const stillHasTracksForUid = Array.from(this.pulledByKey.values()).some(
-            (m) => m.uid === meta.uid
-          );
-          if (!stillHasTracksForUid) {
-            this.removeRemoteUserAudio(meta.uid);
-          }
+      if (doc.videoTrackName) {
+        const key = `${doc.sfuSessionId}:${doc.videoTrackName}`;
+        desiredKeys.add(key);
+        if (!this.pulledByKey.has(key)) {
+          pubTracks.push({
+            uid: doc.uid,
+            key,
+            remoteSessionId: doc.sfuSessionId,
+            trackName: doc.videoTrackName,
+          });
         }
       }
+      if (pubTracks.length > 0) {
+        pendingByPublisher.set(doc.uid, pubTracks);
+      }
+    }
 
-      if (staleMids.length > 0 && this.sessionId) {
-        try {
-          await sfuFetch(
-            `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/tracks/close`,
-            'PUT',
-            { tracks: staleMids, force: true }
-          );
-        } catch {
-          // Ignore stale close errors
+    // Remove stale remote tracks whose publishers left
+    const staleMids: Array<{ mid: string }> = [];
+    for (const [key, meta] of Array.from(this.pulledByKey.entries())) {
+      if (!desiredKeys.has(key)) {
+        this.pulledByKey.delete(key);
+        this.midToUid.delete(meta.mid);
+        this.pullRetryCounts.delete(key);
+        staleMids.push({ mid: meta.mid });
+
+        const stillHasTracksForUid = Array.from(this.pulledByKey.values()).some(
+          (m) => m.uid === meta.uid
+        );
+        if (!stillHasTracksForUid) {
+          this.removeRemoteUserAudio(meta.uid);
         }
       }
+    }
 
-      if (tracksToPull.length === 0) return;
+    // Clear retry counts for disappeared tracks
+    for (const key of Array.from(this.pullRetryCounts.keys())) {
+      if (!desiredKeys.has(key)) {
+        this.pullRetryCounts.delete(key);
+      }
+    }
 
-      const sessionId = await this.ensureSession();
-      if (!sessionId || !this.pc) return;
+    if (staleMids.length > 0 && this.sessionId) {
+      try {
+        await sfuFetch(
+          `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/tracks/close`,
+          'PUT',
+          { tracks: staleMids, force: true }
+        );
+      } catch {
+        // Ignore stale close errors
+      }
+    }
+
+    if (pendingByPublisher.size === 0) return;
+
+    const sessionId = await this.ensureSession();
+    if (!sessionId || !this.pc) return;
+
+    let needsRetry = false;
+
+    // Pull per publisher so a single stale/expired speaker doc NEVER blocks active speakers!
+    for (const tracksToPull of pendingByPublisher.values()) {
+      if (this.destroyed || !this.pc || !this.sessionId) break;
+
+      const eligible = tracksToPull.filter((t) => (this.pullRetryCounts.get(t.key) || 0) < 5);
+      if (eligible.length === 0) continue;
 
       const pullRes = await sfuFetch<{
         requiresImmediateRenegotiation?: boolean;
         sessionDescription?: RTCSessionDescriptionInit;
         tracks?: Array<{ mid?: string; trackName?: string; sessionId?: string; errorCode?: string }>;
         error?: string;
-      }>(`/api/sfu/sessions/${encodeURIComponent(sessionId)}/tracks/new`, 'POST', {
-        tracks: tracksToPull.map((t) => ({
+      }>(`/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/tracks/new`, 'POST', {
+        tracks: eligible.map((t) => ({
           location: 'remote',
           sessionId: t.remoteSessionId,
           trackName: t.trackName,
         })),
       });
 
-      if (!pullRes.ok) return;
+      if (!pullRes.ok) {
+        for (const t of eligible) {
+          const attempts = (this.pullRetryCounts.get(t.key) || 0) + 1;
+          this.pullRetryCounts.set(t.key, attempts);
+          if (attempts < 5) needsRetry = true;
+        }
+        continue;
+      }
 
       const returnedTracks = pullRes.data.tracks || [];
+      let pulledAny = false;
       returnedTracks.forEach((rt, idx) => {
-        const reqMeta = tracksToPull[idx];
-        if (!reqMeta || !rt.mid || rt.errorCode) return;
+        const reqMeta = eligible[idx];
+        if (!reqMeta) return;
+        if (!rt || !rt.mid || rt.errorCode) {
+          const attempts = (this.pullRetryCounts.get(reqMeta.key) || 0) + 1;
+          this.pullRetryCounts.set(reqMeta.key, attempts);
+          if (attempts < 5) needsRetry = true;
+          return;
+        }
+        pulledAny = true;
+        this.pullRetryCounts.delete(reqMeta.key);
         this.midToUid.set(rt.mid, reqMeta.uid);
         this.pulledByKey.set(reqMeta.key, {
           uid: reqMeta.uid,
@@ -584,26 +863,70 @@ export class CloudflareRoomSfuClient {
         });
       });
 
-      if (pullRes.data.requiresImmediateRenegotiation && pullRes.data.sessionDescription) {
-        await this.pc.setRemoteDescription(pullRes.data.sessionDescription);
-        const answer = await this.pc.createAnswer();
-        await this.pc.setLocalDescription(answer);
+      if (
+        pulledAny &&
+        pullRes.data.requiresImmediateRenegotiation &&
+        pullRes.data.sessionDescription &&
+        this.pc
+      ) {
+        try {
+          await this.pc.setRemoteDescription(pullRes.data.sessionDescription);
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
 
-        await sfuFetch(`/api/sfu/sessions/${encodeURIComponent(sessionId)}/renegotiate`, 'PUT', {
-          sessionDescription: {
-            type: 'answer',
-            sdp: answer.sdp || '',
-          },
-        });
+          await sfuFetch(
+            `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/renegotiate`,
+            'PUT',
+            {
+              sessionDescription: {
+                type: this.pc.localDescription?.type || 'answer',
+                sdp: this.pc.localDescription?.sdp || answer.sdp || '',
+              },
+            }
+          );
+        } catch {
+          // If SDP renegotiation collided, allow retry on next cycle
+          for (const t of eligible) {
+            this.pulledByKey.delete(t.key);
+            const attempts = (this.pullRetryCounts.get(t.key) || 0) + 1;
+            this.pullRetryCounts.set(t.key, attempts);
+            if (attempts < 5) needsRetry = true;
+          }
+        }
       }
+    }
 
-      this.callbacks.onStateChange?.('connected');
-    });
+    if (needsRetry) {
+      this.schedulePullRetry();
+    }
+
+    this.callbacks.onStateChange?.('connected');
   }
 
   private attachRemoteAudio(uid: string, stream: MediaStream): void {
-    const audioTracks = stream.getAudioTracks();
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState !== 'ended');
     if (audioTracks.length === 0) return;
+
+    // Maintain ONE persistent MediaStream per remote speaker so Chrome / Android WebView
+    // never interrupt active playback by reassigning srcObject.
+    let persistentStream = this.remoteAudioStreams.get(uid);
+    if (!persistentStream) {
+      persistentStream = new MediaStream(audioTracks);
+      this.remoteAudioStreams.set(uid, persistentStream);
+    } else {
+      const wantedIds = new Set(audioTracks.map((t) => t.id));
+      for (const existing of persistentStream.getAudioTracks()) {
+        if (!wantedIds.has(existing.id) || existing.readyState === 'ended') {
+          persistentStream.removeTrack(existing);
+        }
+      }
+      const currentIds = new Set(persistentStream.getAudioTracks().map((t) => t.id));
+      for (const track of audioTracks) {
+        if (!currentIds.has(track.id)) {
+          persistentStream.addTrack(track);
+        }
+      }
+    }
 
     let audio = this.remoteAudioEls.get(uid);
     if (!audio) {
@@ -621,12 +944,22 @@ export class CloudflareRoomSfuClient {
       document.body.appendChild(audio);
       this.remoteAudioEls.set(uid, audio);
     }
-    audio.srcObject = new MediaStream(audioTracks);
+
+    if (audio.srcObject !== persistentStream) {
+      audio.srcObject = persistentStream;
+    }
     audio.volume = 1.0;
     audio.muted = !this.speakerEnabled;
-    void audio.play().catch(() => {
-      this.callbacks.onAudioAutoplayBlocked?.();
-    });
+    if (this.speakerEnabled) {
+      void audio
+        .play()
+        .then(() => {
+          this.callbacks.onAudioUnlocked?.();
+        })
+        .catch(() => {
+          this.callbacks.onAudioAutoplayBlocked?.();
+        });
+    }
   }
 
   private removeRemoteUserAudio(uid: string): void {
@@ -637,12 +970,15 @@ export class CloudflareRoomSfuClient {
       audio.remove();
       this.remoteAudioEls.delete(uid);
     }
+    this.remoteAudioStreams.delete(uid);
     this.remoteStreams.delete(uid);
-    this.analysers.delete(uid);
+    this.detachVoiceMeter(uid);
     this.callbacks.onRemoteStreamRemoved?.(uid);
   }
 
   private attachVoiceMeter(uid: string, stream: MediaStream): void {
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState !== 'ended');
+    if (audioTracks.length === 0) return;
     try {
       const AudioContextCtor =
         window.AudioContext ||
@@ -651,15 +987,28 @@ export class CloudflareRoomSfuClient {
       if (!this.audioCtx) {
         this.audioCtx = new AudioContextCtor();
       }
-      const source = this.audioCtx.createMediaStreamSource(stream);
+      this.detachVoiceMeter(uid);
+      const source = this.audioCtx.createMediaStreamSource(new MediaStream(audioTracks));
       const analyser = this.audioCtx.createAnalyser();
       analyser.fftSize = 256;
       source.connect(analyser);
       const data = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
-      this.analysers.set(uid, { analyser, data });
+      this.analysers.set(uid, { analyser, source, data });
     } catch {
       // Ignore Web Audio restrictions
     }
+  }
+
+  private detachVoiceMeter(uid: string): void {
+    const existing = this.analysers.get(uid);
+    if (!existing) return;
+    try {
+      existing.source.disconnect();
+      existing.analyser.disconnect();
+    } catch {
+      // Ignore
+    }
+    this.analysers.delete(uid);
   }
 
   private startVoiceMeterLoop(): void {
@@ -668,6 +1017,7 @@ export class CloudflareRoomSfuClient {
       if (this.destroyed) return;
       const speaking = new Set<string>();
       this.analysers.forEach(({ analyser, data }, uid) => {
+        if (uid === this.selfUid && this.localMuted) return;
         analyser.getByteFrequencyData(data);
         let sum = 0;
         for (let i = 0; i < data.length; i += 1) {
@@ -689,6 +1039,10 @@ export class CloudflareRoomSfuClient {
 
   public async destroy(): Promise<void> {
     this.destroyed = true;
+    if (this.pullRetryTimer !== null) {
+      window.clearTimeout(this.pullRetryTimer);
+      this.pullRetryTimer = null;
+    }
     if (this.meterInterval !== null) {
       window.clearInterval(this.meterInterval);
       this.meterInterval = null;
@@ -705,10 +1059,15 @@ export class CloudflareRoomSfuClient {
       audio.remove();
     });
     this.remoteAudioEls.clear();
+    this.remoteAudioStreams.clear();
     this.remoteStreams.clear();
-    this.analysers.clear();
+    for (const uid of Array.from(this.analysers.keys())) {
+      this.detachVoiceMeter(uid);
+    }
     this.pulledByKey.clear();
     this.midToUid.clear();
+    this.pullRetryCounts.clear();
+    this.latestRemoteDocs = [];
 
     if (this.audioCtx) {
       try {

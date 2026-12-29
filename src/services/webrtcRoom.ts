@@ -47,6 +47,7 @@ export interface WebRtcRoomCallbacks {
   onStateChange?: (state: WebRtcConnectionState, message?: string) => void;
   onSpeakingChange?: (speakingUids: string[]) => void;
   onAudioAutoplayBlocked?: () => void;
+  onAudioUnlocked?: () => void;
   onRemoteStream?: (uid: string, stream: MediaStream) => void;
   onRemoteStreamRemoved?: (uid: string) => void;
   onPeerCountChange?: (connectedPeers: number) => void;
@@ -98,15 +99,24 @@ interface PeerEntry {
   outgoingIceQueue: RTCIceCandidateInit[];
   iceFlushTimer: number | null;
   disconnectTimer: number | null;
+  checkingTimer: number | null;
+  initialOfferTimer: number | null;
+  iceRestartAttempts: number;
   negotiationScheduled: boolean;
   opQueue: Promise<void>;
   remoteStream: MediaStream;
 }
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.cloudflare.com:3478'] },
   { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
-  { urls: ['stun:stun2.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] },
+  { urls: ['stun:stun2.l.google.com:19302'] },
 ];
+
+// Cache fetched TURN/ICE servers across room transitions for 10 minutes so re-entry is instant
+let cachedIceServers: RTCIceServer[] | null = null;
+let cachedIceFetchedAt = 0;
+const ICE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function createSessionId(): string {
   const rand = Math.random().toString(36).slice(2, 10);
@@ -157,6 +167,7 @@ export class WebRtcRoomClient {
   private speakerEnabled = true;
 
   private audioElements = new Map<string, HTMLAudioElement>();
+  private audioStreams = new Map<string, MediaStream>();
   private audioContext: AudioContext | null = null;
   private analysers = new Map<string, { analyser: AnalyserNode; source: MediaStreamAudioSourceNode }>();
   private vadTimer: number | null = null;
@@ -164,6 +175,7 @@ export class WebRtcRoomClient {
 
   private unsubPeers: Unsubscribe | null = null;
   private unsubSignals: Unsubscribe | null = null;
+  private retryTimers: number[] = [];
   private startPromise: Promise<void> | null = null;
   private started = false;
   private destroyed = false;
@@ -198,52 +210,14 @@ export class WebRtcRoomClient {
 
       // 1. Subscribe ONLY to WebRTC signaling docs addressed to our UID FIRST
       // so we never miss an offer/answer emitted right after presence is announced.
-      const signalsCol = collection(db, 'rooms', this.roomId, 'rtc_signals');
-      this.unsubSignals = onSnapshot(
-        query(signalsCol, where('toUid', '==', this.selfUid), limit(100)),
-        (snap) => {
-          if (this.destroyed) return;
-          for (const change of snap.docChanges()) {
-            if (change.type !== 'added') continue;
-            const signal = change.doc.data() as RoomRtcSignalDoc;
-            if (!signal || !signal.id) continue;
-            if (this.processedSignalIds.has(signal.id)) continue;
-            this.processedSignalIds.add(signal.id);
-            if (this.processedSignalIds.size > 400) {
-              const first = this.processedSignalIds.values().next().value;
-              if (first) this.processedSignalIds.delete(first);
-            }
-            void this.handleIncomingSignal(signal);
-          }
-        },
-        () => {
-          // Non-fatal
-        }
-      );
+      this.subscribeToSignals(0);
 
       // 2. Announce our presence so peers know our sessionId & publishing state
-      await this.announceSelfPresence();
+      await this.announceSelfPresence(0);
       if (this.destroyed) return;
 
       // 3. Subscribe to all peers in this room
-      const peersCol = collection(db, 'rooms', this.roomId, 'rtc_peers');
-      this.unsubPeers = onSnapshot(
-        query(peersCol, limit(50)),
-        (snap) => {
-          if (this.destroyed) return;
-          const nextDocs = new Map<string, RoomRtcPeerDoc>();
-          for (const d of snap.docs) {
-            const data = d.data() as RoomRtcPeerDoc;
-            if (!data.uid || data.uid === this.selfUid) continue;
-            nextDocs.set(data.uid, data);
-          }
-          this.knownPeerDocs = nextDocs;
-          this.reconcilePeers();
-        },
-        () => {
-          // Non-fatal: keep existing connections alive if snapshot briefly drops
-        }
-      );
+      this.subscribeToPeers(0);
 
       this.started = true;
       this.startVoiceActivityLoop();
@@ -253,31 +227,108 @@ export class WebRtcRoomClient {
     return this.startPromise;
   }
 
+  private scheduleRetry(fn: () => void, delayMs: number): void {
+    if (this.destroyed) return;
+    const id = window.setTimeout(() => {
+      this.retryTimers = this.retryTimers.filter((t) => t !== id);
+      if (!this.destroyed) fn();
+    }, delayMs);
+    this.retryTimers.push(id);
+  }
+
+  private subscribeToSignals(attempt: number): void {
+    if (this.destroyed) return;
+    this.unsubSignals?.();
+    const signalsCol = collection(db, 'rooms', this.roomId, 'rtc_signals');
+    this.unsubSignals = onSnapshot(
+      query(signalsCol, where('toUid', '==', this.selfUid), limit(100)),
+      (snap) => {
+        if (this.destroyed) return;
+        for (const change of snap.docChanges()) {
+          if (change.type !== 'added') continue;
+          const signal = change.doc.data() as RoomRtcSignalDoc;
+          if (!signal || !signal.id) continue;
+          if (this.processedSignalIds.has(signal.id)) continue;
+          this.processedSignalIds.add(signal.id);
+          if (this.processedSignalIds.size > 400) {
+            const first = this.processedSignalIds.values().next().value;
+            if (first) this.processedSignalIds.delete(first);
+          }
+          void this.handleIncomingSignal(signal);
+        }
+      },
+      () => {
+        // Retry briefly in case room doc was still propagating to Firestore server on instant room entry
+        if (attempt < 4 && !this.destroyed) {
+          this.scheduleRetry(() => this.subscribeToSignals(attempt + 1), 650 * (attempt + 1));
+        }
+      }
+    );
+  }
+
+  private subscribeToPeers(attempt: number): void {
+    if (this.destroyed) return;
+    this.unsubPeers?.();
+    const peersCol = collection(db, 'rooms', this.roomId, 'rtc_peers');
+    this.unsubPeers = onSnapshot(
+      query(peersCol, limit(50)),
+      (snap) => {
+        if (this.destroyed) return;
+        const nextDocs = new Map<string, RoomRtcPeerDoc>();
+        for (const d of snap.docs) {
+          const data = d.data() as RoomRtcPeerDoc;
+          if (!data.uid || data.uid === this.selfUid) continue;
+          nextDocs.set(data.uid, data);
+        }
+        this.knownPeerDocs = nextDocs;
+        this.reconcilePeers();
+      },
+      () => {
+        // Retry briefly in case room doc was still propagating to Firestore server on instant room entry
+        if (attempt < 4 && !this.destroyed) {
+          this.scheduleRetry(() => this.subscribeToPeers(attempt + 1), 650 * (attempt + 1));
+        }
+      }
+    );
+  }
+
   /**
-   * Optional merge of any configured ICE/TURN servers from the local Express backend
-   * (with Firebase Bearer auth token). Always retains built-in public STUN servers.
+   * Optional merge of any configured ICE/TURN servers from the Express backend
+   * with a strict 2.5s timeout and 10-minute memory cache so room voice connects immediately.
    */
   private async loadIceServers(): Promise<void> {
+    if (cachedIceServers && Date.now() - cachedIceFetchedAt < ICE_CACHE_TTL_MS) {
+      this.iceServers = cachedIceServers;
+      return;
+    }
     if (this.iceLoadedPromise) return this.iceLoadedPromise;
     this.iceLoadedPromise = (async () => {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 2500);
       try {
         const token = await auth.currentUser?.getIdToken().catch(() => null);
         const res = await fetch(apiUrl('/api/sfu/ice-servers'), {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          signal: controller.signal,
         });
         if (!res.ok) return;
         const json = (await res.json()) as { iceServers?: RTCIceServer[] };
         if (Array.isArray(json.iceServers) && json.iceServers.length > 0) {
-          this.iceServers = [...json.iceServers, ...DEFAULT_ICE_SERVERS];
+          const merged = [...json.iceServers, ...DEFAULT_ICE_SERVERS];
+          this.iceServers = merged;
+          cachedIceServers = merged;
+          cachedIceFetchedAt = Date.now();
         }
       } catch {
         // Built-in STUN servers already set as default
+      } finally {
+        window.clearTimeout(timeoutId);
       }
     })();
     return this.iceLoadedPromise;
   }
 
-  private async announceSelfPresence(): Promise<void> {
+  private async announceSelfPresence(attempt = 0): Promise<void> {
     if (this.destroyed) return;
     try {
       await setDoc(doc(db, 'rooms', this.roomId, 'rtc_peers', this.selfUid), {
@@ -292,7 +343,12 @@ export class WebRtcRoomClient {
         updatedAt: serverTimestamp(),
       });
     } catch {
-      // Room may have ended while updating presence
+      // Retry briefly if room doc is still finishing server creation on instant entry
+      if (attempt < 4 && !this.destroyed) {
+        this.scheduleRetry(() => {
+          void this.announceSelfPresence(attempt + 1);
+        }, 500 * (attempt + 1));
+      }
     }
   }
 
@@ -388,11 +444,16 @@ export class WebRtcRoomClient {
       this.detachAnalyser(this.selfUid);
     }
 
+    // Track which peer connections already existed BEFORE reconcilePeers()
+    const preExistingPeerUids = new Set(this.peers.keys());
+
     await this.announceSelfPresence();
     this.reconcilePeers();
 
-    // Sync local tracks onto every existing peer connection and renegotiate cleanly
-    for (const entry of this.peers.values()) {
+    // Sync local tracks ONLY onto already-established peer connections (brand-new peers created by
+    // reconcilePeers follow deterministic initiator flow without simultaneous offer glare).
+    for (const [uid, entry] of this.peers.entries()) {
+      if (!preExistingPeerUids.has(uid)) continue;
       this.enqueuePeerOp(entry, async () => {
         const peerDoc = this.knownPeerDocs.get(entry.uid);
         const changed = await this.syncLocalTracksToPeer(entry, peerDoc, true);
@@ -536,11 +597,22 @@ export class WebRtcRoomClient {
     if (this.audioContext && this.audioContext.state === 'suspended') {
       void this.audioContext.resume().catch(() => undefined);
     }
+    let anyUnblocked = false;
     for (const audioEl of this.audioElements.values()) {
       audioEl.muted = !this.speakerEnabled;
       audioEl.volume = 1.0;
-      if (this.speakerEnabled && audioEl.paused) {
-        void audioEl.play().catch(() => undefined);
+      if (this.speakerEnabled) {
+        void audioEl
+          .play()
+          .then(() => {
+            if (!anyUnblocked) {
+              anyUnblocked = true;
+              this.callbacks.onAudioUnlocked?.();
+            }
+          })
+          .catch(() => {
+            this.callbacks.onAudioAutoplayBlocked?.();
+          });
       }
     }
   }
@@ -619,6 +691,27 @@ export class WebRtcRoomClient {
           await this.syncLocalTracksToPeer(entry, peerDoc, true);
           await this.sendOfferToPeer(entry, false);
         });
+      } else {
+        // Safety fallback: if the initiator never sent an offer within 2.4s (e.g., missed snapshot),
+        // let the non-initiator kick off negotiation so voice NEVER stays silently stuck.
+        entry.initialOfferTimer = window.setTimeout(() => {
+          entry.initialOfferTimer = null;
+          if (
+            this.destroyed ||
+            this.peers.get(remoteUid) !== entry ||
+            entry.pc.signalingState !== 'stable' ||
+            entry.pc.remoteDescription ||
+            entry.pc.localDescription
+          ) {
+            return;
+          }
+          this.enqueuePeerOp(entry, async () => {
+            if (entry.pc.remoteDescription || entry.pc.localDescription) return;
+            const latestDoc = this.knownPeerDocs.get(remoteUid);
+            await this.syncLocalTracksToPeer(entry, latestDoc, true);
+            await this.sendOfferToPeer(entry, false);
+          });
+        }, 2400);
       }
     }
 
@@ -644,6 +737,9 @@ export class WebRtcRoomClient {
       outgoingIceQueue: [],
       iceFlushTimer: null,
       disconnectTimer: null,
+      checkingTimer: null,
+      initialOfferTimer: null,
+      iceRestartAttempts: 0,
       negotiationScheduled: false,
       opQueue: Promise.resolve(),
       remoteStream,
@@ -657,7 +753,7 @@ export class WebRtcRoomClient {
         entry.iceFlushTimer = window.setTimeout(() => {
           entry.iceFlushTimer = null;
           void this.flushOutgoingIce(entry);
-        }, 120);
+        }, 100);
       }
     };
 
@@ -712,19 +808,58 @@ export class WebRtcRoomClient {
       };
     };
 
+    const clearWatchdogs = () => {
+      if (entry.disconnectTimer !== null) {
+        window.clearTimeout(entry.disconnectTimer);
+        entry.disconnectTimer = null;
+      }
+      if (entry.checkingTimer !== null) {
+        window.clearTimeout(entry.checkingTimer);
+        entry.checkingTimer = null;
+      }
+    };
+
+    const triggerIceRecovery = () => {
+      if (this.destroyed || this.peers.get(remoteUid) !== entry) return;
+      entry.iceRestartAttempts += 1;
+      if (entry.iceRestartAttempts <= 2) {
+        this.scheduleNegotiation(entry, true);
+      } else {
+        // After 2 failed ICE restarts, rebuild the peer connection cleanly
+        this.closePeer(remoteUid);
+        this.reconcilePeers();
+      }
+    };
+
     pc.oniceconnectionstatechange = () => {
       if (this.destroyed || this.peers.get(remoteUid) !== entry) return;
       const state = pc.iceConnectionState;
 
       if (state === 'connected' || state === 'completed') {
-        if (entry.disconnectTimer !== null) {
-          window.clearTimeout(entry.disconnectTimer);
-          entry.disconnectTimer = null;
-        }
+        clearWatchdogs();
+        entry.iceRestartAttempts = 0;
         if (entry.remoteStream.getAudioTracks().length > 0) {
           this.attachRemoteAudio(remoteUid, entry.remoteStream);
         }
+      } else if (state === 'checking') {
+        // Recover connections stuck in ICE checking on strict mobile NATs
+        if (entry.checkingTimer === null) {
+          entry.checkingTimer = window.setTimeout(() => {
+            entry.checkingTimer = null;
+            if (
+              !this.destroyed &&
+              this.peers.get(remoteUid) === entry &&
+              pc.iceConnectionState === 'checking'
+            ) {
+              triggerIceRecovery();
+            }
+          }, 6000);
+        }
       } else if (state === 'disconnected') {
+        if (entry.checkingTimer !== null) {
+          window.clearTimeout(entry.checkingTimer);
+          entry.checkingTimer = null;
+        }
         if (entry.disconnectTimer === null) {
           entry.disconnectTimer = window.setTimeout(() => {
             entry.disconnectTimer = null;
@@ -733,16 +868,20 @@ export class WebRtcRoomClient {
               this.peers.get(remoteUid) === entry &&
               (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')
             ) {
-              this.scheduleNegotiation(entry, true);
+              triggerIceRecovery();
             }
-          }, 3500);
+          }, 3000);
         }
       } else if (state === 'failed') {
-        if (entry.disconnectTimer !== null) {
-          window.clearTimeout(entry.disconnectTimer);
-          entry.disconnectTimer = null;
-        }
-        this.scheduleNegotiation(entry, true);
+        clearWatchdogs();
+        triggerIceRecovery();
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.destroyed || this.peers.get(remoteUid) !== entry) return;
+      if (pc.connectionState === 'connected' && entry.remoteStream.getAudioTracks().length > 0) {
+        this.attachRemoteAudio(remoteUid, entry.remoteStream);
       }
     };
 
@@ -988,6 +1127,10 @@ export class WebRtcRoomClient {
           }
 
           if (desc.type === 'offer') {
+            if (targetEntry.initialOfferTimer !== null) {
+              window.clearTimeout(targetEntry.initialOfferTimer);
+              targetEntry.initialOfferTimer = null;
+            }
             // Attach our local tracks onto the MATCHED remote transceivers BEFORE creating the answer!
             // This guarantees immediate two-way voice on the exact same audio m-line.
             const peerDoc = this.knownPeerDocs.get(fromUid);
@@ -1002,19 +1145,54 @@ export class WebRtcRoomClient {
               });
             }
 
-            // If we have a local media kind that had no matching m-line in the remote offer
-            // (e.g., remote only offered audio, and we also want to send video), follow up cleanly.
-            const needsFollowUpAudio =
-              Boolean(this.localAudioTrack && this.localAudioTrack.readyState === 'live') &&
-              !findTransceiverByKind(pc, 'audio');
-            const needsFollowUpVideo =
-              Boolean(this.localVideoTrack && this.localVideoTrack.readyState === 'live') &&
-              !findTransceiverByKind(pc, 'video');
-            if (needsFollowUpAudio || needsFollowUpVideo) {
+            // If we have a local media track that wasn't negotiated as sending (e.g., remote sent
+            // a recvonly offer or audio-only offer while we also want to send), follow up cleanly.
+            const audioT = findTransceiverByKind(pc, 'audio');
+            const videoT = findTransceiverByKind(pc, 'video');
+            const hasLiveAudio = Boolean(
+              this.localAudioTrack && this.localAudioTrack.readyState === 'live'
+            );
+            const hasLiveVideo = Boolean(
+              this.localVideoTrack && this.localVideoTrack.readyState === 'live'
+            );
+            const audioNotSending =
+              hasLiveAudio &&
+              (!audioT ||
+                (audioT.currentDirection !== 'sendrecv' && audioT.currentDirection !== 'sendonly'));
+            const videoNotSending =
+              hasLiveVideo &&
+              (!videoT ||
+                (videoT.currentDirection !== 'sendrecv' && videoT.currentDirection !== 'sendonly'));
+            if (audioNotSending || videoNotSending) {
               const added = await this.syncLocalTracksToPeer(targetEntry, peerDoc, true);
-              if (added) {
+              if (added || audioNotSending || videoNotSending) {
                 this.scheduleNegotiation(targetEntry);
               }
+            }
+          } else if (desc.type === 'answer') {
+            // After receiving an answer, verify our local tracks are actually sending;
+            // if a track was added while waiting for this answer, send a clean follow-up offer.
+            const peerDoc = this.knownPeerDocs.get(fromUid);
+            const audioT = findTransceiverByKind(pc, 'audio');
+            const videoT = findTransceiverByKind(pc, 'video');
+            const hasLiveAudio = Boolean(
+              this.localAudioTrack && this.localAudioTrack.readyState === 'live'
+            );
+            const hasLiveVideo = Boolean(
+              this.localVideoTrack && this.localVideoTrack.readyState === 'live'
+            );
+            const needsFollowUp =
+              (hasLiveAudio &&
+                (!audioT ||
+                  (audioT.currentDirection !== 'sendrecv' &&
+                    audioT.currentDirection !== 'sendonly'))) ||
+              (hasLiveVideo &&
+                (!videoT ||
+                  (videoT.currentDirection !== 'sendrecv' &&
+                    videoT.currentDirection !== 'sendonly')));
+            if (needsFollowUp) {
+              await this.syncLocalTracksToPeer(targetEntry, peerDoc, true);
+              this.scheduleNegotiation(targetEntry);
             }
           }
         } else if (signal.type === 'ice') {
@@ -1051,11 +1229,20 @@ export class WebRtcRoomClient {
       window.clearTimeout(entry.disconnectTimer);
       entry.disconnectTimer = null;
     }
+    if (entry.checkingTimer !== null) {
+      window.clearTimeout(entry.checkingTimer);
+      entry.checkingTimer = null;
+    }
+    if (entry.initialOfferTimer !== null) {
+      window.clearTimeout(entry.initialOfferTimer);
+      entry.initialOfferTimer = null;
+    }
     try {
       entry.pc.ontrack = null;
       entry.pc.onicecandidate = null;
       entry.pc.onnegotiationneeded = null;
       entry.pc.oniceconnectionstatechange = null;
+      entry.pc.onconnectionstatechange = null;
       entry.pc.close();
     } catch {
       // Ignore
@@ -1067,8 +1254,29 @@ export class WebRtcRoomClient {
   }
 
   private attachRemoteAudio(uid: string, stream: MediaStream): void {
-    const audioTracks = stream.getAudioTracks();
+    const audioTracks = stream.getAudioTracks().filter((t) => t.readyState !== 'ended');
     if (audioTracks.length === 0) return;
+
+    // Keep ONE persistent audio MediaStream per peer and mutate tracks in place so mobile
+    // Chrome / Android WebView never interrupt active playback by resetting srcObject.
+    let persistentStream = this.audioStreams.get(uid);
+    if (!persistentStream) {
+      persistentStream = new MediaStream(audioTracks);
+      this.audioStreams.set(uid, persistentStream);
+    } else {
+      const wantedIds = new Set(audioTracks.map((t) => t.id));
+      for (const existing of persistentStream.getAudioTracks()) {
+        if (!wantedIds.has(existing.id) || existing.readyState === 'ended') {
+          persistentStream.removeTrack(existing);
+        }
+      }
+      const currentIds = new Set(persistentStream.getAudioTracks().map((t) => t.id));
+      for (const track of audioTracks) {
+        if (!currentIds.has(track.id)) {
+          persistentStream.addTrack(track);
+        }
+      }
+    }
 
     let audioEl = this.audioElements.get(uid);
     if (!audioEl) {
@@ -1088,22 +1296,32 @@ export class WebRtcRoomClient {
       this.audioElements.set(uid, audioEl);
     }
 
-    // Bind a dedicated audio-only MediaStream so track updates always re-trigger browser audio output
-    audioEl.srcObject = new MediaStream(audioTracks);
+    if (audioEl.srcObject !== persistentStream) {
+      audioEl.srcObject = persistentStream;
+    }
     audioEl.volume = 1.0;
     audioEl.muted = !this.speakerEnabled;
-    void audioEl.play().catch(() => {
-      this.callbacks.onAudioAutoplayBlocked?.();
-    });
+    if (this.speakerEnabled) {
+      void audioEl
+        .play()
+        .then(() => {
+          this.callbacks.onAudioUnlocked?.();
+        })
+        .catch(() => {
+          this.callbacks.onAudioAutoplayBlocked?.();
+        });
+    }
   }
 
   private detachRemoteAudio(uid: string): void {
     const audioEl = this.audioElements.get(uid);
-    if (!audioEl) return;
-    audioEl.pause();
-    audioEl.srcObject = null;
-    audioEl.remove();
-    this.audioElements.delete(uid);
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.srcObject = null;
+      audioEl.remove();
+      this.audioElements.delete(uid);
+    }
+    this.audioStreams.delete(uid);
   }
 
   private attachAnalyser(uid: string, stream: MediaStream): void {
@@ -1173,6 +1391,11 @@ export class WebRtcRoomClient {
   async destroy(): Promise<void> {
     if (this.destroyed) return;
     this.destroyed = true;
+
+    for (const timerId of this.retryTimers) {
+      window.clearTimeout(timerId);
+    }
+    this.retryTimers = [];
 
     if (this.vadTimer !== null) {
       window.clearInterval(this.vadTimer);

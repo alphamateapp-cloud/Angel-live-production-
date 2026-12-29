@@ -426,22 +426,29 @@ async function proxyCloudflareSfu(
   endpointPath: string,
   payload?: unknown
 ): Promise<{ status: number; data: unknown }> {
-  const response = await fetch(`${SFU_BASE_URL}${endpointPath}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${CF_SFU_API_TOKEN}`,
-      'Content-Type': 'application/json',
-    },
-    body: payload !== undefined ? JSON.stringify(payload) : undefined,
-  });
-  const text = await response.text();
-  let parsed: unknown = {};
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    parsed = text ? JSON.parse(text) : {};
-  } catch {
-    parsed = { error: text || 'Unexpected Cloudflare SFU response.' };
+    const response = await fetch(`${SFU_BASE_URL}${endpointPath}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${CF_SFU_API_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+      signal: controller.signal,
+    });
+    const text = await response.text();
+    let parsed: unknown = {};
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { error: text || 'Unexpected Cloudflare SFU response.' };
+    }
+    return { status: response.status, data: parsed };
+  } finally {
+    clearTimeout(timer);
   }
-  return { status: response.status, data: parsed };
 }
 
 function sanitizeSdpBody(
@@ -785,13 +792,18 @@ async function startServer() {
   // Cloudflare Realtime SFU (Calls) & TURN ICE Routes
   // -------------------------------------------------------------------------
   app.get('/api/sfu/ice-servers', requireFirebaseAuth, async (_req: AuthedRequest, res: Response) => {
-    const fallbackIceServers = [{ urls: ['stun:stun.cloudflare.com:3478'] }];
+    const fallbackIceServers = [
+      { urls: ['stun:stun.cloudflare.com:3478'] },
+      { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    ];
 
     if (!isTurnConfigured) {
-      res.json({ iceServers: fallbackIceServers });
+      res.json({ iceServers: fallbackIceServers, turnConfigured: false });
       return;
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
       const turnRes = await fetch(
         `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(
@@ -804,10 +816,11 @@ async function startServer() {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ ttl: 86400 }),
+          signal: controller.signal,
         }
       );
       if (!turnRes.ok) {
-        res.json({ iceServers: fallbackIceServers });
+        res.json({ iceServers: fallbackIceServers, turnConfigured: false });
         return;
       }
       const data = (await turnRes.json()) as { iceServers?: unknown };
@@ -816,9 +829,11 @@ async function startServer() {
         : data.iceServers
         ? [data.iceServers]
         : fallbackIceServers;
-      res.json({ iceServers: list });
+      res.json({ iceServers: [...list, ...fallbackIceServers], turnConfigured: true });
     } catch {
-      res.json({ iceServers: fallbackIceServers });
+      res.json({ iceServers: fallbackIceServers, turnConfigured: false });
+    } finally {
+      clearTimeout(timer);
     }
   });
 

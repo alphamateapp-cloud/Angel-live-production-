@@ -651,17 +651,20 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
     [visibleReels.length]
   );
 
+  const onClearInitialReelRef = useRef(onClearInitialReel);
+  onClearInitialReelRef.current = onClearInitialReel;
+
   // Jump to requested reel (e.g., from Profile or Upload or Sound Details)
   useEffect(() => {
     if (!initialReelId) return;
-    setFilterCreator(null);
-    setFeedMode('for_you');
+    setFilterCreator((prev) => (prev === null ? prev : null));
+    setFeedMode((prev) => (prev === 'for_you' ? prev : 'for_you'));
     const idx = visibleReels.findIndex((r) => r.id === initialReelId);
     if (idx >= 0) {
       window.setTimeout(() => scrollToIndex(idx), 60);
-      onClearInitialReel?.();
+      onClearInitialReelRef.current?.();
     }
-  }, [initialReelId, visibleReels, scrollToIndex, onClearInitialReel]);
+  }, [initialReelId, visibleReels, scrollToIndex]);
 
   // Observe which vertical video slide is currently snapped in viewport
   useEffect(() => {

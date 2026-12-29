@@ -342,19 +342,30 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     return map;
   }, [allUsers]);
 
-  // Auto-close overlay cleanly if the Host ends the live room (or room is removed)
+  const onCloseRef = useRef(onClose);
+  const showToastRef = useRef(showToast);
+  onCloseRef.current = onClose;
+  showToastRef.current = showToast;
+
+  // Auto-close overlay cleanly if the Host ends the live room (debounced briefly so optimistic
+  // instant room creation never falsely triggers close before Firestore snapshot catches up)
   useEffect(() => {
     if (liveRoomMatch) {
       wasInLiveRoomsRef.current = true;
       return;
     }
     if (wasInLiveRoomsRef.current && !closingRoomRef.current) {
-      closingRoomRef.current = true;
-      handleStopMusic();
-      showToast('This live broadcast has ended', 'info');
-      onClose();
+      const closeTimer = window.setTimeout(() => {
+        if (!closingRoomRef.current) {
+          closingRoomRef.current = true;
+          handleStopMusic();
+          showToastRef.current('This live broadcast has ended', 'info');
+          onCloseRef.current();
+        }
+      }, isHost ? 2500 : 1200);
+      return () => window.clearTimeout(closeTimer);
     }
-  }, [liveRoomMatch, onClose, showToast]);
+  }, [liveRoomMatch, isHost]);
 
   // Host lifecycle: cancel pending auto-close on re-enter, send 20s live heartbeat, and auto-close room within 5s on leave
   useEffect(() => {
@@ -406,8 +417,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         if (!closingRoomRef.current) {
           closingRoomRef.current = true;
           handleStopMusic();
-          showToast('Host left — room closed', 'info');
-          onClose();
+          showToastRef.current('Host left — room closed', 'info');
+          onCloseRef.current();
         }
       }, 4500);
     }
@@ -417,21 +428,22 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         hostMissingTimerRef.current = null;
       }
     };
-  }, [isHost, firebaseUser, roomViewers, room.hostId, onClose, showToast]);
+  }, [isHost, firebaseUser, roomViewers, room.hostId]);
 
   // Automatically unlock remote WebRTC/SFU audio playback on any tap/gesture inside the room
   useEffect(() => {
     const unlockAllAudio = () => {
       rtcRef.current?.unlockAudioPlayback();
       sfuRef.current?.unlockAudioPlayback();
-      setAudioAutoplayBlocked(false);
     };
     window.addEventListener('pointerdown', unlockAllAudio, { capture: true, passive: true });
     window.addEventListener('touchstart', unlockAllAudio, { capture: true, passive: true });
+    window.addEventListener('click', unlockAllAudio, { capture: true, passive: true });
     window.addEventListener('keydown', unlockAllAudio, { capture: true });
     return () => {
       window.removeEventListener('pointerdown', unlockAllAudio, { capture: true });
       window.removeEventListener('touchstart', unlockAllAudio, { capture: true });
+      window.removeEventListener('click', unlockAllAudio, { capture: true });
       window.removeEventListener('keydown', unlockAllAudio, { capture: true });
     };
   }, []);
@@ -459,23 +471,39 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   // Register live presence in rooms/{roomId}/viewers/{uid} so Viewer Count, Live Viewers Sheet, and Host Invite reflect active room participants ONLY
   useEffect(() => {
     if (!firebaseUser || !currentUser.uid) return;
+    let cancelled = false;
+    let retryTimer: number | null = null;
     const avatarForViewer =
       currentUser.avatarUrl && currentUser.avatarUrl.length <= 500
         ? currentUser.avatarUrl
         : '';
-    void setDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid), {
-      id: currentUser.uid,
-      roomId: room.id,
-      uid: currentUser.uid,
-      displayName: clampString(currentUser.displayName || 'Angel User', 60),
-      username: clampString(currentUser.username || '', 30),
-      avatarUrl: avatarForViewer,
-      level: Math.min(50, Math.max(0, Math.floor(currentUser.level || 0))),
-      vipLevel: Math.min(12, Math.max(0, getEffectiveVipLevel(currentUser))),
-      superVipLevel: Math.min(6, Math.max(0, getEffectiveSuperVipLevel(currentUser))),
-      blueTick: hasEffectiveBlueTick(currentUser),
-      updatedAt: serverTimestamp(),
-    }).catch(() => undefined);
+
+    const writePresence = (attempt: number) => {
+      if (cancelled || closingRoomRef.current) return;
+      void setDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid), {
+        id: currentUser.uid,
+        roomId: room.id,
+        uid: currentUser.uid,
+        displayName: clampString(currentUser.displayName || 'Angel User', 60),
+        username: clampString(currentUser.username || '', 30),
+        avatarUrl: avatarForViewer,
+        level: Math.min(50, Math.max(0, Math.floor(currentUser.level || 0))),
+        vipLevel: Math.min(12, Math.max(0, getEffectiveVipLevel(currentUser))),
+        superVipLevel: Math.min(6, Math.max(0, getEffectiveSuperVipLevel(currentUser))),
+        blueTick: hasEffectiveBlueTick(currentUser),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        if (attempt < 4 && !cancelled && !closingRoomRef.current) {
+          retryTimer = window.setTimeout(() => writePresence(attempt + 1), 500 * (attempt + 1));
+        }
+      });
+    };
+
+    writePresence(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, [
     firebaseUser,
     room.id,
@@ -492,27 +520,42 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   // Remove viewer presence on room exit / tab close & subscribe to active viewers in THIS room
   useEffect(() => {
     if (!firebaseUser || !currentUser.uid) return;
+    let disposed = false;
+    let unsubViewers: (() => void) | null = null;
+    let retryTimer: number | null = null;
     const viewersPath = `rooms/${room.id}/viewers`;
-    const viewersQ = query(collection(db, 'rooms', room.id, 'viewers'), limit(150));
-    const unsubViewers = onSnapshot(
-      viewersQ,
-      (snap) => {
-        viewersLoadedRef.current = true;
-        setRoomViewers(snap.docs.map((d) => d.data() as RoomViewer));
-      },
-      (err) => {
-        if (closingRoomRef.current) return;
-        handleFirestoreError(err, OperationType.LIST, viewersPath);
-      }
-    );
+
+    const subscribeViewers = (attempt: number) => {
+      if (disposed) return;
+      unsubViewers?.();
+      const viewersQ = query(collection(db, 'rooms', room.id, 'viewers'), limit(150));
+      unsubViewers = onSnapshot(
+        viewersQ,
+        (snap) => {
+          viewersLoadedRef.current = true;
+          setRoomViewers(snap.docs.map((d) => d.data() as RoomViewer));
+        },
+        (err) => {
+          if (closingRoomRef.current || disposed) return;
+          if (attempt < 4) {
+            retryTimer = window.setTimeout(() => subscribeViewers(attempt + 1), 650 * (attempt + 1));
+            return;
+          }
+          handleFirestoreError(err, OperationType.LIST, viewersPath);
+        }
+      );
+    };
+    subscribeViewers(0);
 
     const removeMyPresence = () => {
       void deleteDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid)).catch(() => undefined);
     };
     window.addEventListener('beforeunload', removeMyPresence);
     return () => {
+      disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.removeEventListener('beforeunload', removeMyPresence);
-      unsubViewers();
+      unsubViewers?.();
       removeMyPresence();
     };
   }, [firebaseUser, currentUser.uid, room.id]);
@@ -524,16 +567,16 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }
   }, [chatComposerOpen]);
 
-  // Live Party Timer Ticker
+  // Live Party Timer Ticker (use primitive millisecond timestamp so Firestore Timestamp objects don't restart timer)
+  const roomCreatedMs = getRoomStartMs(room.createdAt, fallbackStartRef.current);
   useEffect(() => {
-    const startMs = getRoomStartMs(room.createdAt, fallbackStartRef.current);
     const syncTimer = () => {
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - roomCreatedMs) / 1000)));
     };
     syncTimer();
     const interval = window.setInterval(syncTimer, 1000);
     return () => window.clearInterval(interval);
-  }, [room.id, room.createdAt]);
+  }, [room.id, roomCreatedMs]);
 
   // Initialize & Hot-Swap Active Media Engine (Built-in WebRTC OR Cloudflare Realtime SFU)
   useEffect(() => {
@@ -550,6 +593,37 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     prevEngineRef.current = activeEngine;
 
     if (activeEngine === 'cloudflare_sfu') {
+      let unsubTracks: (() => void) | null = null;
+      let retryTimer: number | null = null;
+      let disposed = false;
+
+      const writeSfuTrackDoc = async (
+        published: { sfuSessionId: string; audioTrackName: string; videoTrackName: string },
+        mutedState: boolean,
+        attempt = 0
+      ): Promise<void> => {
+        if (disposed || closingRoomRef.current) return;
+        try {
+          await setDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid), {
+            id: currentUser.uid,
+            roomId: room.id,
+            uid: currentUser.uid,
+            displayName: clampString(currentUser.displayName || 'Angel User', 60),
+            sfuSessionId: published.sfuSessionId,
+            audioTrackName: published.audioTrackName,
+            videoTrackName: published.videoTrackName,
+            isMuted: mutedState,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          if (attempt < 4 && !disposed && !closingRoomRef.current) {
+            window.setTimeout(() => {
+              void writeSfuTrackDoc(published, mutedState, attempt + 1);
+            }, 500 * (attempt + 1));
+          }
+        }
+      };
+
       const sfuClient = new CloudflareRoomSfuClient(currentUser.uid, {
         onStateChange: (state, msg) => {
           if (state === 'unconfigured') {
@@ -567,6 +641,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         },
         onAudioAutoplayBlocked: () => {
           setAudioAutoplayBlocked(true);
+        },
+        onAudioUnlocked: () => {
+          setAudioAutoplayBlocked(false);
+        },
+        onSessionRepublished: (info) => {
+          void writeSfuTrackDoc(info, !micOn);
         },
         onRemoteStream: (uid, stream) => {
           if (stream.getVideoTracks().length > 0) {
@@ -587,19 +667,30 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       sfuClient.setSpeakerEnabled(speakerOn);
       setEngineReadyTick((t) => t + 1);
 
-      const tracksQuery = query(collection(db, 'rooms', room.id, 'sfu_tracks'), limit(32));
-      const unsubTracks = onSnapshot(
-        tracksQuery,
-        (snap) => {
-          const remoteDocs = snap.docs.map((d) => d.data() as RoomSfuTrack);
-          setLivePeerCount(Math.max(1, remoteDocs.length));
-          void sfuClient.syncRemoteTracks(remoteDocs);
-        },
-        (err) => {
-          if (closingRoomRef.current) return;
-          handleFirestoreError(err, OperationType.LIST, `rooms/${room.id}/sfu_tracks`);
-        }
-      );
+      const subscribeSfuTracks = (attempt: number) => {
+        if (disposed) return;
+        unsubTracks?.();
+        const tracksQuery = query(collection(db, 'rooms', room.id, 'sfu_tracks'), limit(32));
+        unsubTracks = onSnapshot(
+          tracksQuery,
+          (snap) => {
+            const remoteDocs = snap.docs.map((d) => d.data() as RoomSfuTrack);
+            setLivePeerCount(Math.max(1, remoteDocs.length));
+            void sfuClient.syncRemoteTracks(remoteDocs);
+          },
+          (err) => {
+            if (closingRoomRef.current || disposed) return;
+            if (attempt < 4) {
+              retryTimer = window.setTimeout(() => {
+                subscribeSfuTracks(attempt + 1);
+              }, 650 * (attempt + 1));
+              return;
+            }
+            handleFirestoreError(err, OperationType.LIST, `rooms/${room.id}/sfu_tracks`);
+          }
+        );
+      };
+      subscribeSfuTracks(0);
 
       const cleanupSfuDoc = () => {
         void deleteDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid)).catch(() => {
@@ -614,8 +705,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       window.addEventListener('beforeunload', handleBeforeUnload);
 
       return () => {
+        disposed = true;
+        if (retryTimer !== null) {
+          window.clearTimeout(retryTimer);
+        }
         window.removeEventListener('beforeunload', handleBeforeUnload);
-        unsubTracks();
+        unsubTracks?.();
         cleanupSfuDoc();
         sfuRef.current = null;
         setLocalMediaStream(null);
@@ -640,6 +735,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         },
         onAudioAutoplayBlocked: () => {
           setAudioAutoplayBlocked(true);
+        },
+        onAudioUnlocked: () => {
+          setAudioAutoplayBlocked(false);
         },
         onRemoteStream: (uid, stream) => {
           if (stream.getVideoTracks().length > 0) {
@@ -684,6 +782,32 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     if (!firebaseUser || !currentUser.uid) return;
     let cancelled = false;
 
+    const persistSfuTrackDoc = async (
+      published: { sfuSessionId: string; audioTrackName: string; videoTrackName: string },
+      attempt = 0
+    ): Promise<void> => {
+      if (cancelled || closingRoomRef.current) return;
+      try {
+        await setDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid), {
+          id: currentUser.uid,
+          roomId: room.id,
+          uid: currentUser.uid,
+          displayName: clampString(currentUser.displayName || 'Angel User', 60),
+          sfuSessionId: published.sfuSessionId,
+          audioTrackName: published.audioTrackName,
+          videoTrackName: published.videoTrackName,
+          isMuted: !effectiveMicOn,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        if (attempt < 4 && !cancelled && !closingRoomRef.current) {
+          window.setTimeout(() => {
+            void persistSfuTrackDoc(published, attempt + 1);
+          }, 500 * (attempt + 1));
+        }
+      }
+    };
+
     async function syncPublish() {
       if (activeEngine === 'cloudflare_sfu') {
         const sfuClient = sfuRef.current;
@@ -699,17 +823,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             const localStream = sfuClient.getLocalStream();
             setLocalMediaStream(localStream);
             if (published) {
-              await setDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid), {
-                id: currentUser.uid,
-                roomId: room.id,
-                uid: currentUser.uid,
-                displayName: clampString(currentUser.displayName || 'Angel User', 60),
-                sfuSessionId: published.sfuSessionId,
-                audioTrackName: published.audioTrackName,
-                videoTrackName: published.videoTrackName,
-                isMuted: !effectiveMicOn,
-                updatedAt: serverTimestamp(),
-              }).catch(() => undefined);
+              await persistSfuTrackDoc(published, 0);
             }
           } catch {
             if (!cancelled) {

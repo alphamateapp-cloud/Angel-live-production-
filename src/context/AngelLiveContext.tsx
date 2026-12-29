@@ -1,4 +1,12 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { onAuthStateChanged, updateProfile, type User } from 'firebase/auth';
 import {
   collection,
@@ -406,13 +414,13 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [firebaseUser?.email]
   );
 
-  const showToast = (text: string, tone: 'gold' | 'info' | 'error' = 'gold') => {
+  const showToast = useCallback((text: string, tone: 'gold' | 'info' | 'error' = 'gold') => {
     const id = `${Date.now()}_${Math.random()}`;
     setToast({ id, text, tone });
     window.setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 3200);
-  };
+  }, []);
 
   useEffect(() => {
     void testConnection();
@@ -2206,39 +2214,45 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await sendCpRequest(partner, bondType);
   };
 
-  const cancelHostRoomAutoClose = (roomId: string) => {
+  const cancelHostRoomAutoClose = useCallback((roomId: string) => {
     const existingTimer = hostAutoCloseTimersRef.current.get(roomId);
     if (existingTimer !== undefined) {
       window.clearTimeout(existingTimer);
       hostAutoCloseTimersRef.current.delete(roomId);
     }
-  };
+  }, []);
 
-  const endLiveRoom = async (roomId: string, silent = false) => {
-    cancelHostRoomAutoClose(roomId);
-    try {
-      await updateDoc(doc(db, 'rooms', roomId), {
-        status: 'ended',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      if (!silent) {
-        handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomId}`);
+  const endLiveRoom = useCallback(
+    async (roomId: string, silent = false) => {
+      cancelHostRoomAutoClose(roomId);
+      try {
+        await updateDoc(doc(db, 'rooms', roomId), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        if (!silent) {
+          handleFirestoreError(error, OperationType.UPDATE, `rooms/${roomId}`);
+        }
       }
-    }
-    if (!silent) {
-      showToast('Live session ended', 'info');
-    }
-  };
+      if (!silent) {
+        showToast('Live session ended', 'info');
+      }
+    },
+    [cancelHostRoomAutoClose, showToast]
+  );
 
-  const scheduleHostRoomAutoClose = (roomId: string, delayMs = 4000) => {
-    cancelHostRoomAutoClose(roomId);
-    const timer = window.setTimeout(() => {
-      hostAutoCloseTimersRef.current.delete(roomId);
-      void endLiveRoom(roomId, true);
-    }, Math.max(500, Math.min(4800, delayMs)));
-    hostAutoCloseTimersRef.current.set(roomId, timer);
-  };
+  const scheduleHostRoomAutoClose = useCallback(
+    (roomId: string, delayMs = 4000) => {
+      cancelHostRoomAutoClose(roomId);
+      const timer = window.setTimeout(() => {
+        hostAutoCloseTimersRef.current.delete(roomId);
+        void endLiveRoom(roomId, true);
+      }, Math.max(500, Math.min(4800, delayMs)));
+      hostAutoCloseTimersRef.current.set(roomId, timer);
+    },
+    [cancelHostRoomAutoClose, endLiveRoom]
+  );
 
   const getRoomLastActivityMs = (room: LiveRoom): number => {
     const parseTs = (val: unknown): number => {
@@ -2275,16 +2289,19 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return nowMs - lastMs > STUCK_PARTY_THRESHOLD_MS;
   };
 
+  const hasLivePartyRooms = useMemo(
+    () => dbRooms.some((r) => r.type === 'party' && r.status === 'live'),
+    [dbRooms]
+  );
+
   // Periodically advance local clock (zero DB reads) while live party rooms exist so newly abandoned cards auto-clear
   useEffect(() => {
-    const hasPartyRooms = dbRooms.some((r) => r.type === 'party' && r.status === 'live');
-    if (!hasPartyRooms) return;
-    setStaleRoomClockMs(Date.now());
+    if (!hasLivePartyRooms) return;
     const interval = window.setInterval(() => {
       setStaleRoomClockMs(Date.now());
     }, 15_000);
     return () => window.clearInterval(interval);
-  }, [dbRooms]);
+  }, [hasLivePartyRooms]);
 
   // Filter out all stuck/abandoned Party room cards immediately from all UI screens
   const activeLiveRooms = useMemo(
@@ -2421,37 +2438,40 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       500
     );
 
-    // Strictly enforce ONE active card per Host for Party rooms (and reuse/refresh if already live or stuck)
-    let existingMyRooms: LiveRoom[] = dbRooms.filter(
-      (r) => r.hostId === currentUser.uid && r.status === 'live' && r.type === params.type
-    );
-    try {
-      const serverSnap = await getDocs(
+    // Strictly enforce ONE active card per Host for Party rooms using live in-memory snapshot
+    // (avoids blocking server getDocs roundtrip that stalls room entry on slow mobile networks).
+    const existingMyRooms: LiveRoom[] = dbRooms
+      .filter((r) => r.hostId === currentUser.uid && r.status === 'live' && r.type === params.type)
+      .sort((a, b) => b.id.localeCompare(a.id));
+
+    // Background duplicate sweep so leftover stale rooms from crashed tabs are cleaned up without blocking entry
+    const cleanupExtraServerDuplicates = (keepRoomId: string) => {
+      void getDocs(
         query(
           collection(db, 'rooms'),
           where('hostId', '==', currentUser.uid),
           where('status', '==', 'live'),
           limit(20)
         )
-      );
-      const mergedMap = new Map<string, LiveRoom>();
-      existingMyRooms.forEach((r) => mergedMap.set(r.id, r));
-      serverSnap.docs.forEach((d) => {
-        const data = d.data() as LiveRoom;
-        if (data.type === params.type && data.status === 'live') {
-          mergedMap.set(data.id, data);
-        }
-      });
-      existingMyRooms = Array.from(mergedMap.values()).sort((a, b) => b.id.localeCompare(a.id));
-    } catch {
-      // Fall back to local snapshot list
-    }
+      )
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            const data = d.data() as LiveRoom;
+            if (data.type === params.type && data.status === 'live' && data.id !== keepRoomId) {
+              void endLiveRoom(data.id, true);
+            }
+          });
+        })
+        .catch(() => {
+          // Ignore background cleanup errors
+        });
+    };
 
     if (existingMyRooms.length > 0) {
       const [primaryRoom, ...duplicates] = existingMyRooms;
       cancelHostRoomAutoClose(primaryRoom.id);
 
-      // Immediately close any duplicate leftover rooms from earlier sessions
+      // Immediately close any duplicate leftover rooms from earlier sessions in background
       duplicates.forEach((dup) => {
         void endLiveRoom(dup.id, true);
       });
@@ -2482,19 +2502,6 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           }));
         }
 
-        try {
-          await updateDoc(doc(db, 'rooms', primaryRoom.id), {
-            title: nextTitle,
-            coverUrl: nextCover,
-            seatCapacity: resolvedCapacity,
-            seats: refreshedSeats,
-            updatedAt: serverTimestamp(),
-          });
-        } catch {
-          // If room just ended in the same millisecond, fall through to create a fresh one below
-          return createFreshRoom();
-        }
-
         const refreshedRoom: LiveRoom = {
           ...primaryRoom,
           title: nextTitle,
@@ -2502,12 +2509,33 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           seatCapacity: resolvedCapacity,
           seats: refreshedSeats,
         };
-        showToast('Rejoined & refreshed your Party Room', 'gold');
+
+        // Optimistically update local rooms list so UI reflects changes immediately
+        setDbRooms((prev) => prev.map((r) => (r.id === primaryRoom.id ? refreshedRoom : r)));
+
+        // Persist refresh in background (fast cap so UI never hangs on slow mobile connections)
+        const refreshPromise = updateDoc(doc(db, 'rooms', primaryRoom.id), {
+          title: nextTitle,
+          coverUrl: nextCover,
+          seatCapacity: resolvedCapacity,
+          seats: refreshedSeats,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          // If room ended in the exact same millisecond, silently ignore; LiveRoomOverlay handles ended rooms
+        });
+
+        await Promise.race([
+          refreshPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 300)),
+        ]);
+
+        cleanupExtraServerDuplicates(primaryRoom.id);
+        showToast('Entered your Party Room', 'gold');
         return refreshedRoom;
       }
 
-      // For Solo / PK: close previous live room before opening new one so each host only has 1 active broadcast
-      await endLiveRoom(primaryRoom.id, true);
+      // For Solo / PK: close previous live room in background so new broadcast starts immediately
+      void endLiveRoom(primaryRoom.id, true);
     }
 
     async function createFreshRoom(): Promise<LiveRoom> {
@@ -2543,15 +2571,26 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }));
       }
 
-      try {
-        await setDoc(doc(db, 'rooms', id), {
-          ...newRoom,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (error) {
+      // Optimistically insert into local rooms immediately so user enters the room right away
+      setDbRooms((prev) => [newRoom, ...prev.filter((r) => r.id !== id)]);
+
+      const persistPromise = setDoc(doc(db, 'rooms', id), {
+        ...newRoom,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch((error) => {
         handleFirestoreError(error, OperationType.CREATE, `rooms/${id}`);
-      }
+      });
+
+      // Wait briefly (max 450ms) so fast connections finish before subcollections attach,
+      // while slow connections NEVER hang the modal on "Opening Room..."
+      await Promise.race([
+        persistPromise,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+      ]);
+
+      cleanupExtraServerDuplicates(id);
+
       showToast(
         params.type === 'pk'
           ? '1v1 PK Battle Arena is LIVE'

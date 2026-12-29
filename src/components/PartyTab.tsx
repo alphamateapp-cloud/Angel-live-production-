@@ -69,6 +69,7 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
     isSuperAdmin,
     sessionCoverMap,
     createLiveRoom,
+    updateRoomCover,
     cancelHostRoomAutoClose,
     clearStuckPartyRooms,
     showToast,
@@ -110,16 +111,17 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
     onOpenRoom(room);
   };
 
-  const handlePrimaryPartyCta = async () => {
+  const handlePrimaryPartyCta = () => {
     if (myActivePartyRoom) {
       cancelHostRoomAutoClose(myActivePartyRoom.id);
-      const refreshed = await createLiveRoom({
+      // Enter immediately on tap, then refresh host seat in background
+      onOpenRoom(myActivePartyRoom);
+      void createLiveRoom({
         title: myActivePartyRoom.title,
         type: 'party',
         coverUrl: myActivePartyRoom.coverUrl || PARTY_COVER_THEMES[0].url,
         seatCapacity: myActivePartyRoom.seatCapacity === 16 ? 16 : 8,
       });
-      onOpenRoom(refreshed);
       return;
     }
     setCreateOpen(true);
@@ -171,25 +173,21 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
     e.preventDefault();
     if (creating) return;
     setCreating(true);
+    const pendingCoverFile = selectedCoverFile;
+    const pendingPreviewUrl = localCoverPreviewUrl || undefined;
+    const initialCoverUrl = coverUrl || PARTY_COVER_THEMES[0].url;
+    const targetTitle = roomTitle.trim() || `${currentUser.displayName}'s Royal Party Room`;
+    const targetCapacity = seatCapacity === 16 && isSixteenUnlocked ? 16 : 8;
+
     try {
-      let finalCoverUrl = coverUrl || PARTY_COVER_THEMES[0].url;
-      let fallbackLocalPreview: string | undefined = localCoverPreviewUrl || undefined;
-
-      if (selectedCoverFile) {
-        const r2Res = await uploadMediaToR2(selectedCoverFile, 'covers');
-        if (r2Res.uploaded && r2Res.publicUrl) {
-          finalCoverUrl = r2Res.publicUrl;
-          fallbackLocalPreview = undefined;
-        }
-      }
-
       const created = await createLiveRoom({
-        title: roomTitle.trim() || `${currentUser.displayName}'s Royal Party Room`,
+        title: targetTitle,
         type: 'party',
-        coverUrl: finalCoverUrl,
-        seatCapacity: seatCapacity === 16 && isSixteenUnlocked ? 16 : 8,
-        localCoverPreviewUrl: fallbackLocalPreview,
+        coverUrl: initialCoverUrl,
+        seatCapacity: targetCapacity,
+        localCoverPreviewUrl: pendingPreviewUrl,
       });
+
       setRoomTitle('');
       setSeatCapacity(8);
       setCustomCoverUrl('');
@@ -197,7 +195,21 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
       setSelectedCoverFile(null);
       setCoverUrl(PARTY_COVER_THEMES[0].url);
       setCreateOpen(false);
+      // Enter the room immediately without waiting for any cover upload
       onOpenRoom(created);
+
+      // Upload custom cover photo to Cloudflare R2 in the background after entering room
+      if (pendingCoverFile && created?.id) {
+        void uploadMediaToR2(pendingCoverFile, 'covers')
+          .then((r2Res) => {
+            if (r2Res.uploaded && r2Res.publicUrl) {
+              void updateRoomCover(created.id, r2Res.publicUrl);
+            }
+          })
+          .catch(() => {
+            // Keep local preview / preset cover silently if R2 is unavailable
+          });
+      }
     } finally {
       setCreating(false);
     }

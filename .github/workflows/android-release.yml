@@ -153,7 +153,71 @@ jobs:
         run: |
           set -euo pipefail
           KEYSTORE_FILE="${RUNNER_TEMP}/angel-live-release.jks"
-          printf '%s' "${SIGNING_KEYSTORE_BASE64}" | tr -d '\r\n ' | base64 --decode > "${KEYSTORE_FILE}"
+          export KEYSTORE_FILE
+
+          node <<'EOF'
+          const fs = require('fs');
+          const outPath = process.env.KEYSTORE_FILE;
+          let raw = process.env.SIGNING_KEYSTORE_BASE64 || '';
+
+          // Remove UTF-8 BOM, zero-width chars, optional data URI prefix, and PEM/certutil headers
+          raw = raw.replace(/^\uFEFF/, '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+          if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+            raw = raw.slice(1, -1).trim();
+          }
+          raw = raw.replace(/^data:[^;]+;base64,/i, '');
+          raw = raw
+            .split(/\r?\n/)
+            .filter((line) => !/^\s*-----(BEGIN|END)\b/i.test(line))
+            .join('');
+
+          // Normalize URL-safe base64 and strip all whitespace
+          let cleaned = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+
+          // Remove any stray non-base64 characters ONLY if invalid chars exist? Better: fail clearly if corrupted
+          const invalidChars = cleaned.replace(/[A-Za-z0-9+/=]/g, '');
+          if (invalidChars.length > 0) {
+            console.error(
+              `::error::SIGNING_KEYSTORE_BASE64 contains ${invalidChars.length} non-base64 character(s) (cleaned length: ${cleaned.length}). Re-encode your .jks file using: base64 -w 0 your-release.jks (Linux/Mac) or [Convert]::ToBase64String([IO.File]::ReadAllBytes("your-release.jks")) (PowerShell) and update the SIGNING_KEYSTORE_BASE64 GitHub Secret.`
+            );
+            process.exit(1);
+          }
+
+          // Strip internal/extra padding and re-pad cleanly to a multiple of 4
+          cleaned = cleaned.replace(/=+$/, '');
+          const mod = cleaned.length % 4;
+          if (mod === 1) {
+            console.error(
+              `::error::SIGNING_KEYSTORE_BASE64 appears truncated (invalid base64 length ${cleaned.length}). Please re-copy the complete Base64 string of your .jks file into the SIGNING_KEYSTORE_BASE64 GitHub Secret.`
+            );
+            process.exit(1);
+          }
+          if (mod > 0) {
+            cleaned += '='.repeat(4 - mod);
+          }
+
+          const buf = Buffer.from(cleaned, 'base64');
+          if (!buf || buf.length < 32) {
+            console.error(
+              `::error::Decoded keystore is too small (${buf ? buf.length : 0} bytes). Verify SIGNING_KEYSTORE_BASE64 contains the full Base64-encoded .jks/.keystore file.`
+            );
+            process.exit(1);
+          }
+
+          // Verify JKS magic (0xFEEDFEED) or PKCS12 DER sequence (0x30)
+          const isJks = buf[0] === 0xfe && buf[1] === 0xed && buf[2] === 0xfe && buf[3] === 0xed;
+          const isPkcs12 = buf[0] === 0x30;
+          if (!isJks && !isPkcs12) {
+            console.error(
+              `::error::Decoded SIGNING_KEYSTORE_BASE64 (${buf.length} bytes) is not a valid JKS or PKCS12 keystore file. Ensure you Base64-encoded the actual .jks/.keystore binary file (not a text file, certificate, or file path).`
+            );
+            process.exit(1);
+          }
+
+          fs.writeFileSync(outPath, buf, { mode: 0o600 });
+          console.log(`Decoded release keystore successfully (${buf.length} bytes, format: ${isJks ? 'JKS' : 'PKCS12'}).`);
+          EOF
+
           chmod 600 "${KEYSTORE_FILE}"
 
           if [ ! -s "${KEYSTORE_FILE}" ]; then

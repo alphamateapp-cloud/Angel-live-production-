@@ -78,6 +78,7 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   const [newRoomType, setNewRoomType] = useState<'solo' | 'pk'>('solo');
   const [newRoomTitle, setNewRoomTitle] = useState('');
   const [selectedChallengerId, setSelectedChallengerId] = useState('');
+  const [startingLive, setStartingLive] = useState(false);
 
   // Only Solo Live and 1v1 PK broadcasts belong to the Live tab (Party is separate)
   const rankedLiveRooms = useMemo(() => {
@@ -130,25 +131,31 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 
   const handleStartLive = async (e: React.FormEvent) => {
     e.preventDefault();
-    const challenger = allUsers.find((u) => u.uid === selectedChallengerId) || null;
-    const coverMap: Record<'solo' | 'pk', string> = {
-      solo: currentUser.avatarUrl || ASSETS.soloSinger,
-      pk: currentUser.avatarUrl || ASSETS.pkHost,
-    };
-    const created = await createLiveRoom({
-      title:
-        newRoomTitle.trim() ||
-        (newRoomType === 'pk'
-          ? `${currentUser.displayName} vs ${challenger?.displayName || 'Open PK'} · 1v1 PK`
-          : `${currentUser.displayName} Live Stage`),
-      type: newRoomType,
-      coverUrl: coverMap[newRoomType],
-      challenger,
-    });
-    setNewRoomTitle('');
-    setSelectedChallengerId('');
-    setGoLiveOpen(false);
-    onOpenRoom(created);
+    if (startingLive) return;
+    setStartingLive(true);
+    try {
+      const challenger = allUsers.find((u) => u.uid === selectedChallengerId) || null;
+      const coverMap: Record<'solo' | 'pk', string> = {
+        solo: currentUser.avatarUrl || ASSETS.soloSinger,
+        pk: currentUser.avatarUrl || ASSETS.pkHost,
+      };
+      const created = await createLiveRoom({
+        title:
+          newRoomTitle.trim() ||
+          (newRoomType === 'pk'
+            ? `${currentUser.displayName} vs ${challenger?.displayName || 'Open PK'} · 1v1 PK`
+            : `${currentUser.displayName} Live Stage`),
+        type: newRoomType,
+        coverUrl: coverMap[newRoomType],
+        challenger,
+      });
+      setNewRoomTitle('');
+      setSelectedChallengerId('');
+      setGoLiveOpen(false);
+      onOpenRoom(created);
+    } finally {
+      setStartingLive(false);
+    }
   };
 
   return (
@@ -572,9 +579,14 @@ export const HomeTab: React.FC<HomeTabProps> = ({
 
             <button
               type="submit"
-              className="w-full min-h-[48px] rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] font-bold text-sm hover:brightness-110 transition-all cursor-pointer"
+              disabled={startingLive}
+              className="w-full min-h-[48px] rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] font-bold text-sm hover:brightness-110 transition-all cursor-pointer disabled:opacity-60"
             >
-              {newRoomType === 'pk' ? 'Launch 1v1 PK Battle' : 'Go Live Now'}
+              {startingLive
+                ? 'Starting Live...'
+                : newRoomType === 'pk'
+                ? 'Launch 1v1 PK Battle'
+                : 'Go Live Now'}
             </button>
           </form>
         </div>

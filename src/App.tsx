@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Ban,
@@ -99,6 +99,8 @@ const AngelLiveShell: React.FC = () => {
   const [targetReelId, setTargetReelId] = useState<string | null>(null);
   const [targetChatId, setTargetChatId] = useState<string | null>(null);
   const handledProfileLinkRef = useRef(false);
+  const handleCloseRoom = useCallback(() => setActiveRoom(null), []);
+  const handleClearInitialReel = useCallback(() => setTargetReelId(null), []);
 
   useEffect(() => {
     if (handledProfileLinkRef.current || !profileLoaded || allUsers.length === 0) return;
@@ -550,7 +552,7 @@ const AngelLiveShell: React.FC = () => {
               onOpenMyProfile={() => setActiveTab('profile')}
               onOpenUpload={handleOpenUpload}
               initialReelId={targetReelId}
-              onClearInitialReel={() => setTargetReelId(null)}
+              onClearInitialReel={handleClearInitialReel}
             />
           </main>
         ) : (
@@ -683,7 +685,7 @@ const AngelLiveShell: React.FC = () => {
       {activeRoom && (
         <LiveRoomOverlay
           room={activeRoom}
-          onClose={() => setActiveRoom(null)}
+          onClose={handleCloseRoom}
           onVisitProfile={(p) => {
             setActiveRoom(null);
             handleVisitProfile(p);
