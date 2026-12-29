@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { OFFICIAL_SUPPORT_EMAIL, type LegalPolicyId } from '../data/legalPolicies';
+import { toDisplayEmail } from '../firebase';
 import { MAX_ACCOUNT_SLOTS } from '../utils/multiAccount';
 import { AngelAvatar } from './AngelAvatar';
 import { KycVerificationModal } from './KycVerificationModal';
@@ -235,7 +236,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
           <div className="flex items-center justify-between">
             <span className="text-[#9B8FC0]">Email</span>
             <span className="text-white truncate max-w-[200px]">
-              {privateUser.email || firebaseUser?.email || '—'}
+              {toDisplayEmail(privateUser.email || firebaseUser?.email) || '—'}
             </span>
           </div>
           <div className="flex items-center justify-between pt-1 border-t border-white/6">
@@ -709,7 +710,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
                   Deactivate <span className="font-bold text-white">@{currentUser.username}</span>{' '}
                   now? You can verify via{' '}
                   <span className="font-semibold text-[#F5C451]">
-                    {privateUser.email || firebaseUser?.email || 'your email'}
+                    {toDisplayEmail(privateUser.email || firebaseUser?.email) || 'your email'}
                   </span>{' '}
                   within 15 days to restore it.
                 </span>

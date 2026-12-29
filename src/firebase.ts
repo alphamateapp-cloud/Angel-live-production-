@@ -70,6 +70,60 @@ export function getAuthForSlot(slotIndex: number): Auth {
   return getAuth(slotApp);
 }
 
+const ANGEL_AUTH_ALIAS_TAG = '+angellive';
+const ANGEL_AUTH_SUBTAG = '-angellive';
+
+/**
+ * Maps a user's real email (e.g. "user@gmail.com") to an Angel Live-scoped
+ * Firebase Auth email ("user+angellive@gmail.com") so Angel Live email/password
+ * accounts stay 100% isolated from other apps (Alpha Mate, Pardes Party) that
+ * share the same Firebase project, while still routing password-reset emails
+ * straight into the user's real inbox.
+ */
+export function toAngelLiveAuthEmail(rawEmail: string): string {
+  const clean = rawEmail.trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (!domain) return clean;
+  if (
+    local.endsWith(ANGEL_AUTH_ALIAS_TAG) ||
+    (local.includes('+') && local.endsWith(ANGEL_AUTH_SUBTAG))
+  ) {
+    return clean;
+  }
+  const scopedLocal = local.includes('+')
+    ? `${local}${ANGEL_AUTH_SUBTAG}`
+    : `${local}${ANGEL_AUTH_ALIAS_TAG}`;
+  return `${scopedLocal}@${domain}`;
+}
+
+/**
+ * Strips the internal Angel Live auth alias back to the user's clean real email.
+ */
+export function toDisplayEmail(authOrRealEmail?: string | null): string {
+  const clean = (authOrRealEmail || '').trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  let local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (local.endsWith(ANGEL_AUTH_ALIAS_TAG)) {
+    local = local.slice(0, -ANGEL_AUTH_ALIAS_TAG.length);
+  } else if (local.includes('+') && local.endsWith(ANGEL_AUTH_SUBTAG)) {
+    local = local.slice(0, -ANGEL_AUTH_SUBTAG.length);
+  }
+  return `${local}@${domain}`;
+}
+
+function isCredentialFallbackCode(code: string): boolean {
+  return (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/user-not-found' ||
+    code === 'auth/wrong-password'
+  );
+}
+
 export async function signInAccountIntoSlot(params: {
   slotIndex: number;
   mode: 'google' | 'email_signin' | 'email_signup';
@@ -96,10 +150,12 @@ export async function signInAccountIntoSlot(params: {
       throw err;
     }
   }
+  const cleanEmail = (params.email || '').trim().toLowerCase();
+  const scopedEmail = toAngelLiveAuthEmail(cleanEmail);
   if (params.mode === 'email_signup') {
     const cred = await createUserWithEmailAndPassword(
       slotAuth,
-      (params.email || '').trim().toLowerCase(),
+      scopedEmail,
       params.password || ''
     );
     if (params.displayName?.trim()) {
@@ -107,12 +163,17 @@ export async function signInAccountIntoSlot(params: {
     }
     return cred.user;
   }
-  const cred = await signInWithEmailAndPassword(
-    slotAuth,
-    (params.email || '').trim().toLowerCase(),
-    params.password || ''
-  );
-  return cred.user;
+  try {
+    const cred = await signInWithEmailAndPassword(slotAuth, scopedEmail, params.password || '');
+    return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (scopedEmail !== cleanEmail && isCredentialFallbackCode(code)) {
+      const cred = await signInWithEmailAndPassword(slotAuth, cleanEmail, params.password || '');
+      return cred.user;
+    }
+    throw err;
+  }
 }
 
 export async function signOutAccountSlot(slotIndex: number): Promise<void> {
@@ -242,11 +303,8 @@ export async function signUpWithEmail(params: {
   password: string;
   displayName: string;
 }): Promise<User> {
-  const cred = await createUserWithEmailAndPassword(
-    auth,
-    params.email.trim().toLowerCase(),
-    params.password
-  );
+  const scopedEmail = toAngelLiveAuthEmail(params.email);
+  const cred = await createUserWithEmailAndPassword(auth, scopedEmail, params.password);
   if (params.displayName.trim()) {
     await updateProfile(cred.user, { displayName: params.displayName.trim() });
   }
@@ -254,13 +312,34 @@ export async function signUpWithEmail(params: {
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
-  const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-  return cred.user;
+  const cleanEmail = email.trim().toLowerCase();
+  const scopedEmail = toAngelLiveAuthEmail(cleanEmail);
+  try {
+    const cred = await signInWithEmailAndPassword(auth, scopedEmail, password);
+    return cred.user;
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (scopedEmail !== cleanEmail && isCredentialFallbackCode(code)) {
+      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      return cred.user;
+    }
+    throw err;
+  }
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {
-  const normalized = email.trim().toLowerCase();
-  await sendPasswordResetEmail(auth, normalized);
+  const cleanEmail = email.trim().toLowerCase();
+  const scopedEmail = toAngelLiveAuthEmail(cleanEmail);
+  try {
+    await sendPasswordResetEmail(auth, scopedEmail);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (scopedEmail !== cleanEmail && code === 'auth/user-not-found') {
+      await sendPasswordResetEmail(auth, cleanEmail);
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function completePasswordResetWithCode(
@@ -295,7 +374,7 @@ export function formatAuthError(error: unknown): string {
     case 'auth/operation-not-allowed':
       return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication -> Sign-in method -> Email/Password -> Enable).';
     case 'auth/email-already-in-use':
-      return 'This email already exists in Firebase Authentication (e.g. from Google Sign-In or an existing account). Sign in below or use Forgot Password to set a new password.';
+      return 'This email is already registered in Angel Live. Sign in below or use Forgot Password to set a new password.';
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/weak-password':

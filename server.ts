@@ -18,6 +18,61 @@ function cleanEnv(name: string): string {
     .trim();
 }
 
+const SIMPLE_EMAIL_REGEX = /^[^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]{2,}$/;
+const EXTRACT_EMAIL_REGEX = /([^\s@<>",;()]+@[^\s@<>",;()]+\.[^\s@<>",;()]{2,})/;
+
+function stripAngelLiveAuthAlias(rawEmail: string): string {
+  const clean = rawEmail.trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return clean;
+  let local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  if (local.endsWith('+angellive')) {
+    local = local.slice(0, -'+angellive'.length);
+  } else if (local.includes('+') && local.endsWith('-angellive')) {
+    local = local.slice(0, -'-angellive'.length);
+  }
+  return `${local}@${domain}`;
+}
+
+function normalizeEmailFrom(rawValue: string, fallback: string): string {
+  const cleaned = rawValue
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+
+  if (!cleaned) return fallback;
+
+  // Plain valid email address: "user@example.com"
+  if (SIMPLE_EMAIL_REGEX.test(cleaned)) {
+    return cleaned;
+  }
+
+  // Standard "Name <email@example.com>" format
+  const angleMatch = cleaned.match(/^([^<>]*?)\s*<\s*([^\s@<>",;]+@[^\s@<>",;]+\.[^\s@<>",;]{2,})\s*>$/);
+  if (angleMatch) {
+    const email = angleMatch[2].trim();
+    const rawName = angleMatch[1].replace(/["'<>]/g, '').replace(/\s+/g, ' ').trim();
+    return rawName ? `${rawName} <${email}>` : email;
+  }
+
+  // Recover common misconfigurations like "Angel Live noreply@domain.com" or missing ">"
+  const extracted = cleaned.match(EXTRACT_EMAIL_REGEX);
+  if (extracted && SIMPLE_EMAIL_REGEX.test(extracted[1])) {
+    const email = extracted[1].trim();
+    const rawName = cleaned
+      .replace(extracted[1], '')
+      .replace(/["'<>:;,()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return rawName ? `${rawName} <${email}>` : `Angel Live <${email}>`;
+  }
+
+  // Unparseable EMAIL_FROM (e.g., missing email address) -> safe fallback
+  return fallback;
+}
+
 interface EmailDeliveryResult {
   delivered: boolean;
   provider?: 'smtp' | 'resend';
@@ -82,10 +137,11 @@ async function sendAppEmail(params: {
       smtpHost.toLowerCase() === 'smtp.gmail.com'
         ? smtpPassRaw.replace(/\s+/g, '')
         : smtpPassRaw;
+    const smtpDefaultFrom = `Angel Live <${smtpUser}>`;
     const smtpFrom =
       configuredFrom && !configuredFrom.toLowerCase().includes('resend.dev')
-        ? configuredFrom
-        : `Angel Live <${smtpUser}>`;
+        ? normalizeEmailFrom(configuredFrom, smtpDefaultFrom)
+        : smtpDefaultFrom;
 
     try {
       const transporter = nodemailer.createTransport({
@@ -124,7 +180,7 @@ async function sendAppEmail(params: {
   // 2. Resend API delivery
   if (resendApiKey) {
     const defaultFrom = 'Angel Live <onboarding@resend.dev>';
-    const primaryFrom = configuredFrom || defaultFrom;
+    const primaryFrom = normalizeEmailFrom(configuredFrom, defaultFrom);
 
     try {
       let result = await sendViaResend({
@@ -135,11 +191,16 @@ async function sendAppEmail(params: {
         html: params.html,
       });
 
-      // If EMAIL_FROM used an unverified consumer domain (like @gmail.com), retry once with onboarding@resend.dev
+      // If EMAIL_FROM was malformed (422) or used an unverified domain (403), retry once with onboarding@resend.dev
+      const errLower = result.message.toLowerCase();
       if (
         !result.ok &&
         primaryFrom !== defaultFrom &&
-        (result.status === 403 || result.message.toLowerCase().includes('domain is not verified'))
+        (result.status === 403 ||
+          result.status === 422 ||
+          errLower.includes('domain is not verified') ||
+          errLower.includes('invalid `from`') ||
+          errLower.includes('from field'))
       ) {
         result = await sendViaResend({
           apiKey: resendApiKey,
@@ -916,8 +977,8 @@ async function startServer() {
     '/api/account/send-recovery-code',
     requireFirebaseAuth,
     async (req: AuthedRequest, res: Response) => {
-      const email = (req.authEmail || '').trim();
-      if (!email) {
+      const email = stripAngelLiveAuthAlias(req.authEmail || '');
+      if (!email || !SIMPLE_EMAIL_REGEX.test(email)) {
         res.status(400).json({ error: 'No verified email address is attached to this account.' });
         return;
       }

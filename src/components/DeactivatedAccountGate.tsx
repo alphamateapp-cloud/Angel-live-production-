@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
+import { toDisplayEmail } from '../firebase';
 import { AngelAvatar } from './AngelAvatar';
 
 function formatRemainingGrace(scheduledIso: string): {
@@ -74,7 +75,7 @@ export const DeactivatedAccountGate: React.FC = () => {
     privateUser.deletionScheduledFor || currentUser.deletionScheduledFor || '';
   const grace = formatRemainingGrace(scheduledFor);
   const isExpired = currentUser.accountStatus === 'deleted' || (Boolean(scheduledFor) && grace.expired);
-  const accountEmail = privateUser.email || firebaseUser?.email || '';
+  const accountEmail = toDisplayEmail(privateUser.email || firebaseUser?.email);
   const otherAccounts = savedAccounts.filter((slot) => slot.slotIndex !== activeAccountSlot);
 
   useEffect(() => {

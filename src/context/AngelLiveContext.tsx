@@ -42,6 +42,7 @@ import {
   signUpWithEmail,
   testConnection,
   toCompactAvatarUrl,
+  toDisplayEmail,
 } from '../firebase';
 import {
   ASSETS,
@@ -463,8 +464,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!pubSnap.exists()) {
         const numericCode = String(Math.floor(100000 + Math.random() * 900000));
         const baseName = pending?.displayName || user.displayName || 'Angel User';
+        const cleanEmail = toDisplayEmail(user.email);
         const rawUsername = sanitizeUsername(
-          pending?.username || user.email?.split('@')[0] || baseName
+          pending?.username || cleanEmail.split('@')[0] || baseName
         );
         const fallbackUsername =
           rawUsername.length >= 2 ? rawUsername : `angel_${numericCode.slice(0, 4)}`;
@@ -517,7 +519,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           data.termsAccepted === undefined ||
           data.deviceId !== deviceId;
         const rawBackfillUsername = sanitizeUsername(
-          data.username || data.displayName || user.email?.split('@')[0] || 'angel'
+          data.username || data.displayName || toDisplayEmail(user.email).split('@')[0] || 'angel'
         );
         const normalizedUsername =
           rawBackfillUsername.length >= 2
@@ -546,7 +548,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       if (!privSnap.exists()) {
         const newPriv: PrivateUser = {
           uid,
-          email: clampString(user.email || '', 160),
+          email: clampString(toDisplayEmail(user.email), 160),
           coins: 0,
           diamonds: 0,
           ownedFrames: [],
@@ -592,7 +594,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           'Unable to reach Angel Live servers right now. Check your internet connection and tap Retry.'
         );
         const fallbackName = user.displayName || 'Angel User';
-        const fallbackUser = sanitizeUsername(user.email?.split('@')[0] || fallbackName) || 'angel';
+        const cleanFallbackEmail = toDisplayEmail(user.email);
+        const fallbackUser = sanitizeUsername(cleanFallbackEmail.split('@')[0] || fallbackName) || 'angel';
         setCurrentUser((prev) =>
           prev.uid === uid
             ? prev
@@ -612,7 +615,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             : {
                 ...EMPTY_PRIVATE,
                 uid,
-                email: clampString(user.email || '', 160),
+                email: clampString(cleanFallbackEmail, 160),
               }
         );
         return;
@@ -896,7 +899,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const updated = upsertSavedAccountSlot({
       slotIndex: activeSlotIndex,
       uid: currentUser.uid,
-      email: privateUser.email || firebaseUser.email || '',
+      email: toDisplayEmail(privateUser.email || firebaseUser.email),
       displayName: currentUser.displayName || firebaseUser.displayName || 'Angel User',
       username: currentUser.username || '',
       angelId: currentUser.angelId || '',
@@ -1329,7 +1332,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const nextList = upsertSavedAccountSlot({
         slotIndex: nextSlot,
         uid: sanitizeId(user.uid),
-        email: user.email || params.email || '',
+        email: toDisplayEmail(user.email || params.email),
         displayName: user.displayName || params.displayName || 'Angel User',
         username: '',
         angelId: '',
@@ -1428,7 +1431,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     });
     return {
       deliveryMode: data.deliveryMode || 'preview',
-      email: data.email || firebaseUser.email || '',
+      email: toDisplayEmail(data.email || privateUser.email || firebaseUser.email),
       previewCode: data.previewCode,
     };
   };
@@ -1916,7 +1919,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         uid,
         displayName: clampString(currentUser.displayName || 'Angel User', 60),
         angelId: clampString(currentUser.angelId || '', 24),
-        email: clampString(privateUser.email || firebaseUser.email || '', 160),
+        email: clampString(toDisplayEmail(privateUser.email || firebaseUser.email), 160),
         fullName: cleanFullName,
         documentType: params.documentType,
         documentNumber: cleanDocNumber,
