@@ -44,6 +44,7 @@ import {
   PWAInstallButton,
 } from './components/PWAInstallControls';
 import { consumeSkipSplashFlag } from './utils/multiAccount';
+import { registerNativeBackHandler } from './utils/capacitorNative';
 import { getEffectiveSuperVipLevel, getEffectiveVipLevel, hasEffectiveBlueTick } from './data/vipCharmSystem';
 import type { AppTab, LiveRoom, PublicProfile, Reel } from './types/angel';
 
@@ -79,6 +80,7 @@ const AngelLiveShell: React.FC = () => {
     connectionError,
     retryConnection,
     toast,
+    showToast,
     startDirectChat,
   } = useAngelLive();
 
@@ -99,8 +101,82 @@ const AngelLiveShell: React.FC = () => {
   const [targetReelId, setTargetReelId] = useState<string | null>(null);
   const [targetChatId, setTargetChatId] = useState<string | null>(null);
   const handledProfileLinkRef = useRef(false);
+  const lastBackExitPromptRef = useRef<number>(0);
   const handleCloseRoom = useCallback(() => setActiveRoom(null), []);
   const handleClearInitialReel = useCallback(() => setTargetReelId(null), []);
+
+  // Device-friendly Android swipe-back gesture & hardware back button navigation
+  useEffect(() => {
+    const unsubOverlays = registerNativeBackHandler(() => {
+      if (publicPolicyId) {
+        if (typeof window !== 'undefined') {
+          window.history.replaceState({}, '', '/');
+        }
+        setPublicPolicyId(null);
+        return true;
+      }
+      if (viewedProfile) {
+        setViewedProfile(null);
+        return true;
+      }
+      if (activeRoom) {
+        setActiveRoom(null);
+        return true;
+      }
+      if (superAdminOpen) {
+        setSuperAdminOpen(false);
+        return true;
+      }
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (notificationsOpen) {
+        setNotificationsOpen(false);
+        return true;
+      }
+      if (uploadOpen) {
+        setUploadOpen(false);
+        return true;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        return true;
+      }
+      return false;
+    }, 20);
+
+    const unsubRoot = registerNativeBackHandler(() => {
+      if (firebaseUser && activeTab !== 'home') {
+        setActiveTab('home');
+        return true;
+      }
+      const now = Date.now();
+      if (now - lastBackExitPromptRef.current > 2000) {
+        lastBackExitPromptRef.current = now;
+        showToast('Press back again to exit Angel Live', 'info');
+        return true;
+      }
+      return false;
+    }, 10);
+
+    return () => {
+      unsubOverlays();
+      unsubRoot();
+    };
+  }, [
+    publicPolicyId,
+    viewedProfile,
+    activeRoom,
+    superAdminOpen,
+    settingsOpen,
+    notificationsOpen,
+    uploadOpen,
+    searchOpen,
+    firebaseUser,
+    activeTab,
+    showToast,
+  ]);
 
   useEffect(() => {
     if (handledProfileLinkRef.current || !profileLoaded || allUsers.length === 0) return;

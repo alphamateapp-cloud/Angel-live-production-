@@ -46,6 +46,7 @@ import {
   toCompactAvatarUrl,
 } from '../firebase';
 import { AngelAvatar } from './AngelAvatar';
+import { registerNativeBackHandler } from '../utils/capacitorNative';
 import type { ChatMessage, ChatThread, PublicProfile } from '../types/angel';
 
 interface ChatTabProps {
@@ -110,6 +111,49 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onVisitProfile, initialChatId 
       setMobileShowThread(true);
     }
   }, [initialChatId]);
+
+  // Android back gesture: close open chat popups or return from active thread to chat list
+  useEffect(() => {
+    return registerNativeBackHandler(() => {
+      if (newGroupOpen) {
+        setNewGroupOpen(false);
+        return true;
+      }
+      if (newDirectOpen) {
+        setNewDirectOpen(false);
+        return true;
+      }
+      if (groupMembersOpen) {
+        setGroupMembersOpen(false);
+        return true;
+      }
+      if (linkInputOpen) {
+        setLinkInputOpen(false);
+        return true;
+      }
+      if (photoPickerOpen) {
+        setPhotoPickerOpen(false);
+        return true;
+      }
+      if (menuOpen) {
+        setMenuOpen(false);
+        return true;
+      }
+      if (mobileShowThread) {
+        setMobileShowThread(false);
+        return true;
+      }
+      return false;
+    }, 30);
+  }, [
+    newGroupOpen,
+    newDirectOpen,
+    groupMembersOpen,
+    linkInputOpen,
+    photoPickerOpen,
+    menuOpen,
+    mobileShowThread,
+  ]);
 
   const activeChat: ChatThread | undefined =
     chats.find((c) => c.id === selectedChatId) || chats[0];

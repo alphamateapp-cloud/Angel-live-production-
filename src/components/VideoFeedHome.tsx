@@ -52,6 +52,7 @@ import {
   hasEffectiveBlueTick,
   isKycVerified,
 } from '../data/vipCharmSystem';
+import { registerNativeBackHandler } from '../utils/capacitorNative';
 import type { PublicProfile, Reel, ReelComment, StoreGiftItem } from '../types/angel';
 
 interface VideoFeedHomeProps {
@@ -574,6 +575,59 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
       }
     };
   }, []);
+
+  // Android back gesture: close open reel sheets/modals before leaving Home
+  useEffect(() => {
+    return registerNativeBackHandler(() => {
+      if (reportTargetReel) {
+        setReportTargetReel(null);
+        return true;
+      }
+      if (menuReel) {
+        setMenuReel(null);
+        return true;
+      }
+      if (shareReel) {
+        setShareReel(null);
+        return true;
+      }
+      if (soundModalData) {
+        setSoundModalData(null);
+        return true;
+      }
+      if (giftReel) {
+        setGiftReel(null);
+        return true;
+      }
+      if (commentsReel) {
+        setCommentsReel(null);
+        return true;
+      }
+      if (searchOpen) {
+        setSearchOpen(false);
+        return true;
+      }
+      if (filterCreator) {
+        setFilterCreator(null);
+        return true;
+      }
+      if (feedMode === 'following') {
+        setFeedMode('for_you');
+        return true;
+      }
+      return false;
+    }, 30);
+  }, [
+    reportTargetReel,
+    menuReel,
+    shareReel,
+    soundModalData,
+    giftReel,
+    commentsReel,
+    searchOpen,
+    filterCreator,
+    feedMode,
+  ]);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const slideElementsRef = useRef<Map<number, HTMLElement>>(new Map());

@@ -1,3 +1,4 @@
+import { registerPlugin } from '@capacitor/core';
 import { getApps, initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   confirmPasswordReset,
@@ -5,13 +6,12 @@ import {
   deleteUser,
   EmailAuthProvider,
   getAuth,
-  getRedirectResult,
   GoogleAuthProvider,
   linkWithCredential,
   sendPasswordResetEmail,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   updatePassword,
   updateProfile,
@@ -29,6 +29,18 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 import { isNativeCapacitorApp } from './config/api';
 import { getActiveSlotIndex, getSlotAppName } from './utils/multiAccount';
+
+interface AngelNativeGoogleAuthPlugin {
+  signIn(options: { serverClientId: string }): Promise<{
+    idToken: string;
+    email?: string;
+    displayName?: string;
+    photoUrl?: string;
+  }>;
+  signOut(): Promise<void>;
+}
+
+const AngelNativeGoogleAuth = registerPlugin<AngelNativeGoogleAuthPlugin>('AngelNativeGoogleAuth');
 
 export const activeSlotIndex = getActiveSlotIndex();
 const activeAppName = getSlotAppName(activeSlotIndex);
@@ -59,9 +71,32 @@ export const db = dbInstance;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
-// Complete any pending native Capacitor Google redirect login cleanly on app boot
-if (isNativeCapacitorApp()) {
-  void getRedirectResult(auth).catch(() => undefined);
+async function signInWithGoogleOnAuth(targetAuth: Auth): Promise<User> {
+  if (isNativeCapacitorApp()) {
+    const serverClientId = (
+      (firebaseConfig as { oAuthClientId?: string }).oAuthClientId || ''
+    ).trim();
+    if (!serverClientId) {
+      const cfgErr = new Error(
+        'Google Sign-In Web Client ID is missing from app configuration.'
+      ) as Error & { code?: string };
+      cfgErr.code = 'CONFIG_ERROR';
+      throw cfgErr;
+    }
+
+    const nativeResult = await AngelNativeGoogleAuth.signIn({ serverClientId });
+    if (!nativeResult?.idToken) {
+      throw new Error('Google Sign-In did not return a valid token. Please try again.');
+    }
+    const credential = GoogleAuthProvider.credential(nativeResult.idToken);
+    const userCred = await signInWithCredential(targetAuth, credential);
+    return userCred.user;
+  }
+
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  const cred = await signInWithPopup(targetAuth, provider);
+  return cred.user;
 }
 
 export function getAuthForSlot(slotIndex: number): Auth {
@@ -133,22 +168,7 @@ export async function signInAccountIntoSlot(params: {
 }): Promise<User> {
   const slotAuth = getAuthForSlot(params.slotIndex);
   if (params.mode === 'google') {
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
-    try {
-      const cred = await signInWithPopup(slotAuth, provider);
-      return cred.user;
-    } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (
-        isNativeCapacitorApp() &&
-        (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
-      ) {
-        await signInWithRedirect(slotAuth, provider);
-        throw new Error('Redirecting to Google Sign-In...');
-      }
-      throw err;
-    }
+    return signInWithGoogleOnAuth(slotAuth);
   }
   const cleanEmail = (params.email || '').trim().toLowerCase();
   const scopedEmail = toAngelLiveAuthEmail(cleanEmail);
@@ -179,6 +199,9 @@ export async function signInAccountIntoSlot(params: {
 export async function signOutAccountSlot(slotIndex: number): Promise<void> {
   const slotAuth = getAuthForSlot(slotIndex);
   await signOut(slotAuth);
+  if (isNativeCapacitorApp()) {
+    void AngelNativeGoogleAuth.signOut().catch(() => undefined);
+  }
 }
 
 export async function deleteCurrentFirebaseUser(): Promise<void> {
@@ -281,21 +304,7 @@ export async function testConnection(): Promise<boolean> {
 }
 
 export async function signInWithGoogle(): Promise<User> {
-  googleProvider.setCustomParameters({ prompt: 'select_account' });
-  try {
-    const cred = await signInWithPopup(auth, googleProvider);
-    return cred.user;
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (
-      isNativeCapacitorApp() &&
-      (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
-    ) {
-      await signInWithRedirect(auth, googleProvider);
-      throw new Error('Redirecting to Google Sign-In...');
-    }
-    throw err;
-  }
+  return signInWithGoogleOnAuth(auth);
 }
 
 export async function signUpWithEmail(params: {
@@ -366,6 +375,9 @@ export async function setOrUpdateAccountPassword(newPassword: string): Promise<v
 
 export async function signOutUser(): Promise<void> {
   await signOut(auth);
+  if (isNativeCapacitorApp()) {
+    void AngelNativeGoogleAuth.signOut().catch(() => undefined);
+  }
 }
 
 export function formatAuthError(error: unknown): string {
@@ -391,7 +403,16 @@ export function formatAuthError(error: unknown): string {
     case 'auth/requires-recent-login':
       return 'For security, please sign out and sign in again before changing your password.';
     case 'auth/popup-closed-by-user':
-      return 'Google sign-in popup was closed before completing.';
+    case 'CANCELLED':
+      return 'Google sign-in was cancelled.';
+    case 'NO_CREDENTIAL':
+      return 'No Google account found on this device. Please add a Google account in Android Settings or sign in with Email.';
+    case 'PROVIDER_UNAVAILABLE':
+      return 'Google Play Services is unavailable or outdated on this device. Please update Google Play Services or sign in with Email.';
+    case 'CONFIG_ERROR':
+      return 'Google Sign-In needs your Android release SHA-1 & SHA-256 fingerprints added to com.angellive.app in Firebase Console.';
+    case 'UNIMPLEMENTED':
+      return 'Please rebuild and install the latest Android APK to enable native Google Sign-In.';
     case 'auth/popup-blocked':
       return 'Popup was blocked by the browser. Please allow popups or sign in with Email & Password.';
     case 'auth/unauthorized-domain':

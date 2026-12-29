@@ -66,28 +66,38 @@ jobs:
           INPUT_VERSION_CODE: ${{ github.event.inputs.version_code }}
           GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
           GITHUB_REF_TYPE_VAL: ${{ github.ref_type }}
-          GITHUB_RUN_NUMBER_VAL: ${{ github.run_number }}
         run: |
           set -euo pipefail
 
-          RAW_NAME=""
+          PROP_VERSION_NAME="1.0"
+          PROP_VERSION_CODE="1"
+          if [ -f "android/version.properties" ]; then
+            READ_NAME="$(grep -E '^VERSION_NAME=' android/version.properties | head -n 1 | cut -d'=' -f2- | tr -d '\r\n ' || true)"
+            READ_CODE="$(grep -E '^VERSION_CODE=' android/version.properties | head -n 1 | cut -d'=' -f2- | tr -d '\r\n ' || true)"
+            [ -n "${READ_NAME}" ] && PROP_VERSION_NAME="${READ_NAME}"
+            [ -n "${READ_CODE}" ] && PROP_VERSION_CODE="${READ_CODE}"
+          fi
+
           RELEASE_TAG=""
+          VERSION_NAME="${PROP_VERSION_NAME}"
+          VERSION_CODE="${PROP_VERSION_CODE}"
 
           if [ "${GITHUB_REF_TYPE_VAL}" = "tag" ]; then
             RELEASE_TAG="${GITHUB_REF_NAME_VAL}"
-            RAW_NAME="${RELEASE_TAG#v}"
-          elif [ -n "${INPUT_VERSION_NAME}" ]; then
-            RAW_NAME="${INPUT_VERSION_NAME#v}"
-          else
-            LATEST_TAG="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
-            if [ -n "${LATEST_TAG}" ]; then
-              RAW_NAME="${LATEST_TAG#v}"
+            VERSION_NAME="${RELEASE_TAG#v}"
+            TAG_COUNT="$(git tag -l 'v*' | wc -l | tr -d '[:space:]')"
+            if [ "${VERSION_NAME}" = "${PROP_VERSION_NAME}" ]; then
+              VERSION_CODE="${PROP_VERSION_CODE}"
+            elif [ -n "${TAG_COUNT}" ] && [ "${TAG_COUNT}" -gt "${PROP_VERSION_CODE}" ]; then
+              VERSION_CODE="${TAG_COUNT}"
             else
-              RAW_NAME="1.0.0"
+              VERSION_CODE=$(( 10#${PROP_VERSION_CODE} + 1 ))
             fi
           fi
 
-          VERSION_NAME="${RAW_NAME}"
+          if [ -n "${INPUT_VERSION_NAME}" ]; then
+            VERSION_NAME="${INPUT_VERSION_NAME#v}"
+          fi
 
           if [ -n "${INPUT_VERSION_CODE}" ]; then
             if ! [[ "${INPUT_VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
@@ -95,22 +105,9 @@ jobs:
               exit 1
             fi
             VERSION_CODE="${INPUT_VERSION_CODE}"
-          elif [[ "${VERSION_NAME}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-            MAJOR="${BASH_REMATCH[1]}"
-            MINOR="${BASH_REMATCH[2]}"
-            PATCH="${BASH_REMATCH[3]}"
-            SEMVER_CODE=$(( 10#${MAJOR} * 1000000 + 10#${MINOR} * 10000 + 10#${PATCH} * 100 ))
-            if [ "${GITHUB_REF_TYPE_VAL}" = "tag" ] || [ -n "${INPUT_VERSION_NAME}" ]; then
-              VERSION_CODE="${SEMVER_CODE}"
-            else
-              OFFSET=$(( (10#${GITHUB_RUN_NUMBER_VAL} % 99) + 1 ))
-              VERSION_CODE=$(( SEMVER_CODE + OFFSET ))
-            fi
-          else
-            VERSION_CODE=$(( 1000000 + 10#${GITHUB_RUN_NUMBER_VAL} ))
           fi
 
-          if [ "${VERSION_CODE}" -lt 1 ] || [ "${VERSION_CODE}" -gt 2100000000 ]; then
+          if ! [[ "${VERSION_CODE}" =~ ^[1-9][0-9]*$ ]] || [ "${VERSION_CODE}" -lt 1 ] || [ "${VERSION_CODE}" -gt 2100000000 ]; then
             echo "::error::Calculated versionCode (${VERSION_CODE}) is out of Google Play bounds (1..2100000000)."
             exit 1
           fi

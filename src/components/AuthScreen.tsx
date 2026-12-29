@@ -25,6 +25,7 @@ import {
   sanitizeUsername,
 } from '../firebase';
 import { LegalPolicyModal } from './LegalPolicyModal';
+import { registerNativeBackHandler } from '../utils/capacitorNative';
 
 type AuthStep =
   | 'choice'
@@ -93,6 +94,38 @@ export const AuthScreen: React.FC = () => {
     }, 1000);
     return () => window.clearInterval(timer);
   }, [resendSeconds]);
+
+  // Android back gesture: close legal sheet or return to previous auth step
+  useEffect(() => {
+    return registerNativeBackHandler(() => {
+      if (legalModalPolicy) {
+        setLegalModalPolicy(null);
+        return true;
+      }
+      if (step === 'signup_profile') {
+        setStep('signup_otp');
+        setErrorMsg('');
+        return true;
+      }
+      if (step === 'signup_otp') {
+        setStep('signup_email');
+        setErrorMsg('');
+        return true;
+      }
+      if (step === 'forgot_otp') {
+        setStep('forgot_email');
+        setErrorMsg('');
+        return true;
+      }
+      if (step !== 'choice') {
+        setStep('choice');
+        setErrorMsg('');
+        setInfoMsg('');
+        return true;
+      }
+      return false;
+    }, 30);
+  }, [legalModalPolicy, step]);
 
   const clearAlerts = () => {
     setErrorMsg('');

@@ -1,9 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CloudUpload, Film, Globe, Link2, Lock, Music2, Upload, X } from 'lucide-react';
+import { AlertCircle, CloudUpload, Film, Globe, Link2, Lock, Music2, Upload, X } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { ASSETS } from '../data/angelCatalog';
 import { uploadMediaToR2 } from '../services/r2Storage';
 import type { Reel } from '../types/angel';
+
+const MAX_VIDEO_UPLOAD_BYTES = 150 * 1024 * 1024; // 150 MB
+const MAX_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB
+const VIDEO_EXT_REGEX = /\.(mp4|mov|webm|m4v|3gp|3g2|mkv|avi|mpeg|mpg|ogv|ts)$/i;
+const IMAGE_EXT_REGEX = /\.(jpg|jpeg|png|webp|gif|heic|heif)$/i;
 
 interface UploadReelModalProps {
   open: boolean;
@@ -29,34 +34,79 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
   const [mediaType, setMediaType] = useState<'video' | 'image'>('image');
   const [visibility, setVisibility] = useState<'public' | 'private'>('public');
   const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [uploadError, setUploadError] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeBlobUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setMusicTitle(initialSoundTitle || '');
+      setUploadError('');
     }
   }, [open, initialSoundTitle]);
 
+  useEffect(() => {
+    return () => {
+      if (activeBlobUrlRef.current) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
   if (!open) return null;
+
+  const detectPickedMediaType = (file: File): 'video' | 'image' => {
+    const mime = (file.type || '').toLowerCase();
+    if (mime.startsWith('video/')) return 'video';
+    if (mime.startsWith('image/')) return 'image';
+    const name = file.name || '';
+    if (VIDEO_EXT_REGEX.test(name)) return 'video';
+    if (IMAGE_EXT_REGEX.test(name)) return 'image';
+    // Default unknown gallery picks larger than 3MB to video
+    return file.size > 3 * 1024 * 1024 ? 'video' : 'image';
+  };
 
   const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset input so re-selecting the same file works after an error
+    e.target.value = '';
     if (!file) return;
-    const isVideo = file.type.startsWith('video/');
+
+    setUploadError('');
+    const detectedType = detectPickedMediaType(file);
+    const maxBytes = detectedType === 'video' ? MAX_VIDEO_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES;
+    if (file.size <= 0) {
+      setUploadError('Could not read the selected file. Please try picking it again.');
+      return;
+    }
+    if (file.size > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
+      setUploadError(
+        `This ${detectedType} is ${(file.size / (1024 * 1024)).toFixed(1)}MB. Maximum allowed size is ${limitMb}MB.`
+      );
+      return;
+    }
+
+    if (activeBlobUrlRef.current) {
+      URL.revokeObjectURL(activeBlobUrlRef.current);
+    }
     const url = URL.createObjectURL(file);
+    activeBlobUrlRef.current = url;
     setSelectedFile(file);
     setDirectVideoUrl('');
     setPreviewUrl(url);
-    setMediaType(isVideo ? 'video' : 'image');
+    setMediaType(detectedType);
     setUploadProgress(0);
   };
 
   const handleApplyDirectUrl = (val: string) => {
+    setUploadError('');
     setDirectVideoUrl(val);
     const trimmed = val.trim();
     if (/^https?:\/\/.+/i.test(trimmed)) {
-      const looksLikeVideo = /\.(mp4|webm|ogg|mov)(\?.*)?$/i.test(trimmed);
+      const looksLikeVideo = /\.(mp4|webm|ogg|mov|m4v|3gp|mkv)(\?.*)?$/i.test(trimmed);
       setSelectedFile(null);
       setPreviewUrl(trimmed);
       setMediaType(looksLikeVideo ? 'video' : 'image');
@@ -66,6 +116,7 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting) return;
+    setUploadError('');
     setSubmitting(true);
     setUploadProgress(0);
     try {
@@ -80,25 +131,32 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
       let keepLocalPreview = false;
 
       if (selectedFile && firebaseUser) {
-        const r2Res = await uploadMediaToR2(selectedFile, 'reels', (pct) =>
-          setUploadProgress(pct)
+        const r2Res = await uploadMediaToR2(
+          selectedFile,
+          'reels',
+          (pct) => setUploadProgress(pct),
+          mediaType
         );
         if (r2Res.uploaded && r2Res.publicUrl) {
           persistedUrl = r2Res.publicUrl;
           persistedType = mediaType;
-        } else {
-          // Graceful fallback if R2 bucket secrets aren't configured yet
+        } else if (!r2Res.configured) {
+          // Graceful fallback ONLY if R2 bucket secrets aren't configured yet
           persistedUrl = ASSETS.reelDance;
           persistedType = 'image';
           keepLocalPreview = isLocalBlob;
-          if (!r2Res.configured) {
-            showToast(
-              'R2 bucket keys not configured yet — preview saved for this session',
-              'info'
-            );
-          } else {
-            showToast(r2Res.error || 'R2 upload failed — saved session preview', 'error');
-          }
+          showToast(
+            'Cloud storage is not configured yet — preview saved for this session',
+            'info'
+          );
+        } else {
+          // Real upload failure: abort cleanly and let user retry instead of publishing stock image
+          const errMsg =
+            r2Res.error || 'Video upload failed. Please check your internet connection and try again.';
+          setUploadError(errMsg);
+          showToast(errMsg, 'error');
+          setUploadProgress(0);
+          return;
         }
       } else if (isLocalBlob && firebaseUser) {
         persistedUrl = ASSETS.reelDance;
@@ -117,16 +175,25 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
         localMediaType: keepLocalPreview ? mediaType : undefined,
       });
 
+      if (!keepLocalPreview && activeBlobUrlRef.current) {
+        URL.revokeObjectURL(activeBlobUrlRef.current);
+        activeBlobUrlRef.current = null;
+      }
       setCaption('');
       setMusicTitle('');
       setDirectVideoUrl('');
       setSelectedFile(null);
       setUploadProgress(0);
+      setUploadError('');
       setPreviewUrl(ASSETS.reelDance);
       setMediaType('image');
       setVisibility('public');
       onPublished(created);
       onClose();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not publish video. Please try again.';
+      setUploadError(msg);
+      showToast(msg, 'error');
     } finally {
       setSubmitting(false);
     }
@@ -135,7 +202,9 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-      onClick={onClose}
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
     >
       <form
         onSubmit={handleSubmit}
@@ -151,13 +220,21 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
             aria-label="Close upload modal"
-            className="min-h-[42px] min-w-[42px] rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-[#B8AED1] cursor-pointer"
+            className="min-h-[42px] min-w-[42px] rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-[#B8AED1] disabled:opacity-40 cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {uploadError && (
+          <div className="rounded-xl bg-rose-950/70 border border-rose-500/45 px-3.5 py-2.5 flex items-start gap-2 text-xs text-rose-100">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">{uploadError}</p>
+          </div>
+        )}
 
         {/* Preview Stage */}
         <div className="relative h-48 rounded-2xl overflow-hidden bg-[#0B0814] border border-white/10 flex items-center justify-center">

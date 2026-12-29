@@ -375,20 +375,32 @@ const ALLOWED_MIME_TO_EXT: Record<string, string> = {
   'video/webm': 'webm',
   'video/quicktime': 'mov',
   'video/ogg': 'ogv',
+  'video/3gpp': '3gp',
+  'video/3gpp2': '3g2',
+  'video/x-matroska': 'mkv',
+  'video/x-m4v': 'm4v',
+  'video/mp4v-es': 'mp4',
+  'video/mpeg': 'mpg',
+  'video/mp2t': 'ts',
   'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
   'image/png': 'png',
   'image/apng': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
   'application/x-svga': 'svga',
   'audio/mpeg': 'mp3',
   'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
   'audio/wav': 'wav',
   'audio/ogg': 'ogg',
+  'audio/webm': 'weba',
 };
 
-const MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_VIDEO_BYTES = 150 * 1024 * 1024; // 150 MB
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB
 
 function sanitizeUploadFolder(raw: unknown): 'reels' | 'covers' | 'audio' | 'gifts' {
   if (raw === 'covers') return 'covers';
@@ -575,7 +587,9 @@ async function startServer() {
     const folder = sanitizeUploadFolder(body.folder);
 
     if (!ALLOWED_MIME_TO_EXT[contentType]) {
-      res.status(400).json({ error: 'Unsupported media file type for R2 upload.' });
+      res.status(400).json({
+        error: `Unsupported media file type (${contentType || 'unknown'}). Please choose an MP4, MOV, WebM, 3GP, MKV, JPG, PNG, or WebP file.`,
+      });
       return;
     }
     const maxBytes = contentType.startsWith('image/') ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
@@ -614,7 +628,7 @@ async function startServer() {
     requireFirebaseAuth,
     express.raw({
       type: Object.keys(ALLOWED_MIME_TO_EXT),
-      limit: '50mb',
+      limit: '150mb',
     }),
     async (req: AuthedRequest, res: Response) => {
       if (!isR2Configured || !r2Client) {
@@ -1381,6 +1395,20 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
   }
+
+  // Return JSON for Express body-parser / payload-too-large errors on /api routes
+  app.use('/api', (err: { status?: number; type?: string; message?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413) {
+      res.status(413).json({
+        error: 'File exceeds maximum upload size (150MB for videos, 15MB for images).',
+      });
+      return;
+    }
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    res.status(status).json({
+      error: err?.message || 'Unexpected server error while processing your request.',
+    });
+  });
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Angel Live server listening on http://0.0.0.0:${PORT}`);
