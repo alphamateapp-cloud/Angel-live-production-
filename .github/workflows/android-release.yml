@@ -134,19 +134,55 @@ jobs:
       - name: Build Web Bundle & Sync Capacitor Android
         env:
           INPUT_API_URL: ${{ github.event.inputs.api_base_url }}
-          SECRET_API_URL: ${{ secrets.VITE_API_BASE_URL }}
-          VAR_API_URL: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          VAR_VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+          SECRET_API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          VAR_API_BASE_URL: ${{ vars.API_BASE_URL }}
+          SECRET_BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          VAR_BACKEND_URL: ${{ vars.BACKEND_URL }}
+          SECRET_VITE_BACKEND_URL: ${{ secrets.VITE_BACKEND_URL }}
+          VAR_VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL }}
           SECRET_APP_URL: ${{ secrets.APP_URL }}
           VAR_APP_URL: ${{ vars.APP_URL }}
           SECRET_RAILWAY_URL: ${{ secrets.RAILWAY_URL }}
           VAR_RAILWAY_URL: ${{ vars.RAILWAY_URL }}
+          SECRET_RAILWAY_DOMAIN: ${{ secrets.RAILWAY_PUBLIC_DOMAIN }}
+          VAR_RAILWAY_DOMAIN: ${{ vars.RAILWAY_PUBLIC_DOMAIN }}
         run: |
           set -euo pipefail
-          RAW_API_URL="${INPUT_API_URL:-${SECRET_API_URL:-${VAR_API_URL:-${SECRET_APP_URL:-${VAR_APP_URL:-${SECRET_RAILWAY_URL:-${VAR_RAILWAY_URL:-}}}}}}}"
+          FILE_API_URL=""
+          if [ -f "android/api.properties" ]; then
+            FILE_API_URL="$(grep -E '^(VITE_API_BASE_URL|API_BASE_URL)=' android/api.properties | head -n 1 | cut -d'=' -f2- | tr -d '\r\n' || true)"
+          fi
+
+          RAW_API_URL=""
+          for candidate in \
+            "${INPUT_API_URL}" \
+            "${SECRET_VITE_API_BASE_URL}" \
+            "${VAR_VITE_API_BASE_URL}" \
+            "${SECRET_API_BASE_URL}" \
+            "${VAR_API_BASE_URL}" \
+            "${SECRET_BACKEND_URL}" \
+            "${VAR_BACKEND_URL}" \
+            "${SECRET_VITE_BACKEND_URL}" \
+            "${VAR_VITE_BACKEND_URL}" \
+            "${SECRET_APP_URL}" \
+            "${VAR_APP_URL}" \
+            "${SECRET_RAILWAY_URL}" \
+            "${VAR_RAILWAY_URL}" \
+            "${SECRET_RAILWAY_DOMAIN}" \
+            "${VAR_RAILWAY_DOMAIN}" \
+            "${FILE_API_URL}"; do
+            if [ -n "${candidate}" ]; then
+              RAW_API_URL="${candidate}"
+              break
+            fi
+          done
+
           API_URL="$(printf '%s' "${RAW_API_URL}" | tr -d '\r\n' | sed -E 's/^[[:space:]"'\'']+|[[:space:]"'\'']+$//g; s#/+$##')"
 
           if [ -z "${API_URL}" ]; then
-            echo "::error::Missing Railway Backend URL (VITE_API_BASE_URL)! Add GitHub Repository Secret or Variable 'VITE_API_BASE_URL' set to your live Railway HTTPS URL (e.g. https://your-app.up.railway.app). Without it, Email OTP and Video Uploads inside the Android APK/AAB hit https://localhost and fail."
+            echo "::error::Missing Backend API URL in GitHub Actions! Adding it in Railway/Cloudflare alone does NOT make it visible to GitHub Actions. Go to GitHub Repo -> Settings -> Secrets and variables -> Actions -> Repository secrets -> New repository secret -> Name: VITE_API_BASE_URL, Value: https://your-custom-domain-or-railway-url (then click Re-run all jobs)."
             exit 1
           fi
 
@@ -156,15 +192,15 @@ jobs:
           esac
 
           if printf '%s' "${API_URL}" | grep -qiE '^https?://(localhost|127\.0\.0\.1)'; then
-            echo "::error::VITE_API_BASE_URL cannot point to localhost (${API_URL}). Set it to your live Railway HTTPS domain."
+            echo "::error::VITE_API_BASE_URL cannot point to localhost (${API_URL}). Set it to your live HTTPS domain."
             exit 1
           fi
 
-          echo "Using Railway Backend API URL: ${API_URL}"
+          echo "Using Backend API URL: ${API_URL}"
           if HEALTH_JSON="$(curl -fsS --max-time 12 "${API_URL}/api/health" 2>/dev/null)"; then
-            echo "Railway /api/health verified: ${HEALTH_JSON}"
+            echo "Backend /api/health verified: ${HEALTH_JSON}"
           else
-            echo "::warning::Could not reach ${API_URL}/api/health during CI build. Double-check that your Railway service is running and matches VITE_API_BASE_URL."
+            echo "::warning::Could not reach ${API_URL}/api/health during CI build. Double-check that your Railway/Cloudflare domain is live and points to Angel Live backend."
           fi
 
           export VITE_API_BASE_URL="${API_URL}"

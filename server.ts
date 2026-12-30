@@ -268,10 +268,15 @@ if (!firebaseProjectId) {
 
 // Strict Origin Allowlist for Web + Capacitor Android WebView (no wildcard '*' on authenticated routes)
 function normalizeOrigin(raw: string): string | null {
-  const trimmed = raw.trim();
+  const trimmed = raw
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
   if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
-    return new URL(trimmed).origin;
+    return new URL(withScheme).origin;
   } catch {
     return null;
   }
@@ -292,7 +297,7 @@ function buildAllowedOrigins(): Set<string> {
     cleanEnv('APP_URL'),
     cleanEnv('RAILWAY_PUBLIC_DOMAIN') ? `https://${cleanEnv('RAILWAY_PUBLIC_DOMAIN')}` : '',
     cleanEnv('RAILWAY_STATIC_URL') ? `https://${cleanEnv('RAILWAY_STATIC_URL')}` : '',
-    ...cleanEnv('ALLOWED_ORIGINS').split(','),
+    ...cleanEnv('ALLOWED_ORIGINS').split(/[,\s]+/),
   ];
 
   for (const item of candidates) {
@@ -302,10 +307,15 @@ function buildAllowedOrigins(): Set<string> {
   return allowed;
 }
 
-function isAllowedOrigin(reqOrigin: string, hostOrigin: string): boolean {
+function isAllowedOrigin(reqOrigin: string, hostHeader: string): boolean {
   if (!reqOrigin) return false;
   if (ALLOWED_ORIGINS.has(reqOrigin)) return true;
-  if (hostOrigin && reqOrigin === hostOrigin) return true;
+  if (hostHeader) {
+    const cleanHost = hostHeader.trim().toLowerCase();
+    if (reqOrigin.toLowerCase() === `https://${cleanHost}` || reqOrigin.toLowerCase() === `http://${cleanHost}`) {
+      return true;
+    }
+  }
   if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqOrigin)) return true;
   if (/^(capacitor|ionic):\/\/localhost$/i.test(reqOrigin)) return true;
   return false;
@@ -512,15 +522,19 @@ function sanitizeTrackDescriptors(raw: unknown): Array<Record<string, unknown>> 
 
 async function startServer() {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
 
-  // Strict CORS middleware for API routes (supports Railway Web + Capacitor Android WebView)
+  // Strict CORS middleware for API routes (supports Railway Web, Cloudflare Custom Domains + Capacitor Android WebView)
   app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     if (reqOrigin) {
-      const hostOrigin =
-        req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
-      const isAllowed = isAllowedOrigin(reqOrigin, hostOrigin);
+      const hostHeader =
+        typeof req.headers['x-forwarded-host'] === 'string' && req.headers['x-forwarded-host'].trim()
+          ? req.headers['x-forwarded-host'].split(',')[0].trim()
+          : typeof req.headers.host === 'string'
+          ? req.headers.host
+          : '';
+      const isAllowed = isAllowedOrigin(reqOrigin, hostHeader);
 
       if (isAllowed) {
         res.setHeader('Access-Control-Allow-Origin', reqOrigin);
