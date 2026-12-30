@@ -48,6 +48,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
     currentUser,
     privateUser,
     isSuperAdmin,
+    hasAdminAccess,
     updateAccountPassword,
     logout,
     savedAccounts,
@@ -439,15 +440,15 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
           )}
         </div>
 
-        {/* Super Admin Console Button (Strictly Visible ONLY to Authorized Super Admin Emails) */}
-        {isSuperAdmin && onOpenSuperAdmin && (
+        {/* Admin Console Button (Visible to Super Admins & Assigned Sub-Admins) */}
+        {hasAdminAccess && onOpenSuperAdmin && (
           <button
             type="button"
             onClick={onOpenSuperAdmin}
             className="w-full min-h-[46px] px-4 rounded-2xl bg-gradient-to-r from-rose-600/30 via-[#D99B26]/30 to-[#F5C451]/25 hover:brightness-110 border border-[#F5C451]/55 text-[#F5C451] font-extrabold text-xs flex items-center justify-center gap-2 cursor-pointer"
           >
             <Shield className="w-4 h-4" />
-            Open Super Admin Control Center
+            {isSuperAdmin ? 'Open Super Admin Control Center' : 'Open Admin Control Center'}
           </button>
         )}
 

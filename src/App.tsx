@@ -32,6 +32,7 @@ import { getLegalPolicyFromPath, type LegalPolicyId } from './data/legalPolicies
 import { NotificationsModal } from './components/NotificationsModal';
 import { PartyTab } from './components/PartyTab';
 import { ProfileTab } from './components/ProfileTab';
+import { PullToRefresh } from './components/PullToRefresh';
 import { SplashScreen } from './components/SplashScreen';
 import { StoreTab } from './components/StoreTab';
 import { SuperAdminModal } from './components/SuperAdminModal';
@@ -46,6 +47,7 @@ import {
 import { consumeSkipSplashFlag } from './utils/multiAccount';
 import { registerNativeBackHandler } from './utils/capacitorNative';
 import { getEffectiveSuperVipLevel, getEffectiveVipLevel, hasEffectiveBlueTick } from './data/vipCharmSystem';
+import { OfficialModeratorBadge } from './components/VerificationBadges';
 import type { AppTab, LiveRoom, PublicProfile, Reel } from './types/angel';
 
 type BottomNavKey = 'home' | 'party' | 'live' | 'create' | 'store' | 'chat' | 'profile';
@@ -72,13 +74,16 @@ const AngelLiveShell: React.FC = () => {
     currentUser,
     privateUser,
     allUsers,
+    rooms,
     isSuperAdmin,
+    hasAdminAccess,
     isDeviceBanned,
     deviceBanReason,
     appSettings,
     logout,
     connectionError,
     retryConnection,
+    refreshAppData,
     toast,
     showToast,
     startDirectChat,
@@ -200,6 +205,26 @@ const AngelLiveShell: React.FC = () => {
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', nextUrl);
   }, [profileLoaded, allUsers, currentUser.uid]);
+
+  const handledLiveLinkRef = useRef(false);
+
+  useEffect(() => {
+    if (handledLiveLinkRef.current || !profileLoaded || rooms.length === 0) return;
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const sharedLiveId = params.get('live');
+    if (!sharedLiveId) return;
+
+    const matchedRoom = rooms.find((r) => r.id === sharedLiveId && r.status === 'live');
+    if (!matchedRoom) return;
+
+    handledLiveLinkRef.current = true;
+    setActiveRoom(matchedRoom);
+    params.delete('live');
+    const nextSearch = params.toString();
+    const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+    window.history.replaceState({}, '', nextUrl);
+  }, [profileLoaded, rooms]);
 
   const handleVisitProfile = (profile: PublicProfile) => {
     if (profile.uid === currentUser.uid) {
@@ -469,16 +494,16 @@ const AngelLiveShell: React.FC = () => {
           </nav>
         </div>
 
-        {/* Bottom Quick Actions (Super Admin for authorized IDs only, Install App, Bell & Settings) */}
+        {/* Bottom Quick Actions (Admin Console for Super Admin & Assigned Sub-Admins, Install App, Bell & Settings) */}
         <div className="pt-4 border-t border-white/8 space-y-2.5">
-          {isSuperAdmin && (
+          {hasAdminAccess && (
             <button
               type="button"
               onClick={() => setSuperAdminOpen(true)}
               className="w-full min-h-[42px] px-3.5 rounded-xl bg-gradient-to-r from-rose-600/30 via-[#D99B26]/30 to-[#F5C451]/25 hover:brightness-115 border border-[#F5C451]/55 text-xs font-extrabold text-[#F5C451] flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(245,196,81,0.18)] cursor-pointer"
             >
               <Shield className="w-4 h-4" />
-              Super Admin Console
+              {isSuperAdmin ? 'Super Admin Console' : 'Admin Console'}
             </button>
           )}
           <PWAInstallButton variant="sidebar" />
@@ -518,9 +543,12 @@ const AngelLiveShell: React.FC = () => {
               showBlueTick={hasEffectiveBlueTick(currentUser)}
             />
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-bold text-white truncate">
-                {currentUser.displayName || 'Angel User'}
-              </p>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <p className="text-xs font-bold text-white truncate">
+                  {currentUser.displayName || 'Angel User'}
+                </p>
+                {currentUser.isOfficialModerator && <OfficialModeratorBadge compact />}
+              </div>
               <p className="text-[11px] font-mono-num text-[#F5C451] truncate">
                 {privateUser.coins.toLocaleString()} Coins ·{' '}
                 {getEffectiveSuperVipLevel(currentUser) > 0
@@ -532,8 +560,20 @@ const AngelLiveShell: React.FC = () => {
         </div>
       </aside>
 
-      {/* Main Responsive Content Area */}
-      <div className="flex-1 flex flex-col min-w-0">
+      {/* Main Responsive Content Area with Global Pull-to-Refresh */}
+      <PullToRefresh
+        onRefresh={refreshAppData}
+        disabled={Boolean(
+          activeRoom ||
+            viewedProfile ||
+            uploadOpen ||
+            settingsOpen ||
+            superAdminOpen ||
+            notificationsOpen ||
+            searchOpen
+        )}
+        className="flex-1 flex flex-col min-w-0"
+      >
         {/* Clean Mobile Sticky Top Bar: Brand (Left) | Notifications Bell & Settings Gear (Right) */}
         {!isImmersiveHome && (
           <header className="lg:hidden sticky top-0 z-30 h-14 px-4 bg-[#0B0814]/90 backdrop-blur-md border-b border-white/8 flex items-center justify-between gap-3">
@@ -554,11 +594,11 @@ const AngelLiveShell: React.FC = () => {
             </button>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {isSuperAdmin && (
+              {hasAdminAccess && (
                 <button
                   type="button"
                   onClick={() => setSuperAdminOpen(true)}
-                  aria-label="Open Super Admin"
+                  aria-label="Open Admin Console"
                   className="min-h-[42px] px-2.5 rounded-xl bg-gradient-to-r from-rose-600/30 to-[#F5C451]/25 border border-[#F5C451]/50 flex items-center gap-1 text-[#F5C451] text-[11px] font-extrabold cursor-pointer"
                 >
                   <Shield className="w-4 h-4" />
@@ -595,12 +635,12 @@ const AngelLiveShell: React.FC = () => {
           </div>
         )}
 
-        {/* Quick Mobile Admin Launcher on Immersive Home Tab (Authorized Super Admins ONLY) */}
-        {isSuperAdmin && isImmersiveHome && (
+        {/* Quick Mobile Admin Launcher on Immersive Home Tab (Authorized Admins ONLY) */}
+        {hasAdminAccess && isImmersiveHome && (
           <button
             type="button"
             onClick={() => setSuperAdminOpen(true)}
-            aria-label="Open Super Admin Console"
+            aria-label="Open Admin Console"
             className="lg:hidden fixed top-4 right-4 z-40 min-h-[38px] px-3 rounded-xl bg-[#150E26]/90 backdrop-blur-md border border-[#F5C451]/55 text-[#F5C451] text-[11px] font-extrabold flex items-center gap-1.5 shadow-xl cursor-pointer"
           >
             <Shield className="w-3.5 h-3.5" />
@@ -672,7 +712,7 @@ const AngelLiveShell: React.FC = () => {
             )}
           </main>
         )}
-      </div>
+      </PullToRefresh>
 
       {/* Fixed Mobile Bottom Navigation Bar: 3 Left (Home, Party, Live) | Center (+) | 3 Right (Store, Chat, Profile) */}
       <nav
@@ -743,7 +783,7 @@ const AngelLiveShell: React.FC = () => {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onOpenSuperAdmin={
-          isSuperAdmin
+          hasAdminAccess
             ? () => {
                 setSettingsOpen(false);
                 setSuperAdminOpen(true);
@@ -752,8 +792,8 @@ const AngelLiveShell: React.FC = () => {
         }
       />
 
-      {/* Super Admin Full Control Center (Strictly Authorized Super Admins ONLY) */}
-      {isSuperAdmin && (
+      {/* Admin Control Center (Super Admins & Assigned Sub-Admins) */}
+      {hasAdminAccess && (
         <SuperAdminModal open={superAdminOpen} onClose={() => setSuperAdminOpen(false)} />
       )}
 

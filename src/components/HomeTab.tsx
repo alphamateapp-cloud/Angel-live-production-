@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Crown,
@@ -7,10 +7,12 @@ import {
   Radio,
   Search,
   Swords,
+  Users,
   X,
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { ASSETS, formatCompactNumber } from '../data/angelCatalog';
+import { realtimeSocket, type WsGlobalLinkSummary } from '../services/realtimeSocket';
 import {
   buildTopThreeRankMap,
   getRoomEffectiveViewers,
@@ -79,6 +81,23 @@ export const HomeTab: React.FC<HomeTabProps> = ({
   const [newRoomTitle, setNewRoomTitle] = useState('');
   const [selectedChallengerId, setSelectedChallengerId] = useState('');
   const [startingLive, setStartingLive] = useState(false);
+  const [globalLinks, setGlobalLinks] = useState<WsGlobalLinkSummary[]>(() =>
+    realtimeSocket.getGlobalLinks()
+  );
+
+  useEffect(() => {
+    void realtimeSocket.ensureConnected();
+    return realtimeSocket.subscribeGlobalLinks(setGlobalLinks);
+  }, []);
+
+  const linkByRoomId = useMemo(() => {
+    const map = new Map<string, WsGlobalLinkSummary>();
+    for (const link of globalLinks) {
+      map.set(link.roomAId, link);
+      map.set(link.roomBId, link);
+    }
+    return map;
+  }, [globalLinks]);
 
   // Only Solo Live and 1v1 PK broadcasts belong to the Live tab (Party is separate)
   const rankedLiveRooms = useMemo(() => {
@@ -376,20 +395,37 @@ export const HomeTab: React.FC<HomeTabProps> = ({
                         </span>
                       )}
 
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-md border flex items-center gap-1 whitespace-nowrap ${
-                          isPk
-                            ? 'bg-rose-950/80 border-rose-400/45 text-rose-200'
-                            : 'bg-[#0B0814]/80 border-[#F5C451]/35 text-[#F5C451]'
-                        }`}
-                      >
-                        {isPk ? (
-                          <Swords className="w-2.5 h-2.5 shrink-0" />
-                        ) : (
-                          <Radio className="w-2.5 h-2.5 shrink-0" />
-                        )}
-                        {isPk ? '1v1 PK' : 'Solo Live'}
-                      </span>
+                      {(() => {
+                        const activeLink = linkByRoomId.get(room.id);
+                        const isLinkedPk = Boolean(activeLink?.pkActive);
+                        const isLinkedCoHost = Boolean(activeLink && !activeLink.pkActive);
+                        return (
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold backdrop-blur-md border flex items-center gap-1 whitespace-nowrap ${
+                              isPk || isLinkedPk
+                                ? 'bg-rose-950/85 border-rose-400/50 text-rose-200'
+                                : isLinkedCoHost
+                                ? 'bg-[#3B1D6A]/85 border-[#C084FC]/55 text-[#F1E8FF]'
+                                : 'bg-[#0B0814]/80 border-[#F5C451]/35 text-[#F5C451]'
+                            }`}
+                          >
+                            {isPk || isLinkedPk ? (
+                              <Swords className="w-2.5 h-2.5 shrink-0" />
+                            ) : isLinkedCoHost ? (
+                              <Users className="w-2.5 h-2.5 shrink-0" />
+                            ) : (
+                              <Radio className="w-2.5 h-2.5 shrink-0" />
+                            )}
+                            {isLinkedPk
+                              ? '5m PK Live'
+                              : isLinkedCoHost
+                              ? '1v1 Co-Host'
+                              : isPk
+                              ? '1v1 PK'
+                              : 'Solo Live'}
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex flex-col items-end gap-1">

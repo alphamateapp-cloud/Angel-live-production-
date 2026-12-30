@@ -41,11 +41,59 @@ let cachedSfuIceServers: RTCIceServer[] | null = null;
 let cachedSfuIceFetchedAt = 0;
 const SFU_ICE_CACHE_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * Enhances Opus SDP fmtp parameters for crisp, warm, uninterrupted live voice
+ * (enables in-band FEC, disables aggressive DTX voice clipping, targets 64kbps).
+ */
+function preferHighQualityOpus(sdp: string): string {
+  if (!sdp) return sdp;
+  const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+  if (!opusMatch) return sdp;
+  const pt = opusMatch[1];
+  const fmtpRegex = new RegExp(`a=fmtp:${pt}\\s+([^\\r\\n]+)`, 'i');
+  if (fmtpRegex.test(sdp)) {
+    return sdp.replace(fmtpRegex, (_m, existing: string) => {
+      const cleaned = existing
+        .replace(/;?\s*usedtx=\d+/gi, '')
+        .replace(/;?\s*useinbandfec=\d+/gi, '')
+        .replace(/;?\s*maxaveragebitrate=\d+/gi, '')
+        .replace(/;?\s*minptime=\d+/gi, '')
+        .trim()
+        .replace(/^;|;$/g, '');
+      const prefix = cleaned ? `${cleaned};` : '';
+      return `a=fmtp:${pt} ${prefix}minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`;
+    });
+  }
+  return sdp.replace(
+    new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000\\/2\\r?\\n)`, 'i'),
+    `$1a=fmtp:${pt} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000\r\n`
+  );
+}
+
+async function waitForIceGatheringBrief(pc: RTCPeerConnection, maxMs = 600): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onState);
+      resolve();
+    };
+    const onState = () => {
+      if (pc.iceGatheringState === 'complete') done();
+    };
+    const timer = window.setTimeout(done, maxMs);
+    pc.addEventListener('icegatheringstatechange', onState);
+  });
+}
+
 async function sfuFetch<T>(
   path: string,
   method: 'GET' | 'POST' | 'PUT',
   body?: unknown,
-  timeoutMs = 7000
+  timeoutMs = 11000
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const token = await auth.currentUser?.getIdToken();
   if (!token) {
@@ -139,7 +187,7 @@ export class CloudflareRoomSfuClient {
       '/api/sfu/ice-servers',
       'GET',
       undefined,
-      2500
+      6000
     );
     if (iceRes.ok && Array.isArray(iceRes.data.iceServers) && iceRes.data.iceServers.length > 0) {
       const merged = [...iceRes.data.iceServers, ...DEFAULT_SFU_ICE_SERVERS];
@@ -181,12 +229,13 @@ export class CloudflareRoomSfuClient {
       }
 
       if (event.track.kind === 'audio') {
+        // NOTE: Never bind remote WebRTC audio tracks to AudioContext.createMediaStreamSource
+        // (known Chromium / Android WebView bug that ducks or silences remote <audio> playback).
+        // Remote speaking detection is computed cleanly via pc.getStats() audioLevel below.
         this.attachRemoteAudio(uid, stream);
-        this.attachVoiceMeter(uid, stream);
         event.track.onunmute = () => {
           if (this.destroyed) return;
           this.attachRemoteAudio(uid, stream!);
-          this.attachVoiceMeter(uid, stream!);
         };
       }
 
@@ -431,8 +480,13 @@ export class CloudflareRoomSfuClient {
       });
     }
 
-    const offer = await this.pc.createOffer();
+    const rawOffer = await this.pc.createOffer();
+    const offer: RTCSessionDescriptionInit = {
+      type: rawOffer.type,
+      sdp: preferHighQualityOpus(rawOffer.sdp || ''),
+    };
     await this.pc.setLocalDescription(offer);
+    await waitForIceGatheringBrief(this.pc, 600);
 
     const tracksPayload: Array<{ location: 'local'; mid: string; trackName: string }> = [];
     const nonce = Date.now().toString(36);
@@ -462,7 +516,7 @@ export class CloudflareRoomSfuClient {
     }>(`/api/sfu/sessions/${encodeURIComponent(activeSessionId)}/tracks/new`, 'POST', {
       sessionDescription: {
         type: this.pc.localDescription?.type || 'offer',
-        sdp: this.pc.localDescription?.sdp || offer.sdp,
+        sdp: preferHighQualityOpus(this.pc.localDescription?.sdp || offer.sdp || ''),
       },
       tracks: tracksPayload,
     });
@@ -871,19 +925,33 @@ export class CloudflareRoomSfuClient {
       ) {
         try {
           await this.pc.setRemoteDescription(pullRes.data.sessionDescription);
-          const answer = await this.pc.createAnswer();
+          const rawAnswer = await this.pc.createAnswer();
+          const answer: RTCSessionDescriptionInit = {
+            type: rawAnswer.type,
+            sdp: preferHighQualityOpus(rawAnswer.sdp || ''),
+          };
           await this.pc.setLocalDescription(answer);
+          await waitForIceGatheringBrief(this.pc, 500);
 
-          await sfuFetch(
+          const renegRes = await sfuFetch<{ error?: string }>(
             `/api/sfu/sessions/${encodeURIComponent(this.sessionId)}/renegotiate`,
             'PUT',
             {
               sessionDescription: {
                 type: this.pc.localDescription?.type || 'answer',
-                sdp: this.pc.localDescription?.sdp || answer.sdp || '',
+                sdp: preferHighQualityOpus(this.pc.localDescription?.sdp || answer.sdp || ''),
               },
             }
           );
+
+          if (!renegRes.ok) {
+            for (const t of eligible) {
+              this.pulledByKey.delete(t.key);
+              const attempts = (this.pullRetryCounts.get(t.key) || 0) + 1;
+              this.pullRetryCounts.set(t.key, attempts);
+              if (attempts < 5) needsRetry = true;
+            }
+          }
         } catch {
           // If SDP renegotiation collided, allow retry on next cycle
           for (const t of eligible) {
@@ -1013,28 +1081,74 @@ export class CloudflareRoomSfuClient {
 
   private startVoiceMeterLoop(): void {
     if (this.meterInterval !== null) return;
+    let polling = false;
     this.meterInterval = window.setInterval(() => {
-      if (this.destroyed) return;
-      const speaking = new Set<string>();
-      this.analysers.forEach(({ analyser, data }, uid) => {
-        if (uid === this.selfUid && this.localMuted) return;
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i += 1) {
-          sum += data[i];
-        }
-        const avg = data.length > 0 ? sum / data.length : 0;
-        if (avg > 16) {
-          speaking.add(uid);
-        }
-      });
+      if (this.destroyed || polling) return;
+      polling = true;
+      void (async () => {
+        try {
+          const speaking = new Set<string>();
 
-      const sig = Array.from(speaking).sort().join(',');
-      if (sig !== this.lastSpeakingSignature) {
-        this.lastSpeakingSignature = sig;
-        this.callbacks.onSpeakingChange?.(speaking);
-      }
-    }, 180);
+          // 1. Local microphone meter (safe to use Web Audio AnalyserNode on local mic track)
+          this.analysers.forEach(({ analyser, data }, uid) => {
+            if (uid === this.selfUid && this.localMuted) return;
+            analyser.getByteFrequencyData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i += 1) {
+              sum += data[i];
+            }
+            const avg = data.length > 0 ? sum / data.length : 0;
+            if (avg > 15) {
+              speaking.add(uid);
+            }
+          });
+
+          // 2. Remote speakers via WebRTC inbound-rtp audioLevel (zero AudioContext ducking on Android/Chrome!)
+          if (this.pc && this.pc.connectionState !== 'closed' && this.remoteStreams.size > 0) {
+            const trackIdToUid = new Map<string, string>();
+            this.remoteStreams.forEach((stream, uid) => {
+              stream.getAudioTracks().forEach((t) => trackIdToUid.set(t.id, uid));
+            });
+            try {
+              const stats = await this.pc.getStats();
+              stats.forEach((report) => {
+                if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+                  const audioLevel =
+                    typeof (report as { audioLevel?: unknown }).audioLevel === 'number'
+                      ? (report as { audioLevel: number }).audioLevel
+                      : 0;
+                  if (audioLevel > 0.015) {
+                    const mid =
+                      typeof (report as { mid?: unknown }).mid === 'string'
+                        ? (report as { mid: string }).mid
+                        : '';
+                    const trackId =
+                      typeof (report as { trackIdentifier?: unknown }).trackIdentifier === 'string'
+                        ? (report as { trackIdentifier: string }).trackIdentifier
+                        : '';
+                    const uid =
+                      (mid ? this.midToUid.get(mid) : undefined) ||
+                      (trackId ? trackIdToUid.get(trackId) : undefined);
+                    if (uid) speaking.add(uid);
+                  }
+                }
+              });
+            } catch {
+              // Ignore transient getStats error
+            }
+          }
+
+          if (this.destroyed) return;
+          const sig = Array.from(speaking).sort().join(',');
+          if (sig !== this.lastSpeakingSignature) {
+            this.lastSpeakingSignature = sig;
+            this.callbacks.onSpeakingChange?.(speaking);
+          }
+        } finally {
+          polling = false;
+        }
+      })();
+    }, 200);
   }
 
   public async destroy(): Promise<void> {

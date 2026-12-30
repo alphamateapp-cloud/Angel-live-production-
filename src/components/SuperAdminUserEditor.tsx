@@ -43,7 +43,18 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
   bannedDevices,
   onClose,
 }) => {
-  const { isSuperAdmin, firebaseUser, showToast, logAdminAction } = useAngelLive();
+  const {
+    hasAdminAccess,
+    hasAdminPerm,
+    firebaseUser,
+    showToast,
+    logAdminAction,
+  } = useAngelLive();
+  const canEditProfile = hasAdminPerm('users.edit');
+  const canEditWallet = hasAdminPerm('users.wallet');
+  const canBanUser = hasAdminPerm('users.ban');
+  const canEditLevels = hasAdminPerm('levels.edit');
+  const canManageDevices = hasAdminPerm('devices.manage') || canBanUser;
 
   const [displayName, setDisplayName] = useState('');
   const [username, setUsername] = useState('');
@@ -107,7 +118,7 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
     setDeviceIdInput(profile.deviceId || privateRecord?.deviceId || '');
   }, [profile, privateRecord]);
 
-  if (!isSuperAdmin || !profile) return null;
+  if (!hasAdminAccess || !profile) return null;
 
   const isCurrentDeviceBanned = Boolean(
     deviceIdInput && bannedDevices.some((b) => b.deviceId === deviceIdInput)
@@ -169,39 +180,56 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
       const batch = writeBatch(db);
       const uid = sanitizeId(profile.uid);
 
-      batch.update(doc(db, 'public_profiles', uid), {
-        displayName: cleanName,
-        username: cleanUser,
-        angelId: cleanAngelId,
-        bio: cleanBio,
-        country: cleanCountry,
-        level: cleanLevel,
-        xp: syncedXp,
-        vipLevel: cleanVip,
-        superVipLevel: cleanSvip,
-        blueTick: nextBlueTick,
-        blueTickRevoked: nextBlueTickRevoked,
-        charmPoints: cleanCharm,
-        agencyId: selectedAgency ? selectedAgency.id : '',
-        agencyName: selectedAgency ? selectedAgency.name : '',
-        accountStatus,
-        statusReason: accountStatus === 'active' ? '' : cleanReason,
-        suspendedUntil: accountStatus === 'suspended' ? cleanSuspendedUntil : '',
-        walletFrozen,
-        kycStatus,
-        deviceId: cleanDeviceId,
+      const pubPatch: Record<string, unknown> = {
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (canEditProfile) {
+        pubPatch.displayName = cleanName;
+        pubPatch.username = cleanUser;
+        pubPatch.angelId = cleanAngelId;
+        pubPatch.bio = cleanBio;
+        pubPatch.country = cleanCountry;
+        pubPatch.blueTick = nextBlueTick;
+        pubPatch.blueTickRevoked = nextBlueTickRevoked;
+        pubPatch.agencyId = selectedAgency ? selectedAgency.id : '';
+        pubPatch.agencyName = selectedAgency ? selectedAgency.name : '';
+        pubPatch.kycStatus = kycStatus;
+        pubPatch.deviceId = cleanDeviceId;
+      }
+      if (canEditLevels) {
+        pubPatch.level = cleanLevel;
+        pubPatch.xp = syncedXp;
+        pubPatch.vipLevel = cleanVip;
+        pubPatch.superVipLevel = cleanSvip;
+        pubPatch.charmPoints = cleanCharm;
+      }
+      if (canEditWallet) {
+        pubPatch.walletFrozen = walletFrozen;
+      }
+      if (canBanUser) {
+        pubPatch.accountStatus = accountStatus;
+        pubPatch.statusReason = accountStatus === 'active' ? '' : cleanReason;
+        pubPatch.suspendedUntil = accountStatus === 'suspended' ? cleanSuspendedUntil : '';
+      }
 
-      if (privateRecord) {
-        batch.update(doc(db, 'users', uid), {
-          email: cleanEmail,
-          coins: cleanCoins,
-          diamonds: cleanDiamonds,
-          walletFrozen,
-          deviceId: cleanDeviceId,
+      if (Object.keys(pubPatch).length > 1) {
+        batch.update(doc(db, 'public_profiles', uid), pubPatch);
+      }
+
+      if (privateRecord && (canEditWallet || canEditProfile)) {
+        const privPatch: Record<string, unknown> = {
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (canEditProfile) {
+          privPatch.email = cleanEmail;
+          privPatch.deviceId = cleanDeviceId;
+        }
+        if (canEditWallet) {
+          privPatch.coins = cleanCoins;
+          privPatch.diamonds = cleanDiamonds;
+          privPatch.walletFrozen = walletFrozen;
+        }
+        batch.update(doc(db, 'users', uid), privPatch);
       }
 
       await batch.commit();
@@ -223,6 +251,10 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
   };
 
   const handleToggleDeviceBan = async () => {
+    if (!canManageDevices) {
+      showToast('You do not have permission to ban or unban devices.', 'error');
+      return;
+    }
     const cleanDev = clampString(deviceIdInput.replace(/[^a-zA-Z0-9_-]/g, ''), 64);
     if (!cleanDev || cleanDev.length < 4) {
       showToast('Valid Device ID is required to ban or unban device.', 'error');

@@ -32,7 +32,7 @@ import { CharmSystemModal } from './CharmSystemModal';
 import { CpBondModal } from './CpBondModal';
 import { EditProfileModal } from './EditProfileModal';
 import { ShareProfileModal } from './ShareProfileModal';
-import { KycVerifiedBadge, VipRibbonBadge } from './VerificationBadges';
+import { KycVerifiedBadge, OfficialModeratorBadge, VipRibbonBadge } from './VerificationBadges';
 import { VipSystemModal } from './VipSystemModal';
 import { WalletModal } from './WalletModal';
 import { LevelBadge } from './LevelBadge';
@@ -559,9 +559,13 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                 </div>
               </div>
 
-              {/* Left-aligned Badges (KYC Verified + VIP/SVIP Ribbon) & Handle/ID */}
-              {(profileKycVerified || effectiveVipLevel > 0 || effectiveSuperVipLevel > 0) && (
+              {/* Left-aligned Badges (Official Moderator + KYC Verified + VIP/SVIP Ribbon) & Handle/ID */}
+              {(profile.isOfficialModerator ||
+                profileKycVerified ||
+                effectiveVipLevel > 0 ||
+                effectiveSuperVipLevel > 0) && (
                 <div className="mt-2 pl-1 flex items-center flex-wrap gap-1.5">
+                  {profile.isOfficialModerator && <OfficialModeratorBadge />}
                   {profileKycVerified && <KycVerifiedBadge />}
                   {effectiveSuperVipLevel > 0 && (
                     <button

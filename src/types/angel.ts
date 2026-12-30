@@ -45,6 +45,29 @@ export interface PublicProfile {
   walletFrozen?: boolean;
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   deviceId?: string;
+  isOfficialModerator?: boolean;
+  liveBanUntil?: string;
+  liveBanReason?: string;
+  warningsCount?: number;
+  lastWarningReason?: string;
+  lastWarningAt?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type StaffRoleType = 'admin' | 'moderator' | 'admin_moderator';
+
+export interface StaffRoleRecord {
+  uid: string;
+  displayName: string;
+  angelId: string;
+  email: string;
+  avatarUrl?: string;
+  role: StaffRoleType;
+  permissions: string[];
+  assignedBy: string;
+  assignedByEmail: string;
+  note?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -170,6 +193,7 @@ export interface RoomMessage {
   senderLevel?: number;
   senderAvatar?: string;
   senderBlueTick?: boolean;
+  senderIsModerator?: boolean;
   entryType?: '' | 'normal' | 'vip' | 'svip' | 'left';
   edited?: boolean;
   text: string;
@@ -201,6 +225,7 @@ export interface RoomViewer {
   vipLevel: number;
   superVipLevel: number;
   blueTick: boolean;
+  isOfficialModerator?: boolean;
   updatedAt?: unknown;
 }
 

@@ -55,6 +55,22 @@ export function apiUrl(path: string): string {
 }
 
 /**
+ * Resolves a WebSocket path (e.g. `/ws`) to `wss://` or `ws://` for both Web and Capacitor Android.
+ */
+export function wsUrl(path = '/ws'): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  if (RAW_API_BASE) {
+    const wsBase = RAW_API_BASE.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return `${wsBase}${normalizedPath}`;
+  }
+  if (typeof window !== 'undefined' && window.location) {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}${normalizedPath}`;
+  }
+  return `ws://localhost:3000${normalizedPath}`;
+}
+
+/**
  * Resolves server-hosted media paths like `/api/gifts/media/...` cleanly on both Web and Android.
  */
 export function resolveServerMediaUrl(url: string): string {

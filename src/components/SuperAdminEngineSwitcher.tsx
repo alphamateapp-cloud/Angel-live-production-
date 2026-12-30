@@ -45,7 +45,9 @@ export const SuperAdminEngineSwitcher: React.FC<SuperAdminEngineSwitcherProps> =
   onSyncedDraft,
   compact = false,
 }) => {
-  const { firebaseUser, showToast, logAdminAction } = useAngelLive();
+  const { firebaseUser, hasAdminPerm, showToast, logAdminAction } = useAngelLive();
+  const canSwitchLive = hasAdminPerm('rtc.live');
+  const canSwitchParty = hasAdminPerm('rtc.party');
   const [partyEngine, setPartyEngine] = useState<StreamEngineType>(
     settings.partyStreamEngine || 'webrtc'
   );
@@ -104,6 +106,12 @@ export const SuperAdminEngineSwitcher: React.FC<SuperAdminEngineSwitcherProps> =
   };
 
   const handleSaveEnginesNow = async () => {
+    if (!canSwitchLive && !canSwitchParty) {
+      showToast('You do not have permission to switch streaming engines.', 'error');
+      return;
+    }
+    const nextLiveEngine = canSwitchLive ? liveEngine : settings.liveStreamEngine || 'webrtc';
+    const nextPartyEngine = canSwitchParty ? partyEngine : settings.partyStreamEngine || 'webrtc';
     setSaving(true);
     try {
       await setDoc(doc(db, 'app_settings', 'global'), {
@@ -128,16 +136,16 @@ export const SuperAdminEngineSwitcher: React.FC<SuperAdminEngineSwitcherProps> =
         allowLiveStreaming: Boolean(settings.allowLiveStreaming),
         allowPartyRooms: Boolean(settings.allowPartyRooms),
         allowVideoUploads: Boolean(settings.allowVideoUploads),
-        liveStreamEngine: liveEngine,
-        partyStreamEngine: partyEngine,
+        liveStreamEngine: nextLiveEngine,
+        partyStreamEngine: nextPartyEngine,
         updatedBy: clampString(firebaseUser?.email || 'Super Admin', 160),
         updatedAt: serverTimestamp(),
       });
-      onSyncedDraft?.({ partyStreamEngine: partyEngine, liveStreamEngine: liveEngine });
+      onSyncedDraft?.({ partyStreamEngine: nextPartyEngine, liveStreamEngine: nextLiveEngine });
       await logAdminAction(
         'SWITCH_STREAM_ENGINES',
         'global',
-        `Party: ${partyEngine.toUpperCase()} · Live/PK: ${liveEngine.toUpperCase()}`
+        `Party: ${nextPartyEngine.toUpperCase()} · Live/PK: ${nextLiveEngine.toUpperCase()}`
       );
       showToast(
         `Streaming Engines updated live! Party: ${

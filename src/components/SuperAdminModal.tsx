@@ -6,6 +6,7 @@ import {
   Building2,
   CheckCircle2,
   Coins,
+  Cpu,
   Crown,
   Diamond,
   Eye,
@@ -13,7 +14,9 @@ import {
   FileBadge,
   Flag,
   Gift,
+  KeyRound,
   LayoutDashboard,
+  Menu,
   MicOff,
   Plus,
   Radio,
@@ -21,9 +24,11 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldCheck,
   ShoppingBag,
   Smartphone,
   Snowflake,
+  Sparkles,
   Trash2,
   Trophy,
   UserCog,
@@ -58,15 +63,22 @@ import {
 import { clampArray, clampString, db, sanitizeId } from '../firebase';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { ASSETS, STORE_FRAMES, STORE_GIFTS, STORE_TAGS } from '../data/angelCatalog';
+import {
+  canAccessAdminSection,
+  getAccessibleAdminSections,
+  type AdminSectionId,
+} from '../data/adminPermissions';
 import { AngelAvatar } from './AngelAvatar';
 import { LevelBadge } from './LevelBadge';
 import { SuperAdminUserEditor } from './SuperAdminUserEditor';
 import { SuperAdminEngineSwitcher } from './SuperAdminEngineSwitcher';
 import { SuperAdminGiftStudio } from './SuperAdminGiftStudio';
+import { SuperAdminStaffManager } from './SuperAdminStaffManager';
 import { GiftThumbnail } from './GiftEffects';
 import {
   BlueTickBadge,
   KycVerifiedBadge,
+  OfficialModeratorBadge,
   VipRibbonBadge,
 } from './VerificationBadges';
 import {
@@ -86,49 +98,61 @@ import type {
   PrivateUser,
   PublicProfile,
   Reel,
+  StaffRoleRecord,
   WithdrawalRequest,
 } from '../types/angel';
 
-type AdminTab =
-  | 'overview'
-  | 'users'
-  | 'agencies'
-  | 'rooms'
-  | 'moderation'
-  | 'store'
-  | 'withdrawals'
-  | 'kyc'
-  | 'settings';
+type AdminTab = AdminSectionId;
 
 interface SuperAdminModalProps {
   open: boolean;
   onClose: () => void;
 }
 
-const NAV_TABS: {
-  id: AdminTab;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-}[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'users', label: 'Users', icon: Users },
-  { id: 'agencies', label: 'Agencies', icon: Building2 },
-  { id: 'rooms', label: 'Party & Live', icon: Radio },
-  { id: 'moderation', label: 'Moderation', icon: Flag },
-  { id: 'store', label: 'Store & Gifts', icon: ShoppingBag },
-  { id: 'withdrawals', label: 'Withdrawals', icon: Wallet },
-  { id: 'kyc', label: 'KYC Verify', icon: FileBadge },
-  { id: 'settings', label: 'App Settings', icon: Settings },
+const SECTION_ICON_MAP: Record<AdminSectionId, React.ComponentType<{ className?: string }>> = {
+  overview: LayoutDashboard,
+  users: Users,
+  admin_access: KeyRound,
+  moderators: ShieldCheck,
+  rooms: Radio,
+  rtc: Cpu,
+  levels: Sparkles,
+  store: ShoppingBag,
+  agencies: Building2,
+  withdrawals: Wallet,
+  kyc: FileBadge,
+  moderation: Flag,
+  devices: Smartphone,
+  settings: Settings,
+};
+
+const MENU_GROUPS: { id: 'core' | 'operations' | 'systems' | 'finance' | 'security'; label: string }[] = [
+  { id: 'core', label: 'Core & Access' },
+  { id: 'operations', label: 'Live & Operations' },
+  { id: 'systems', label: 'Engines & Level System' },
+  { id: 'finance', label: 'Finance & Verification' },
+  { id: 'security', label: 'Moderation & Security' },
 ];
 
 export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose }) => {
-  const { isSuperAdmin, firebaseUser, appSettings, showToast, logAdminAction } = useAngelLive();
+  const {
+    isSuperAdmin,
+    hasAdminAccess,
+    adminPermissions,
+    hasAdminPerm,
+    firebaseUser,
+    appSettings,
+    showToast,
+    logAdminAction,
+  } = useAngelLive();
 
   const [tab, setTab] = useState<AdminTab>('overview');
+  const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
 
-  // Live Super Admin Firestore Datasets (subscribed ONLY when open && isSuperAdmin)
+  // Live Admin Firestore Datasets (subscribed conditionally based on permissions)
   const [profiles, setProfiles] = useState<PublicProfile[]>([]);
   const [privateUsers, setPrivateUsers] = useState<PrivateUser[]>([]);
+  const [staffRoles, setStaffRoles] = useState<StaffRoleRecord[]>([]);
   const [agencies, setAgencies] = useState<Agency[]>([]);
   const [rooms, setRooms] = useState<LiveRoom[]>([]);
   const [reels, setReels] = useState<Reel[]>([]);
@@ -208,62 +232,145 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     setSettingsDraft(appSettings);
   }, [appSettings]);
 
-  // Attach live listeners STRICTLY when open && isSuperAdmin
-  useEffect(() => {
-    if (!open || !isSuperAdmin) return;
+  const accessibleSections = useMemo(
+    () => getAccessibleAdminSections(isSuperAdmin, adminPermissions),
+    [isSuperAdmin, adminPermissions]
+  );
 
-    const unsubs = [
-      onSnapshot(query(collection(db, 'public_profiles'), limit(200)), (snap) => {
-        setProfiles(snap.docs.map((d) => d.data() as PublicProfile));
-      }),
-      onSnapshot(query(collection(db, 'users'), limit(200)), (snap) => {
-        setPrivateUsers(snap.docs.map((d) => d.data() as PrivateUser));
-      }),
-      onSnapshot(query(collection(db, 'agencies'), limit(100)), (snap) => {
-        setAgencies(snap.docs.map((d) => d.data() as Agency));
-      }),
-      onSnapshot(query(collection(db, 'rooms'), limit(100)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as LiveRoom);
-        list.sort((a, b) => (a.status === 'live' ? -1 : 1) - (b.status === 'live' ? -1 : 1));
-        setRooms(list);
-      }),
-      onSnapshot(query(collection(db, 'reels'), limit(120)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as Reel);
-        list.sort((a, b) => b.id.localeCompare(a.id));
-        setReels(list);
-      }),
-      onSnapshot(query(collection(db, 'moderation_reports'), limit(100)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as ModerationReport);
-        list.sort((a, b) => b.id.localeCompare(a.id));
-        setReports(list);
-      }),
-      onSnapshot(query(collection(db, 'withdrawal_requests'), limit(150)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as WithdrawalRequest);
-        list.sort((a, b) => b.id.localeCompare(a.id));
-        setWithdrawals(list);
-      }),
-      onSnapshot(query(collection(db, 'kyc_requests'), limit(150)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as KycRequest);
-        list.sort((a, b) => b.id.localeCompare(a.id));
-        setKycRequests(list);
-      }),
-      onSnapshot(query(collection(db, 'admin_store_items'), limit(200)), (snap) => {
-        setStoreOverrides(snap.docs.map((d) => d.data() as AdminStoreItemOverride));
-      }),
-      onSnapshot(query(collection(db, 'banned_devices'), limit(100)), (snap) => {
-        setBannedDevices(snap.docs.map((d) => d.data() as BannedDevice));
-      }),
-      onSnapshot(query(collection(db, 'admin_audit_logs'), limit(40)), (snap) => {
-        const list = snap.docs.map((d) => d.data() as AdminAuditLog);
-        list.sort((a, b) => b.id.localeCompare(a.id));
-        setAuditLogs(list);
-      }),
+  // Reset active section to Dashboard if a Sub-Admin's permissions change while open
+  useEffect(() => {
+    if (!canAccessAdminSection(isSuperAdmin, adminPermissions, tab)) {
+      setTab('overview');
+    }
+  }, [isSuperAdmin, adminPermissions, tab]);
+
+  // Attach live listeners ONLY when open && hasAdminAccess (and strictly scoped to permitted collections)
+  useEffect(() => {
+    if (!open || !hasAdminAccess) return;
+
+    const ignoreErr = () => {};
+    const unsubs: Array<() => void> = [
+      onSnapshot(
+        query(collection(db, 'public_profiles'), limit(200)),
+        (snap) => setProfiles(snap.docs.map((d) => d.data() as PublicProfile)),
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'staff_roles'), limit(100)),
+        (snap) => setStaffRoles(snap.docs.map((d) => d.data() as StaffRoleRecord)),
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'agencies'), limit(100)),
+        (snap) => setAgencies(snap.docs.map((d) => d.data() as Agency)),
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'rooms'), limit(100)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as LiveRoom);
+          list.sort((a, b) => (a.status === 'live' ? -1 : 1) - (b.status === 'live' ? -1 : 1));
+          setRooms(list);
+        },
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'reels'), limit(120)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as Reel);
+          list.sort((a, b) => b.id.localeCompare(a.id));
+          setReels(list);
+        },
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'admin_store_items'), limit(200)),
+        (snap) => setStoreOverrides(snap.docs.map((d) => d.data() as AdminStoreItemOverride)),
+        ignoreErr
+      ),
+      onSnapshot(
+        query(collection(db, 'admin_audit_logs'), limit(40)),
+        (snap) => {
+          const list = snap.docs.map((d) => d.data() as AdminAuditLog);
+          list.sort((a, b) => b.id.localeCompare(a.id));
+          setAuditLogs(list);
+        },
+        ignoreErr
+      ),
     ];
+
+    if (
+      isSuperAdmin ||
+      hasAdminPerm('users.view') ||
+      hasAdminPerm('users.wallet') ||
+      hasAdminPerm('users.edit') ||
+      hasAdminPerm('levels.reset')
+    ) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(200)),
+          (snap) => setPrivateUsers(snap.docs.map((d) => d.data() as PrivateUser)),
+          ignoreErr
+        )
+      );
+    }
+
+    if (isSuperAdmin || hasAdminPerm('moderation.reports')) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'moderation_reports'), limit(100)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as ModerationReport);
+            list.sort((a, b) => b.id.localeCompare(a.id));
+            setReports(list);
+          },
+          ignoreErr
+        )
+      );
+    }
+
+    if (isSuperAdmin || hasAdminPerm('withdrawals.view') || hasAdminPerm('withdrawals.process')) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'withdrawal_requests'), limit(150)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as WithdrawalRequest);
+            list.sort((a, b) => b.id.localeCompare(a.id));
+            setWithdrawals(list);
+          },
+          ignoreErr
+        )
+      );
+    }
+
+    if (isSuperAdmin || hasAdminPerm('kyc.view') || hasAdminPerm('kyc.review')) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'kyc_requests'), limit(150)),
+          (snap) => {
+            const list = snap.docs.map((d) => d.data() as KycRequest);
+            list.sort((a, b) => b.id.localeCompare(a.id));
+            setKycRequests(list);
+          },
+          ignoreErr
+        )
+      );
+    }
+
+    if (isSuperAdmin || hasAdminPerm('devices.view') || hasAdminPerm('devices.manage')) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'banned_devices'), limit(100)),
+          (snap) => setBannedDevices(snap.docs.map((d) => d.data() as BannedDevice)),
+          ignoreErr
+        )
+      );
+    }
 
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [open, isSuperAdmin]);
+  }, [open, hasAdminAccess, isSuperAdmin, hasAdminPerm]);
 
   const privateMap = useMemo(() => {
     const map = new Map<string, PrivateUser>();
@@ -386,7 +493,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     return items;
   }, [storeOverrides, storeSubTab]);
 
-  if (!open || !isSuperAdmin) return null;
+  if (!open || !hasAdminAccess) return null;
 
   const liveRoomsCount = rooms.filter((r) => r.status === 'live').length;
   const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
@@ -1233,81 +1340,193 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     }
   };
 
+  const activeSectionMeta =
+    accessibleSections.find((s) => s.id === tab) || accessibleSections[0];
+  const moderatorsCount = profiles.filter((p) => p.isOfficialModerator).length;
+  const subAdminsCount = staffRoles.filter(
+    (s) => s.role === 'admin' || s.role === 'admin_moderator'
+  ).length;
+  const topLevelUsers = [...profiles]
+    .sort((a, b) => (b.level || 0) - (a.level || 0) || (b.xp || 0) - (a.xp || 0))
+    .slice(0, 20);
+
+  const getSectionBadgeCount = (id: AdminSectionId): number => {
+    if (id === 'withdrawals') return pendingWithdrawals.length;
+    if (id === 'kyc') return pendingKycCount;
+    if (id === 'moderation') return openReportsCount;
+    if (id === 'rooms') return liveRoomsCount;
+    if (id === 'moderators') return moderatorsCount;
+    if (id === 'admin_access') return subAdminsCount;
+    if (id === 'devices') return bannedDevices.length;
+    return 0;
+  };
+
+  const handleSelectSection = (nextSection: AdminSectionId) => {
+    if (!canAccessAdminSection(isSuperAdmin, adminPermissions, nextSection)) {
+      showToast('This section is restricted by Super Admin.', 'error');
+      return;
+    }
+    setTab(nextSection);
+    setMenuDrawerOpen(false);
+  };
+
+  const renderMenuList = () => (
+    <div className="space-y-4">
+      {MENU_GROUPS.map((group) => {
+        const items = accessibleSections.filter((s) => s.group === group.id);
+        if (items.length === 0) return null;
+        return (
+          <div key={group.id} className="space-y-1">
+            <p className="px-3 text-[10px] font-extrabold uppercase tracking-wider text-[#8C7FB5]">
+              {group.label}
+            </p>
+            {items.map((sec) => {
+              const Icon = SECTION_ICON_MAP[sec.id];
+              const active = tab === sec.id;
+              const badgeCount = getSectionBadgeCount(sec.id);
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  onClick={() => handleSelectSection(sec.id)}
+                  className={`w-full min-h-[42px] px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition-all cursor-pointer text-left ${
+                    active
+                      ? 'bg-gradient-to-r from-[#D99B26]/28 to-[#F5C451]/14 border border-[#F5C451]/55 text-[#F5C451] shadow-[0_0_16px_rgba(245,196,81,0.12)]'
+                      : 'text-[#C8BEE3] hover:text-white hover:bg-white/[0.05] border border-transparent'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{sec.label}</span>
+                  </span>
+                  {badgeCount > 0 && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono-num font-extrabold shrink-0 ${
+                        sec.id === 'withdrawals' || sec.id === 'kyc' || sec.id === 'moderation'
+                          ? 'bg-rose-500 text-white'
+                          : 'bg-white/12 text-[#F5C451]'
+                      }`}
+                    >
+                      {badgeCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <div className="fixed inset-0 z-[70] bg-[#090612] text-[#F7F4FF] flex flex-col overflow-hidden">
-      {/* Top Super Admin Bar */}
-      <header className="shrink-0 h-16 px-4 sm:px-6 bg-gradient-to-r from-[#1A0D2E] via-[#150C25] to-[#26111F] border-b border-[#F5C451]/30 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="w-10 h-10 rounded-xl bg-gradient-to-br from-[#D99B26] via-[#F5C451] to-rose-500 text-[#140D04] flex items-center justify-center shadow-[0_0_24px_rgba(245,196,81,0.35)] shrink-0">
-            <Shield className="w-5 h-5 stroke-[2.4]" />
+      {/* Top Admin Header with Prominent 3-Bar Menu (☰) Button */}
+      <header className="shrink-0 h-16 px-3.5 sm:px-6 bg-gradient-to-r from-[#1A0D2E] via-[#150C25] to-[#26111F] border-b border-[#F5C451]/30 flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+          {/* 3-Bar Hamburger Menu Trigger */}
+          <button
+            type="button"
+            onClick={() => setMenuDrawerOpen((v) => !v)}
+            aria-label="Open Admin Menu"
+            className="w-10 h-10 rounded-xl bg-[#F5C451]/15 hover:bg-[#F5C451]/25 border border-[#F5C451]/50 text-[#F5C451] flex items-center justify-center shrink-0 cursor-pointer transition"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+
+          <span className="hidden sm:flex w-9 h-9 rounded-xl bg-gradient-to-br from-[#D99B26] via-[#F5C451] to-rose-500 text-[#140D04] items-center justify-center shadow-[0_0_20px_rgba(245,196,81,0.3)] shrink-0">
+            <Shield className="w-4.5 h-4.5 stroke-[2.4]" />
           </span>
+
           <div className="min-w-0">
-            <h2 className="font-display text-base sm:text-lg font-bold text-white truncate">
-              Angel Live Super Admin
-            </h2>
-            <p className="text-[11px] text-[#F5C451] truncate font-mono-num">
-              Authorized: {firebaseUser?.email}
+            <div className="flex items-center gap-2 min-w-0">
+              <h2 className="font-display text-sm sm:text-lg font-bold text-white truncate">
+                {activeSectionMeta?.label || 'Dashboard'}
+              </h2>
+              <span className="hidden md:inline-flex px-2 py-0.5 rounded-md bg-[#F5C451]/15 border border-[#F5C451]/40 text-[#F5C451] text-[10px] font-extrabold uppercase shrink-0">
+                {isSuperAdmin ? 'Super Admin' : 'Sub-Admin'}
+              </span>
+            </div>
+            <p className="text-[11px] text-[#B8AED1] truncate font-mono-num">
+              {firebaseUser?.email}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="min-h-[40px] px-3.5 rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer shrink-0"
-        >
-          <X className="w-4 h-4" />
-          Exit Console
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {tab !== 'overview' && (
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className="hidden sm:flex min-h-[38px] px-3 rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-bold text-[#F5C451] items-center gap-1.5 cursor-pointer"
+            >
+              <LayoutDashboard className="w-3.5 h-3.5" />
+              Dashboard
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-h-[38px] px-3 sm:px-3.5 rounded-xl bg-white/8 hover:bg-white/15 border border-white/10 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+            <span className="hidden sm:inline">Exit Console</span>
+          </button>
+        </div>
       </header>
 
-      {/* Main Split Layout */}
-      <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-        {/* Navigation Rail (Horizontal scroll on mobile, Left sidebar on desktop) */}
-        <nav
-          aria-label="Super Admin sections"
-          className="shrink-0 lg:w-60 bg-[#100B1F] border-b lg:border-b-0 lg:border-r border-white/8 p-2.5 lg:p-4 flex lg:flex-col gap-1.5 overflow-x-auto lg:overflow-y-auto"
+      {/* Slide-Over 3-Bar Navigation Drawer (Mobile & On-Demand Full Menu) */}
+      {menuDrawerOpen && (
+        <div
+          className="fixed inset-0 z-[80] bg-black/75 backdrop-blur-sm flex"
+          onClick={() => setMenuDrawerOpen(false)}
         >
-          {NAV_TABS.map(({ id, label, icon: Icon }) => {
-            const active = tab === id;
-            const badgeCount =
-              id === 'withdrawals'
-                ? pendingWithdrawals.length
-                : id === 'kyc'
-                ? pendingKycCount
-                : id === 'moderation'
-                ? openReportsCount
-                : id === 'rooms'
-                ? liveRoomsCount
-                : 0;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold flex items-center justify-between gap-2 shrink-0 transition-all cursor-pointer whitespace-nowrap ${
-                  active
-                    ? 'bg-gradient-to-r from-[#D99B26]/25 to-[#F5C451]/15 border border-[#F5C451]/50 text-[#F5C451]'
-                    : 'text-[#B8AED1] hover:text-white hover:bg-white/[0.04] border border-transparent'
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{label}</span>
+          <aside
+            aria-label="Admin navigation menu"
+            className="w-72 max-w-[85vw] h-full bg-[#100B1F] border-r border-[#F5C451]/30 flex flex-col shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="shrink-0 h-16 px-4 border-b border-white/10 flex items-center justify-between gap-2 bg-gradient-to-r from-[#1D1034] to-[#130C24]">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#D99B26] to-[#F5C451] text-[#140D04] flex items-center justify-center shrink-0">
+                  <Shield className="w-4.5 h-4.5 stroke-[2.4]" />
                 </span>
-                {badgeCount > 0 && (
-                  <span className="px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[10px] font-mono-num font-extrabold">
-                    {badgeCount}
-                  </span>
-                )}
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-white truncate">
+                    {isSuperAdmin ? 'Angel Super Admin' : 'Angel Admin Panel'}
+                  </p>
+                  <p className="text-[10px] text-[#F5C451] font-mono-num truncate">
+                    {accessibleSections.length} Modules Enabled
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuDrawerOpen(false)}
+                aria-label="Close Menu"
+                className="w-8 h-8 rounded-lg bg-white/8 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
               </button>
-            );
-          })}
-        </nav>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3.5">{renderMenuList()}</div>
+          </aside>
+        </div>
+      )}
+
+      {/* Main Split Layout (Clean Desktop Left Sidebar + Content Area; Mobile uses 3-Bar Drawer with ZERO top tab clutter!) */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        <aside
+          aria-label="Admin sections sidebar"
+          className="hidden lg:flex lg:flex-col shrink-0 w-64 bg-[#100B1F] border-r border-white/8 p-3.5 overflow-y-auto"
+        >
+          {renderMenuList()}
+        </aside>
 
         {/* Active Panel Content */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
-          {/* ================= OVERVIEW TAB ================= */}
+          {/* ================= DASHBOARD (OVERVIEW) ================= */}
           {tab === 'overview' && (
             <div className="space-y-6">
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
@@ -1405,39 +1624,93 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                 </div>
               </div>
 
-              {/* Quick Jump: Global Set to Zero */}
-              <div className="rounded-2xl bg-gradient-to-r from-rose-950/60 via-[#1A0E24] to-[#161028] border border-rose-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="space-y-1">
-                  <p className="text-xs font-extrabold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
-                    <RotateCcw className="w-4 h-4" /> Global Set to Zero (Full App Reset)
-                  </p>
-                  <p className="text-xs text-[#D7CEF0]">
-                    Reset all users&apos; Levels, VIP/SVIP, Coins, Earnings Wallet, and App Rankings
-                    to <span className="font-mono-num font-bold text-rose-200">0</span> anytime.
-                  </p>
+              {/* All Enabled Modules Quick Launcher Grid */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#F5C451]">
+                    App Management Modules ({accessibleSections.length - 1})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setMenuDrawerOpen(true)}
+                    className="text-[11px] font-bold text-[#C8BEE3] hover:text-[#F5C451] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Menu className="w-3.5 h-3.5" /> Open 3-Bar Menu
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setZeroLevels(true);
-                    setZeroVip(true);
-                    setZeroCoins(true);
-                    setZeroEarnings(true);
-                    setZeroRankings(true);
-                    setTab('settings');
-                  }}
-                  className="min-h-[42px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-100 font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  Open Set to Zero
-                </button>
-              </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {accessibleSections
+                    .filter((s) => s.id !== 'overview')
+                    .map((sec) => {
+                      const Icon = SECTION_ICON_MAP[sec.id];
+                      const count = getSectionBadgeCount(sec.id);
+                      return (
+                        <button
+                          key={sec.id}
+                          type="button"
+                          onClick={() => handleSelectSection(sec.id)}
+                          className="rounded-2xl bg-[#151026] hover:bg-[#1B1432] border border-white/10 hover:border-[#F5C451]/45 p-4 text-left transition-all cursor-pointer flex items-start justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            <span className="w-9 h-9 rounded-xl bg-[#F5C451]/14 border border-[#F5C451]/35 text-[#F5C451] flex items-center justify-center shrink-0">
+                              <Icon className="w-4.5 h-4.5" />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-extrabold text-white truncate">
+                                {sec.label}
+                              </p>
+                              <p className="text-[11px] text-[#9B8FC0] line-clamp-2 mt-0.5 leading-snug">
+                                {sec.description}
+                              </p>
+                            </div>
+                          </div>
+                          {count > 0 && (
+                            <span className="px-2 py-0.5 rounded-md bg-rose-500/20 border border-rose-500/40 text-rose-200 text-[10px] font-mono-num font-extrabold shrink-0">
+                              {count}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                </div>
+              </section>
+
+              {/* Quick Jump: Global Set to Zero (Only if permitted) */}
+              {hasAdminPerm('levels.reset') && (
+                <div className="rounded-2xl bg-gradient-to-r from-rose-950/60 via-[#1A0E24] to-[#161028] border border-rose-500/35 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <p className="text-xs font-extrabold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                      <RotateCcw className="w-4 h-4" /> Global Set to Zero (Full App Reset)
+                    </p>
+                    <p className="text-xs text-[#D7CEF0]">
+                      Reset all users&apos; Levels, VIP/SVIP, Coins, Earnings Wallet, and App
+                      Rankings to <span className="font-mono-num font-bold text-rose-200">0</span>{' '}
+                      anytime.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setZeroLevels(true);
+                      setZeroVip(true);
+                      setZeroCoins(true);
+                      setZeroEarnings(true);
+                      setZeroRankings(true);
+                      setTab('levels');
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-100 font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    Open Level &amp; Reset System
+                  </button>
+                </div>
+              )}
 
               {/* Recent Audit Logs */}
               <section className="rounded-2xl bg-[#151026] border border-white/10 p-4 space-y-3">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[#F5C451] flex items-center gap-1.5">
                   <Activity className="w-4 h-4" />
-                  Recent Super Admin Activity
+                  Recent Admin &amp; Moderator Activity
                 </h3>
                 {auditLogs.length === 0 ? (
                   <p className="text-xs text-[#9B8FC0]">No admin actions recorded yet.</p>
@@ -1541,6 +1814,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                             <span className="text-sm font-bold text-white truncate">
                               {u.displayName}
                             </span>
+                            {u.isOfficialModerator && <OfficialModeratorBadge compact />}
                             {u.kycStatus === 'verified' && <KycVerifiedBadge compact />}
                             <LevelBadge level={u.level || 0} size="sm" />
                             {effSvip > 0 && <VipRibbonBadge superVipLevel={effSvip} size="xs" />}
@@ -1618,6 +1892,303 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                 )}
               </div>
             </div>
+          )}
+
+          {/* ================= ADMIN ACCESS CONTROL TAB (SUPER ADMIN ONLY) ================= */}
+          {tab === 'admin_access' && (
+            <SuperAdminStaffManager
+              mode="admin_access"
+              profiles={profiles}
+              privateMap={privateMap}
+              staffRoles={staffRoles}
+              canAssignModerators={hasAdminPerm('moderators.assign')}
+            />
+          )}
+
+          {/* ================= OFFICIAL MODERATORS TAB ================= */}
+          {tab === 'moderators' && (
+            <SuperAdminStaffManager
+              mode="moderators"
+              profiles={profiles}
+              privateMap={privateMap}
+              staffRoles={staffRoles}
+              canAssignModerators={hasAdminPerm('moderators.assign')}
+            />
+          )}
+
+          {/* ================= RTC & STREAMING SYSTEM TAB ================= */}
+          {tab === 'rtc' && (
+            <div className="space-y-5">
+              <SuperAdminEngineSwitcher
+                settings={settingsDraft}
+                rooms={rooms}
+                onSyncedDraft={(patch) => setSettingsDraft((s) => ({ ...s, ...patch }))}
+              />
+            </div>
+          )}
+
+          {/* ================= LEVEL & RESET SYSTEM TAB ================= */}
+          {tab === 'levels' && (
+            <div className="space-y-6">
+              <section className="rounded-2xl bg-[#151026] border border-[#F5C451]/25 p-5 space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#F5C451] flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4" /> Top Level &amp; VIP Accounts
+                    </h3>
+                    <p className="text-xs text-[#9B8FC0] mt-0.5">
+                      Click any account to adjust Level (0–50), XP, VIP (0–12), Super VIP (0–6),
+                      or Charm Points.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2 max-h-96 overflow-y-auto">
+                  {topLevelUsers.map((u, idx) => (
+                    <div
+                      key={u.uid}
+                      className="rounded-xl bg-[#0D0919] border border-white/8 px-3.5 py-2.5 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-6 text-center font-mono-num text-xs font-extrabold text-[#F5C451] shrink-0">
+                          #{idx + 1}
+                        </span>
+                        <AngelAvatar
+                          src={u.avatarUrl}
+                          name={u.displayName}
+                          size="sm"
+                          showBlueTick={hasEffectiveBlueTick(u)}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-bold text-white truncate">
+                              {u.displayName}
+                            </span>
+                            {u.isOfficialModerator && <OfficialModeratorBadge compact />}
+                            <LevelBadge level={u.level || 0} size="sm" />
+                            {getEffectiveSuperVipLevel(u) > 0 && (
+                              <VipRibbonBadge
+                                superVipLevel={getEffectiveSuperVipLevel(u)}
+                                size="xs"
+                              />
+                            )}
+                            {getEffectiveVipLevel(u) > 0 && (
+                              <VipRibbonBadge vipLevel={getEffectiveVipLevel(u)} size="xs" />
+                            )}
+                          </div>
+                          <p className="text-[11px] font-mono-num text-[#9B8FC0] truncate">
+                            {u.angelId} · XP: {(u.xp || 0).toLocaleString()} · Charm:{' '}
+                            {(u.charmPoints || 0).toLocaleString()}
+                          </p>
+                        </div>
+                      </div>
+                      {hasAdminPerm('levels.edit') && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingUid(u.uid)}
+                          className="min-h-[34px] px-3 rounded-lg bg-[#F5C451]/18 hover:bg-[#F5C451]/30 border border-[#F5C451]/40 text-[#F5C451] text-xs font-bold shrink-0 cursor-pointer"
+                        >
+                          Edit Level
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Global Set to Zero — App Reset Center (in Level & Reset System) */}
+              {hasAdminPerm('levels.reset') && (
+                <section className="rounded-2xl bg-gradient-to-br from-[#230C18] via-[#170E24] to-[#130D20] border border-rose-500/40 p-5 space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-extrabold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                        <RotateCcw className="w-4 h-4" /> Global Set to Zero — Full App Reset
+                      </h3>
+                      <p className="text-xs text-[#D2C7EA] mt-1">
+                        Instantly reset all users&apos; Levels, VIP/SVIP, Coins Wallet, Earnings /
+                        Diamonds Wallet, and Rankings to{' '}
+                        <span className="font-mono-num font-bold text-rose-200">0</span> across the
+                        entire app.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZeroLevels(true);
+                        setZeroVip(true);
+                        setZeroCoins(true);
+                        setZeroEarnings(true);
+                        setZeroRankings(true);
+                      }}
+                      className="min-h-[34px] px-3 rounded-lg bg-white/8 hover:bg-white/15 border border-white/15 text-[11px] font-bold text-white shrink-0 cursor-pointer self-start sm:self-center"
+                    >
+                      Select All
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#0D0919] border border-white/10 cursor-pointer hover:border-rose-400/40">
+                      <div>
+                        <p className="text-xs font-bold text-white">All Users&apos; Levels &amp; XP</p>
+                        <p className="text-[11px] text-[#9B8FC0]">
+                          Sets level = 0 and xp = 0 on every profile.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={zeroLevels}
+                        onChange={(e) => setZeroLevels(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-rose-500 shrink-0"
+                      />
+                    </label>
+                    <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#0D0919] border border-white/10 cursor-pointer hover:border-rose-400/40">
+                      <div>
+                        <p className="text-xs font-bold text-white">All Users&apos; VIP &amp; Super VIP</p>
+                        <p className="text-[11px] text-[#9B8FC0]">
+                          Sets vipLevel = 0 &amp; superVipLevel = 0.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={zeroVip}
+                        onChange={(e) => setZeroVip(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-rose-500 shrink-0"
+                      />
+                    </label>
+                    <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#0D0919] border border-white/10 cursor-pointer hover:border-rose-400/40">
+                      <div>
+                        <p className="text-xs font-bold text-white">All Users&apos; Coins Wallet</p>
+                        <p className="text-[11px] text-[#9B8FC0]">
+                          Sets coins = 0 for all user accounts.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={zeroCoins}
+                        onChange={(e) => setZeroCoins(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-rose-500 shrink-0"
+                      />
+                    </label>
+                    <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#0D0919] border border-white/10 cursor-pointer hover:border-rose-400/40">
+                      <div>
+                        <p className="text-xs font-bold text-white">
+                          All Users&apos; Earnings &amp; Diamonds
+                        </p>
+                        <p className="text-[11px] text-[#9B8FC0]">
+                          Sets diamonds = 0 and clears earnings ledger.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={zeroEarnings}
+                        onChange={(e) => setZeroEarnings(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-rose-500 shrink-0"
+                      />
+                    </label>
+                    <label className="sm:col-span-2 flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[#0D0919] border border-white/10 cursor-pointer hover:border-rose-400/40">
+                      <div>
+                        <p className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <Trophy className="w-3.5 h-3.5 text-[#F5C451]" />
+                          All App Rankings &amp; Leaderboards
+                        </p>
+                        <p className="text-[11px] text-[#9B8FC0]">
+                          Resets Charm Rankings, Agency Monthly Charm &amp; Room Leaderboards to 0.
+                        </p>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={zeroRankings}
+                        onChange={(e) => setZeroRankings(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 accent-rose-500 shrink-0"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={!hasAnyZeroTargetSelected || zeroRunning}
+                      onClick={() => {
+                        setZeroConfirmInput('');
+                        setZeroConfirmOpen(true);
+                      }}
+                      className="min-h-[44px] px-5 rounded-xl bg-gradient-to-r from-rose-600 to-red-600 hover:brightness-110 text-white font-extrabold text-xs flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      Set All Selected to Zero
+                    </button>
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {/* ================= DEVICE BANS & SECURITY TAB ================= */}
+          {tab === 'devices' && (
+            <section className="rounded-2xl bg-[#151026] border border-rose-500/25 p-5 space-y-4">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-rose-300 flex items-center gap-1.5">
+                <Smartphone className="w-4 h-4" /> Banned Devices Registry ({bannedDevices.length})
+              </h3>
+
+              {hasAdminPerm('devices.manage') && (
+                <form
+                  onSubmit={handleManualBanDevice}
+                  className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={manualDeviceId}
+                    onChange={(e) => setManualDeviceId(e.target.value)}
+                    placeholder="Device ID (e.g. dev_...)"
+                    className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-white"
+                  />
+                  <input
+                    type="text"
+                    value={manualDeviceReason}
+                    onChange={(e) => setManualDeviceReason(e.target.value)}
+                    placeholder="Ban Reason"
+                    className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
+                  />
+                  <button
+                    type="submit"
+                    className="min-h-[40px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/45 text-rose-200 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Ban className="w-4 h-4" /> Ban Device ID
+                  </button>
+                </form>
+              )}
+
+              <div className="space-y-2">
+                {bannedDevices.map((dev) => (
+                  <div
+                    key={dev.deviceId}
+                    className="rounded-xl bg-[#0D0919] border border-white/8 px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-mono-num font-bold text-rose-200 truncate">
+                        {dev.deviceId}
+                      </p>
+                      <p className="text-[11px] text-[#9B8FC0] truncate">
+                        User: {dev.targetName || 'Unknown'} · {dev.reason}
+                      </p>
+                    </div>
+                    {hasAdminPerm('devices.manage') && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnbanDevice(dev)}
+                        className="min-h-[34px] px-3 rounded-lg bg-emerald-500/18 hover:bg-emerald-500/30 text-emerald-200 text-xs font-bold shrink-0 cursor-pointer"
+                      >
+                        Unban
+                      </button>
+                    )}
+                  </div>
+                ))}
+                {bannedDevices.length === 0 && (
+                  <p className="text-xs text-[#9B8FC0]">No banned devices.</p>
+                )}
+              </div>
+            </section>
           )}
 
           {/* ================= AGENCIES MANAGEMENT TAB ================= */}

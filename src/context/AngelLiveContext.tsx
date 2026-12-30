@@ -26,6 +26,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { apiUrl, resolveServerMediaUrl } from '../config/api';
+import { realtimeSocket } from '../services/realtimeSocket';
 import {
   activeSlotIndex,
   auth,
@@ -84,6 +85,10 @@ import {
 } from '../data/vipCharmSystem';
 import { getOrCreateDeviceId, isSuperAdminEmail } from '../utils/superAdmin';
 import {
+  hasAdminPermission,
+  type AdminPermissionKey,
+} from '../data/adminPermissions';
+import {
   findNextFreeSlotIndex,
   loadSavedAccountSlots,
   MAX_ACCOUNT_SLOTS,
@@ -109,6 +114,7 @@ import type {
   RoomContributor,
   RoomSeat,
   RoomType,
+  StaffRoleRecord,
   StoreFrameItem,
   StoreGiftItem,
   StoreTagItem,
@@ -147,6 +153,17 @@ interface AngelLiveContextValue {
   giftEarnings: GiftEarning[];
   withdrawals: WithdrawalRequest[];
   isSuperAdmin: boolean;
+  myStaffRole: StaffRoleRecord | null;
+  isDelegatedAdmin: boolean;
+  hasAdminAccess: boolean;
+  adminPermissions: string[];
+  isOfficialModerator: boolean;
+  hasAdminPerm: (perm: AdminPermissionKey) => boolean;
+  moderatorIssueWarning: (targetUid: string, reason: string, roomId?: string) => Promise<boolean>;
+  moderatorLiveBan24h: (targetUid: string, reason: string, activeRoomId?: string) => Promise<boolean>;
+  moderatorSuspendUser: (targetUid: string, reason: string, durationHours?: number) => Promise<boolean>;
+  moderatorClearRoomChat: (roomId: string) => Promise<number>;
+  moderatorDeleteRoomMessage: (roomId: string, messageId: string) => Promise<boolean>;
   deviceId: string;
   isDeviceBanned: boolean;
   deviceBanReason: string;
@@ -165,6 +182,7 @@ interface AngelLiveContextValue {
   logAdminAction: (action: string, targetId: string, details: string) => Promise<void>;
   connectionError: string | null;
   retryConnection: () => Promise<void>;
+  refreshAppData: () => Promise<void>;
   toast: ToastMessage | null;
   showToast: (text: string, tone?: 'gold' | 'info' | 'error') => void;
   loginWithGoogle: () => Promise<void>;
@@ -242,8 +260,13 @@ interface AngelLiveContextValue {
   }) => Promise<LiveRoom>;
   updateRoomCover: (roomId: string, coverUrl: string, localPreviewUrl?: string) => Promise<void>;
   endLiveRoom: (roomId: string, silent?: boolean) => Promise<void>;
-  scheduleHostRoomAutoClose: (roomId: string, delayMs?: number) => void;
+  scheduleHostRoomAutoClose: (
+    roomId: string,
+    delayMs?: number,
+    options?: { onlyIfEmpty?: boolean }
+  ) => void;
   cancelHostRoomAutoClose: (roomId: string) => void;
+  setActiveOpenRoomId: (roomId: string | null) => void;
   clearStuckPartyRooms: (forceAll?: boolean) => Promise<number>;
   sendGiftInRoom: (
     room: LiveRoom,
@@ -409,9 +432,40 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [currentUser]);
 
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
+  const [myStaffRole, setMyStaffRole] = useState<StaffRoleRecord | null>(null);
+  const lastSeenWarningAtRef = useRef<string>('');
   const isSuperAdmin = useMemo(
     () => isSuperAdminEmail(firebaseUser?.email),
     [firebaseUser?.email]
+  );
+  const isDelegatedAdmin = useMemo(
+    () =>
+      Boolean(
+        !isSuperAdmin &&
+          myStaffRole &&
+          (myStaffRole.role === 'admin' || myStaffRole.role === 'admin_moderator') &&
+          Array.isArray(myStaffRole.permissions)
+      ),
+    [isSuperAdmin, myStaffRole]
+  );
+  const hasAdminAccess = isSuperAdmin || isDelegatedAdmin;
+  const adminPermissions = useMemo(
+    () => (Array.isArray(myStaffRole?.permissions) ? myStaffRole.permissions : []),
+    [myStaffRole]
+  );
+  const isOfficialModerator = useMemo(
+    () =>
+      Boolean(
+        isSuperAdmin ||
+          currentUser.isOfficialModerator === true ||
+          (myStaffRole &&
+            (myStaffRole.role === 'moderator' || myStaffRole.role === 'admin_moderator'))
+      ),
+    [isSuperAdmin, currentUser.isOfficialModerator, myStaffRole]
+  );
+  const hasAdminPerm = useCallback(
+    (perm: AdminPermissionKey) => hasAdminPermission(isSuperAdmin, adminPermissions, perm),
+    [isSuperAdmin, adminPermissions]
   );
 
   const showToast = useCallback((text: string, tone: 'gold' | 'info' | 'error' = 'gold') => {
@@ -421,6 +475,46 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 3200);
   }, []);
+
+  // Subscribe to staff_roles/{uid} for delegated Admin & Official Moderator powers
+  useEffect(() => {
+    if (!firebaseUser?.uid) {
+      setMyStaffRole(null);
+      return;
+    }
+    const staffRef = doc(db, 'staff_roles', sanitizeId(firebaseUser.uid));
+    const unsub = onSnapshot(
+      staffRef,
+      (snap) => {
+        if (snap.exists()) {
+          setMyStaffRole(snap.data() as StaffRoleRecord);
+        } else {
+          setMyStaffRole(null);
+        }
+      },
+      () => {
+        setMyStaffRole(null);
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser?.uid]);
+
+  // Alert user immediately if an Official Moderator or Admin issues a new warning
+  useEffect(() => {
+    const warningTs = currentUser.lastWarningAt || '';
+    if (!warningTs) return;
+    if (!lastSeenWarningAtRef.current) {
+      lastSeenWarningAtRef.current = warningTs;
+      return;
+    }
+    if (warningTs !== lastSeenWarningAtRef.current) {
+      lastSeenWarningAtRef.current = warningTs;
+      showToast(
+        `Official Warning: ${currentUser.lastWarningReason || 'Please follow Angel Live community guidelines.'}`,
+        'error'
+      );
+    }
+  }, [currentUser.lastWarningAt, currentUser.lastWarningReason, showToast]);
 
   useEffect(() => {
     void testConnection();
@@ -640,12 +734,107 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setProfileLoaded(false);
       try {
         await ensureUserDocuments(user);
+        void realtimeSocket.ensureConnected();
         showToast('Reconnected to Angel Live', 'gold');
       } catch {
         // Error surfaced via connectionError or ErrorBoundary
       }
     }
   };
+
+  const refreshingAppRef = useRef(false);
+  const refreshAppData = useCallback(async () => {
+    if (refreshingAppRef.current) return;
+    refreshingAppRef.current = true;
+    try {
+      setConnectionError(null);
+      await reconnectFirestore().catch(() => undefined);
+      if (auth.currentUser) {
+        void realtimeSocket.ensureConnected();
+      }
+      const uid = auth.currentUser?.uid ? sanitizeId(auth.currentUser.uid) : null;
+      if (!uid) {
+        showToast('Refreshed', 'gold');
+        return;
+      }
+
+      const [
+        roomsRes,
+        reelsRes,
+        myReelsRes,
+        usersRes,
+        agenciesRes,
+        chatsRes,
+        pubRes,
+        privRes,
+      ] = await Promise.allSettled([
+        getDocs(query(collection(db, 'rooms'), where('status', '==', 'live'), limit(30))),
+        getDocs(query(collection(db, 'reels'), where('visibility', '==', 'public'), limit(40))),
+        getDocs(query(collection(db, 'reels'), where('authorId', '==', uid), limit(40))),
+        getDocs(
+          query(collection(db, 'public_profiles'), where('visibility', '==', 'public'), limit(50))
+        ),
+        getDocs(query(collection(db, 'agencies'), where('visibility', '==', 'public'), limit(30))),
+        getDocs(
+          query(collection(db, 'chats'), where('participantIds', 'array-contains', uid), limit(40))
+        ),
+        getDoc(doc(db, 'public_profiles', uid)),
+        getDoc(doc(db, 'users', uid)),
+      ]);
+
+      if (roomsRes.status === 'fulfilled') {
+        setDbRooms(roomsRes.value.docs.map((d) => d.data() as LiveRoom));
+      }
+      if (reelsRes.status === 'fulfilled') {
+        setDbReels(reelsRes.value.docs.map((d) => d.data() as Reel));
+      }
+      if (myReelsRes.status === 'fulfilled') {
+        setDbMyReels(myReelsRes.value.docs.map((d) => d.data() as Reel));
+      }
+      if (usersRes.status === 'fulfilled') {
+        setDbUsers(
+          usersRes.value.docs.map((d) => ({ ...EMPTY_PROFILE, ...(d.data() as PublicProfile) }))
+        );
+      }
+      if (agenciesRes.status === 'fulfilled') {
+        setDbAgencies(agenciesRes.value.docs.map((d) => d.data() as Agency));
+      }
+      if (chatsRes.status === 'fulfilled') {
+        setDbChats(chatsRes.value.docs.map((d) => d.data() as ChatThread));
+      }
+      if (pubRes.status === 'fulfilled' && pubRes.value.exists()) {
+        const data = pubRes.value.data() as PublicProfile;
+        setCurrentUser({
+          ...EMPTY_PROFILE,
+          ...data,
+          username: data.username || sanitizeUsername(data.displayName || 'angel'),
+          onboardingCompleted: data.onboardingCompleted ?? true,
+          termsAccepted: data.termsAccepted ?? true,
+        });
+      }
+      if (privRes.status === 'fulfilled' && privRes.value.exists()) {
+        const data = privRes.value.data() as PrivateUser;
+        setPrivateUser({
+          ...EMPTY_PRIVATE,
+          ...data,
+          savedSounds: Array.isArray(data.savedSounds) ? data.savedSounds : [],
+        });
+      }
+
+      showToast('Refreshed', 'gold');
+    } finally {
+      refreshingAppRef.current = false;
+    }
+  }, [showToast]);
+
+  // Keep real-time WebSocket warm globally while signed in (instant Live/Party/1v1/PK updates)
+  useEffect(() => {
+    if (authReady && firebaseUser && profileLoaded) {
+      void realtimeSocket.ensureConnected();
+    } else if (authReady && !firebaseUser) {
+      realtimeSocket.disconnect();
+    }
+  }, [authReady, firebaseUser, profileLoaded]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -1637,6 +1826,13 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const toggleBlock = async (targetUid: string) => {
     if (targetUid === currentUser.uid) return;
     const isBlocked = currentUser.blockedIds.includes(targetUid);
+    if (!isBlocked) {
+      const targetUser = allUsers.find((u) => u.uid === targetUid);
+      if (targetUser?.isOfficialModerator) {
+        showToast('Official Moderators cannot be blocked.', 'error');
+        return;
+      }
+    }
     const nextBlocked = isBlocked
       ? currentUser.blockedIds.filter((id) => id !== targetUid)
       : clampArray([...currentUser.blockedIds, targetUid], 100);
@@ -1953,7 +2149,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const logAdminAction = async (action: string, targetId: string, details: string) => {
-    if (!isSuperAdmin || !firebaseUser?.email) return;
+    if ((!hasAdminAccess && !isOfficialModerator) || !firebaseUser?.email) return;
     const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 999)}`);
     try {
       await setDoc(doc(db, 'admin_audit_logs', logId), {
@@ -1966,6 +2162,227 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
     } catch {
       // Non-blocking audit write
+    }
+  };
+
+  const moderatorIssueWarning = async (
+    targetUid: string,
+    reason: string,
+    roomId?: string
+  ): Promise<boolean> => {
+    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
+      showToast('Moderator permission required.', 'error');
+      return false;
+    }
+    const cleanUid = sanitizeId(targetUid);
+    if (!cleanUid || cleanUid === currentUser.uid) {
+      showToast('Cannot warn your own account.', 'error');
+      return false;
+    }
+    const target = allUsers.find((u) => u.uid === cleanUid);
+    if (target?.isOfficialModerator && !isSuperAdmin) {
+      showToast('Official Moderators are protected from warnings.', 'error');
+      return false;
+    }
+    const cleanReason =
+      clampString(reason, 220) || 'Violating Angel Live community guidelines.';
+    const nowIso = new Date().toISOString();
+    try {
+      const nextCount = Math.min(999, Math.max(0, Number(target?.warningsCount || 0)) + 1);
+      await updateDoc(doc(db, 'public_profiles', cleanUid), {
+        warningsCount: nextCount,
+        lastWarningReason: cleanReason,
+        lastWarningAt: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+      if (roomId) {
+        const cleanRoomId = sanitizeId(roomId);
+        const msgId = sanitizeId(`modwarn_${Date.now()}_${Math.floor(Math.random() * 999)}`);
+        await setDoc(doc(db, 'rooms', cleanRoomId, 'messages', msgId), {
+          id: msgId,
+          roomId: cleanRoomId,
+          senderId: currentUser.uid,
+          senderName: clampString(currentUser.displayName || 'Official Moderator', 60),
+          senderVip: 0,
+          senderIsModerator: true,
+          text: clampString(
+            `[OFFICIAL WARNING] @${target?.displayName || 'User'}: ${cleanReason}`,
+            240
+          ),
+          giftId: '',
+          giftName: '',
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      await logAdminAction(
+        'mod_warning',
+        cleanUid,
+        `Warning #${nextCount} to ${target?.displayName || cleanUid}: ${cleanReason}`
+      );
+      showToast(`Official warning sent to ${target?.displayName || 'user'}.`, 'gold');
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      return false;
+    }
+  };
+
+  const moderatorLiveBan24h = async (
+    targetUid: string,
+    reason: string,
+    activeRoomId?: string
+  ): Promise<boolean> => {
+    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
+      showToast('Moderator permission required.', 'error');
+      return false;
+    }
+    const cleanUid = sanitizeId(targetUid);
+    if (!cleanUid || cleanUid === currentUser.uid) {
+      showToast('Cannot live-ban your own account.', 'error');
+      return false;
+    }
+    const target = allUsers.find((u) => u.uid === cleanUid);
+    if (target?.isOfficialModerator && !isSuperAdmin) {
+      showToast('Official Moderators are protected from live bans.', 'error');
+      return false;
+    }
+    const cleanReason =
+      clampString(reason, 220) || '24-hour Live/Party streaming ban issued by Official Moderator.';
+    const banUntilIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    try {
+      await updateDoc(doc(db, 'public_profiles', cleanUid), {
+        liveBanUntil: banUntilIso,
+        liveBanReason: cleanReason,
+        updatedAt: serverTimestamp(),
+      });
+      // End any live/party room hosted by this user immediately
+      const targetRooms = dbRooms.filter(
+        (r) =>
+          r.status === 'live' &&
+          (r.hostId === cleanUid || (activeRoomId && r.id === activeRoomId && r.hostId === cleanUid))
+      );
+      for (const r of targetRooms) {
+        realtimeSocket.sendPartyForceClose(r.id);
+        await updateDoc(doc(db, 'rooms', sanitizeId(r.id)), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      await logAdminAction(
+        'mod_live_ban_24h',
+        cleanUid,
+        `24h Live Ban on ${target?.displayName || cleanUid}: ${cleanReason}`
+      );
+      showToast(
+        `${target?.displayName || 'User'} banned from Live & Party for 24 hours.`,
+        'gold'
+      );
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      return false;
+    }
+  };
+
+  const moderatorSuspendUser = async (
+    targetUid: string,
+    reason: string,
+    durationHours = 72
+  ): Promise<boolean> => {
+    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
+      showToast('Moderator permission required.', 'error');
+      return false;
+    }
+    const cleanUid = sanitizeId(targetUid);
+    if (!cleanUid || cleanUid === currentUser.uid) {
+      showToast('Cannot suspend your own account.', 'error');
+      return false;
+    }
+    const target = allUsers.find((u) => u.uid === cleanUid);
+    if (target?.isOfficialModerator && !isSuperAdmin) {
+      showToast('Official Moderators are protected from suspension.', 'error');
+      return false;
+    }
+    const cleanReason =
+      clampString(reason, 220) || 'Account suspended by Official Moderator for policy violation.';
+    const hours = Math.max(1, Math.min(24 * 365, Math.floor(durationHours || 72)));
+    const untilIso = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
+    try {
+      await updateDoc(doc(db, 'public_profiles', cleanUid), {
+        accountStatus: 'suspended',
+        statusReason: cleanReason,
+        suspendedUntil: untilIso.slice(0, 16).replace('T', ' ') + ' UTC',
+        updatedAt: serverTimestamp(),
+      });
+      // Close any active room hosted by the suspended user
+      const hostedRooms = dbRooms.filter((r) => r.status === 'live' && r.hostId === cleanUid);
+      for (const r of hostedRooms) {
+        realtimeSocket.sendPartyForceClose(r.id);
+        await updateDoc(doc(db, 'rooms', sanitizeId(r.id)), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      await logAdminAction(
+        'mod_suspend_user',
+        cleanUid,
+        `Suspended ${target?.displayName || cleanUid} for ${hours}h: ${cleanReason}`
+      );
+      showToast(`${target?.displayName || 'User'} suspended immediately.`, 'gold');
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      return false;
+    }
+  };
+
+  const moderatorClearRoomChat = async (roomId: string): Promise<number> => {
+    if (!isOfficialModerator && !hasAdminPerm('rooms.end')) {
+      showToast('Moderator permission required.', 'error');
+      return 0;
+    }
+    const cleanRoomId = sanitizeId(roomId);
+    try {
+      const snap = await getDocs(
+        query(collection(db, 'rooms', cleanRoomId, 'messages'), limit(200))
+      );
+      if (snap.empty) {
+        showToast('Room comment history is already clear.', 'info');
+        return 0;
+      }
+      const batch = writeBatch(db);
+      snap.docs.forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+      await logAdminAction(
+        'mod_clear_room_chat',
+        cleanRoomId,
+        `Cleared ${snap.docs.length} room comments`
+      );
+      showToast(`Cleared ${snap.docs.length} comments from room.`, 'gold');
+      return snap.docs.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `rooms/${cleanRoomId}/messages`);
+      return 0;
+    }
+  };
+
+  const moderatorDeleteRoomMessage = async (
+    roomId: string,
+    messageId: string
+  ): Promise<boolean> => {
+    if (!isOfficialModerator && !hasAdminPerm('rooms.end')) {
+      showToast('Moderator permission required.', 'error');
+      return false;
+    }
+    const cleanRoomId = sanitizeId(roomId);
+    const cleanMsgId = sanitizeId(messageId);
+    try {
+      await deleteDoc(doc(db, 'rooms', cleanRoomId, 'messages', cleanMsgId));
+      showToast('Comment removed.', 'info');
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `rooms/${cleanRoomId}/messages/${cleanMsgId}`);
+      return false;
     }
   };
 
@@ -2242,13 +2659,49 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [cancelHostRoomAutoClose, showToast]
   );
 
+  const activeOpenRoomIdRef = useRef<string | null>(null);
+  const [activeOpenRoomId, setActiveOpenRoomIdState] = useState<string | null>(null);
+  const [wsClosedPartyIds, setWsClosedPartyIds] = useState<Set<string>>(() => new Set());
+
+  const setActiveOpenRoomId = useCallback((roomId: string | null) => {
+    activeOpenRoomIdRef.current = roomId;
+    setActiveOpenRoomIdState(roomId);
+    if (roomId) {
+      realtimeSocket.clearClosedPartyRoomId(roomId);
+    }
+  }, []);
+
+  // Listen for server-confirmed 5-second empty Party room closures
+  useEffect(() => {
+    return realtimeSocket.subscribeClosedPartyRooms((closedIds) => {
+      setWsClosedPartyIds(closedIds);
+    });
+  }, []);
+
   const scheduleHostRoomAutoClose = useCallback(
-    (roomId: string, delayMs = 4000) => {
+    (roomId: string, delayMs = 5000, options?: { onlyIfEmpty?: boolean }) => {
       cancelHostRoomAutoClose(roomId);
       const timer = window.setTimeout(() => {
         hostAutoCloseTimersRef.current.delete(roomId);
-        void endLiveRoom(roomId, true);
-      }, Math.max(500, Math.min(4800, delayMs)));
+        void (async () => {
+          // Never close while the current user re-entered this room
+          if (activeOpenRoomIdRef.current === roomId) return;
+          if (options?.onlyIfEmpty) {
+            try {
+              const viewersSnap = await getDocs(
+                query(collection(db, 'rooms', roomId, 'viewers'), limit(2))
+              );
+              if (!viewersSnap.empty) {
+                return; // Other occupants are still inside — keep Party room alive!
+              }
+            } catch {
+              // On transient network error, avoid falsely closing an active Party room
+              return;
+            }
+          }
+          await endLiveRoom(roomId, true);
+        })();
+      }, Math.max(500, Math.min(6000, delayMs)));
       hostAutoCloseTimersRef.current.set(roomId, timer);
     },
     [cancelHostRoomAutoClose, endLiveRoom]
@@ -2280,42 +2733,49 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return parseTs(room.updatedAt) || parseTs(room.createdAt) || 0;
   };
 
-  // Any Party room whose Host stopped sending 20s heartbeats for > 65s is stuck/abandoned
-  const STUCK_PARTY_THRESHOLD_MS = 65_000;
-  const isPartyRoomStuck = (room: LiveRoom, nowMs: number): boolean => {
+  // Fallback zombie threshold (10 minutes with zero heartbeat from ANY occupant) — never kills active Party rooms!
+  const STUCK_PARTY_THRESHOLD_MS = 10 * 60 * 1000;
+  const isPartyRoomStuck = useCallback((room: LiveRoom, nowMs: number): boolean => {
     if (room.type !== 'party' || room.status !== 'live') return false;
+    if (activeOpenRoomIdRef.current === room.id) return false;
+    if (wsClosedPartyIds.has(room.id)) return true;
     const lastMs = getRoomLastActivityMs(room);
     if (lastMs <= 0) return false; // Pending optimistic serverTimestamp write
     return nowMs - lastMs > STUCK_PARTY_THRESHOLD_MS;
-  };
+  }, [wsClosedPartyIds]);
 
   const hasLivePartyRooms = useMemo(
     () => dbRooms.some((r) => r.type === 'party' && r.status === 'live'),
     [dbRooms]
   );
 
-  // Periodically advance local clock (zero DB reads) while live party rooms exist so newly abandoned cards auto-clear
+  // Periodically advance local clock (zero DB reads) for zombie safety sweep
   useEffect(() => {
     if (!hasLivePartyRooms) return;
     const interval = window.setInterval(() => {
       setStaleRoomClockMs(Date.now());
-    }, 15_000);
+    }, 30_000);
     return () => window.clearInterval(interval);
   }, [hasLivePartyRooms]);
 
-  // Filter out all stuck/abandoned Party room cards immediately from all UI screens
+  // Filter out server-confirmed empty closed Party rooms and 10m+ zombie cards (NEVER filter active open room)
   const activeLiveRooms = useMemo(
-    () => dbRooms.filter((r) => !isPartyRoomStuck(r, staleRoomClockMs)),
-    [dbRooms, staleRoomClockMs]
+    () =>
+      dbRooms.filter((r) => {
+        if (activeOpenRoomId && r.id === activeOpenRoomId) return true;
+        return !isPartyRoomStuck(r, staleRoomClockMs);
+      }),
+    [dbRooms, staleRoomClockMs, activeOpenRoomId, isPartyRoomStuck]
   );
 
-  // Permanently end any stuck Party rooms in Firestore when Host or Super Admin is signed in
+  // Persist status='ended' in Firestore when Host or Super Admin observes a confirmed empty or 10m+ zombie Party room
   useEffect(() => {
     if (!firebaseUser || !currentUser.uid) return;
     const nowMs = Date.now();
     const stuckRooms = dbRooms.filter(
       (r) =>
         isPartyRoomStuck(r, nowMs) &&
+        activeOpenRoomIdRef.current !== r.id &&
         (isSuperAdmin || r.hostId === currentUser.uid) &&
         !autoEndedStuckRoomsRef.current.has(r.id)
     );
@@ -2323,11 +2783,28 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     stuckRooms.forEach((r) => {
       autoEndedStuckRoomsRef.current.add(r.id);
-      void endLiveRoom(r.id, true);
+      void (async () => {
+        // Double-check Firestore viewers subcollection before permanently closing
+        if (!wsClosedPartyIds.has(r.id)) {
+          try {
+            const vSnap = await getDocs(
+              query(collection(db, 'rooms', r.id, 'viewers'), limit(2))
+            );
+            if (!vSnap.empty) {
+              autoEndedStuckRoomsRef.current.delete(r.id);
+              return;
+            }
+          } catch {
+            autoEndedStuckRoomsRef.current.delete(r.id);
+            return;
+          }
+        }
+        await endLiveRoom(r.id, true);
+      })();
     });
-  }, [firebaseUser, currentUser.uid, isSuperAdmin, dbRooms, staleRoomClockMs]);
+  }, [firebaseUser, currentUser.uid, isSuperAdmin, dbRooms, staleRoomClockMs, wsClosedPartyIds, isPartyRoomStuck, endLiveRoom]);
 
-  // One-time full sweep when Super Admin opens the app to clear any stuck Party cards in Firestore (up to 100)
+  // One-time full sweep when Super Admin opens the app to clear any genuinely abandoned 10m+ Party cards
   useEffect(() => {
     if (!firebaseUser || !isSuperAdmin || adminStuckSweepDoneRef.current) return;
     adminStuckSweepDoneRef.current = true;
@@ -2354,7 +2831,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // Non-fatal
       }
     })();
-  }, [firebaseUser, isSuperAdmin]);
+  }, [firebaseUser, isSuperAdmin, isPartyRoomStuck]);
 
   const clearStuckPartyRooms = async (forceAll = false): Promise<number> => {
     if (!firebaseUser || !currentUser.uid) return 0;
@@ -2407,6 +2884,21 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     localCoverPreviewUrl?: string;
   }): Promise<LiveRoom> => {
     if (!isSuperAdmin) {
+      // Enforce 24-hour Live / Party Ban
+      if (currentUser.liveBanUntil) {
+        const banEndsMs = Date.parse(currentUser.liveBanUntil);
+        if (!Number.isNaN(banEndsMs) && banEndsMs > Date.now()) {
+          const remainingMs = banEndsMs - Date.now();
+          const hrs = Math.floor(remainingMs / (60 * 60 * 1000));
+          const mins = Math.max(1, Math.ceil((remainingMs % (60 * 60 * 1000)) / (60 * 1000)));
+          const timeStr = hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+          showToast(
+            `Live banned for ${timeStr}. Reason: ${currentUser.liveBanReason || 'Policy violation'}`,
+            'error'
+          );
+          throw new Error('Live streaming temporarily banned');
+        }
+      }
       if (params.type === 'party' && !appSettings.allowPartyRooms) {
         showToast('Party rooms are temporarily paused by Administration.', 'error');
         throw new Error('Party rooms paused');
@@ -2421,18 +2913,21 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const resolvedCapacity: 8 | 16 =
       requestedCapacity === 16 && currentUser.level >= 15 ? 16 : 8;
 
+    const safeHostName = clampString(currentUser.displayName, 60) || 'Angel Host';
     const compactMyAvatar = toCompactAvatarUrl(currentUser.avatarUrl);
     const hostSeat: RoomSeat = {
       seatIndex: 0,
       uid: currentUser.uid,
-      displayName: currentUser.displayName,
+      displayName: safeHostName,
       avatarUrl: compactMyAvatar,
-      vipLevel: currentUser.vipLevel,
+      vipLevel: Math.max(0, Math.min(12, Math.floor(currentUser.vipLevel || 0))),
       isMuted: false,
       giftsReceived: 0,
     };
 
-    const nextTitle = clampString(params.title, 100) || `${currentUser.displayName}'s Stage`;
+    const rawTitle = clampString(params.title, 100);
+    const nextTitle =
+      rawTitle.length >= 2 ? rawTitle : clampString(`${safeHostName}'s Stage`, 100) || 'Angel Stage';
     const nextCover = clampString(
       toCompactAvatarUrl(params.coverUrl) || compactMyAvatar || ASSETS.coverRoyalPalace,
       500
@@ -2470,6 +2965,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     if (existingMyRooms.length > 0) {
       const [primaryRoom, ...duplicates] = existingMyRooms;
       cancelHostRoomAutoClose(primaryRoom.id);
+      autoEndedStuckRoomsRef.current.delete(primaryRoom.id);
+      realtimeSocket.clearClosedPartyRoomId(primaryRoom.id);
 
       // Immediately close any duplicate leftover rooms from earlier sessions in background
       duplicates.forEach((dup) => {
@@ -2545,16 +3042,18 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         title: nextTitle,
         type: params.type,
         hostId: currentUser.uid,
-        hostName: currentUser.displayName,
+        hostName: safeHostName,
         hostAvatar: compactMyAvatar,
-        hostLevel: Math.max(0, Math.min(MAX_ANGEL_LEVEL, currentUser.level || 0)),
+        hostLevel: Math.max(0, Math.min(MAX_ANGEL_LEVEL, Math.floor(currentUser.level || 0))),
         coverUrl: nextCover,
-        agencyName: currentUser.agencyName || '',
+        agencyName: clampString(currentUser.agencyName || '', 80),
         status: 'live',
         viewerCount: 1,
-        pkChallengerId: params.type === 'pk' ? params.challenger?.uid || '' : '',
+        pkChallengerId: params.type === 'pk' ? clampString(params.challenger?.uid || '', 128) : '',
         pkChallengerName:
-          params.type === 'pk' ? params.challenger?.displayName || 'Open Challenger' : '',
+          params.type === 'pk'
+            ? clampString(params.challenger?.displayName || 'Open Challenger', 60)
+            : '',
         pkChallengerAvatar:
           params.type === 'pk' ? toCompactAvatarUrl(params.challenger?.avatarUrl) : '',
         pkHostScore: 0,
@@ -2582,11 +3081,11 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         handleFirestoreError(error, OperationType.CREATE, `rooms/${id}`);
       });
 
-      // Wait briefly (max 450ms) so fast connections finish before subcollections attach,
-      // while slow connections NEVER hang the modal on "Opening Room..."
+      // Wait up to 1500ms so the parent rooms/{id} doc commits on Firestore before subcollection listeners attach,
+      // while still never hanging on slow mobile networks (subcollection listeners also retry cleanly).
       await Promise.race([
         persistPromise,
-        new Promise<void>((resolve) => window.setTimeout(resolve, 450)),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
       ]);
 
       cleanupExtraServerDuplicates(id);
@@ -3596,6 +4095,17 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         giftEarnings: dbGiftEarnings,
         withdrawals: dbWithdrawals,
         isSuperAdmin,
+        myStaffRole,
+        isDelegatedAdmin,
+        hasAdminAccess,
+        adminPermissions,
+        isOfficialModerator,
+        hasAdminPerm,
+        moderatorIssueWarning,
+        moderatorLiveBan24h,
+        moderatorSuspendUser,
+        moderatorClearRoomChat,
+        moderatorDeleteRoomMessage,
         deviceId,
         isDeviceBanned,
         deviceBanReason,
@@ -3608,6 +4118,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         logAdminAction,
         connectionError,
         retryConnection,
+        refreshAppData,
         toast,
         showToast,
         loginWithGoogle,
@@ -3649,6 +4160,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         endLiveRoom,
         scheduleHostRoomAutoClose,
         cancelHostRoomAutoClose,
+        setActiveOpenRoomId,
         clearStuckPartyRooms,
         sendGiftInRoom,
         togglePartySeat,

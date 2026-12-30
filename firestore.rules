@@ -24,6 +24,33 @@ service cloud.firestore {
         );
     }
 
+    function hasStaffRecord() {
+      return isSignedIn() && exists(/databases/$(database)/documents/staff_roles/$(request.auth.uid));
+    }
+
+    function myStaffData() {
+      return get(/databases/$(database)/documents/staff_roles/$(request.auth.uid)).data;
+    }
+
+    function isDelegatedAdmin() {
+      return hasStaffRecord()
+        && (myStaffData().role == 'admin' || myStaffData().role == 'admin_moderator');
+    }
+
+    function isAnyAdmin() {
+      return isSuperAdmin() || isDelegatedAdmin();
+    }
+
+    function hasAdminPerm(perm) {
+      return isSuperAdmin()
+        || (isDelegatedAdmin() && myStaffData().permissions.hasAny([perm]));
+    }
+
+    function isOfficialModerator() {
+      return isSuperAdmin()
+        || (hasStaffRecord() && (myStaffData().role == 'moderator' || myStaffData().role == 'admin_moderator'));
+    }
+
     function isOwner(uid) {
       return isSignedIn() && request.auth.uid == uid;
     }
@@ -74,6 +101,8 @@ service cloud.firestore {
           'charmPoints', 'followingIds', 'blockedIds',
           'accountStatus', 'statusReason', 'suspendedUntil', 'deletionScheduledFor',
           'walletFrozen', 'kycStatus', 'deviceId',
+          'isOfficialModerator', 'liveBanUntil', 'liveBanReason',
+          'warningsCount', 'lastWarningReason', 'lastWarningAt',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -120,6 +149,35 @@ service cloud.firestore {
         && (!('walletFrozen' in data) || data.walletFrozen is bool)
         && (!('kycStatus' in data) || (data.kycStatus == 'unverified' || data.kycStatus == 'pending' || data.kycStatus == 'verified' || data.kycStatus == 'rejected'))
         && (!('deviceId' in data) || isShortString(data.deviceId, 64))
+        && (!('isOfficialModerator' in data) || data.isOfficialModerator is bool)
+        && (!('liveBanUntil' in data) || isShortString(data.liveBanUntil, 40))
+        && (!('liveBanReason' in data) || isShortString(data.liveBanReason, 220))
+        && (!('warningsCount' in data) || (data.warningsCount is number && data.warningsCount >= 0 && data.warningsCount <= 999))
+        && (!('lastWarningReason' in data) || isShortString(data.lastWarningReason, 220))
+        && (!('lastWarningAt' in data) || isShortString(data.lastWarningAt, 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffRole(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'angelId', 'email', 'role', 'permissions',
+          'assignedBy', 'assignedByEmail', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'angelId', 'email', 'avatarUrl', 'role', 'permissions',
+          'assignedBy', 'assignedByEmail', 'note', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && isNonEmptyString(data.displayName, 1, 60)
+        && isShortString(data.angelId, 40)
+        && isShortString(data.email, 160)
+        && (!('avatarUrl' in data) || isShortString(data.avatarUrl, 500))
+        && (data.role == 'admin' || data.role == 'moderator' || data.role == 'admin_moderator')
+        && isBoundedStringList(data.permissions, 40)
+        && isShortString(data.assignedBy, 128)
+        && isShortString(data.assignedByEmail, 160)
+        && (!('note' in data) || isShortString(data.note, 160))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -139,7 +197,7 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
-        && (data.uid == request.auth.uid || isSuperAdmin())
+        && (data.uid == request.auth.uid || isAnyAdmin())
         && isShortString(data.email, 160)
         && (!('phoneNumber' in data) || isShortString(data.phoneNumber, 24))
         && data.coins is number && data.coins >= 0 && data.coins <= 10000000000
@@ -490,7 +548,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'roomId', 'senderId', 'senderName', 'senderVip',
-          'senderSuperVip', 'senderLevel', 'senderAvatar', 'senderBlueTick',
+          'senderSuperVip', 'senderLevel', 'senderAvatar', 'senderBlueTick', 'senderIsModerator',
           'entryType', 'edited',
           'text', 'giftId', 'giftName', 'createdAt'
         ])
@@ -504,6 +562,7 @@ service cloud.firestore {
         && (!('senderLevel' in data) || (data.senderLevel is number && data.senderLevel >= 0 && data.senderLevel <= 50))
         && (!('senderAvatar' in data) || isShortString(data.senderAvatar, 500))
         && (!('senderBlueTick' in data) || data.senderBlueTick is bool)
+        && (!('senderIsModerator' in data) || data.senderIsModerator is bool)
         && (!('entryType' in data) || (data.entryType == '' || data.entryType == 'normal' || data.entryType == 'vip' || data.entryType == 'svip' || data.entryType == 'left'))
         && (!('edited' in data) || data.edited is bool)
         && isNonEmptyString(data.text, 1, 300)
@@ -735,13 +794,50 @@ service cloud.firestore {
     // Collection Rules
     // ---------------------------------------------------------
 
+    // Delegated Sub-Admin & Official Moderator Staff Roles
+    match /staff_roles/{staffUid} {
+      allow get: if isSignedIn() && isValidId(staffUid) && (isOwner(staffUid) || isAnyAdmin());
+      allow list: if isSignedIn() && isAnyAdmin();
+      allow create: if isSignedIn() && isValidId(staffUid)
+        && isValidStaffRole(incoming())
+        && incoming().uid == staffUid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin()
+          || (hasAdminPerm('moderators.assign') && incoming().role == 'moderator' && incoming().permissions.size() == 0)
+        );
+      allow update: if isSignedIn() && isValidId(staffUid)
+        && isValidStaffRole(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'angelId', 'email', 'avatarUrl', 'role', 'permissions',
+          'assignedBy', 'assignedByEmail', 'note', 'updatedAt'
+        ])
+        && (
+          isSuperAdmin()
+          || (hasAdminPerm('moderators.assign')
+            && existing().role == 'moderator'
+            && incoming().role == 'moderator'
+            && incoming().permissions.size() == 0)
+        );
+      allow delete: if isSignedIn() && isValidId(staffUid)
+        && (
+          isSuperAdmin()
+          || (hasAdminPerm('moderators.assign') && existing().role == 'moderator')
+        );
+    }
+
     // Public social profiles (Zero PII)
     match /public_profiles/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isSuperAdmin() || existing().visibility == 'public');
-      allow list: if isSignedIn() && (isSuperAdmin() || existing().visibility == 'public');
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAnyAdmin() || isOfficialModerator() || existing().visibility == 'public');
+      allow list: if isSignedIn() && (isAnyAdmin() || isOfficialModerator() || existing().visibility == 'public');
       allow create: if isSignedIn() && isValidId(userId) && isOwner(userId)
         && incoming().uid == userId
         && isValidPublicProfile(incoming())
+        && (!('isOfficialModerator' in incoming()) || incoming().isOfficialModerator == false)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(userId)
@@ -798,7 +894,34 @@ service cloud.firestore {
               'displayName', 'username', 'angelId', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
               'level', 'xp', 'vipLevel', 'superVipLevel', 'blueTick', 'blueTickRevoked', 'badges', 'agencyId', 'agencyName',
               'charmPoints', 'accountStatus', 'statusReason', 'suspendedUntil', 'deletionScheduledFor',
-              'walletFrozen', 'kycStatus', 'deviceId', 'updatedAt'
+              'walletFrozen', 'kycStatus', 'deviceId',
+              'isOfficialModerator', 'liveBanUntil', 'liveBanReason',
+              'warningsCount', 'lastWarningReason', 'lastWarningAt',
+              'updatedAt'
+            ]))
+          ||
+          ((hasAdminPerm('users.edit') || hasAdminPerm('users.wallet') || hasAdminPerm('users.ban') || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset') || hasAdminPerm('kyc.review'))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'username', 'angelId', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
+              'level', 'xp', 'vipLevel', 'superVipLevel', 'blueTick', 'blueTickRevoked', 'badges', 'agencyId', 'agencyName',
+              'charmPoints', 'accountStatus', 'statusReason', 'suspendedUntil', 'deletionScheduledFor',
+              'walletFrozen', 'kycStatus', 'deviceId',
+              'liveBanUntil', 'liveBanReason', 'warningsCount', 'lastWarningReason', 'lastWarningAt',
+              'updatedAt'
+            ]))
+          ||
+          (hasAdminPerm('moderators.assign')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'isOfficialModerator', 'liveBanUntil', 'liveBanReason',
+              'warningsCount', 'lastWarningReason', 'lastWarningAt', 'updatedAt'
+            ]))
+          ||
+          (isOfficialModerator()
+            && (!('isOfficialModerator' in existing()) || existing().isOfficialModerator != true)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountStatus', 'statusReason', 'suspendedUntil',
+              'liveBanUntil', 'liveBanReason', 'warningsCount', 'lastWarningReason', 'lastWarningAt',
+              'updatedAt'
             ]))
         );
       allow delete: if false;
@@ -852,10 +975,27 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(requestId);
     }
 
-    // Private owner-only user records (Email, Wallet, Owned Store Inventory) — Super Admin has full management
+    // Private owner-only user records (Email, Wallet, Owned Store Inventory) — Super Admin & Delegated Admins
     match /users/{userId} {
-      allow get: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId);
-      allow list: if isSuperAdmin();
+      allow get: if isValidId(userId) && (
+        isOwner(userId)
+        || hasAdminPerm('users.view')
+        || hasAdminPerm('users.edit')
+        || hasAdminPerm('users.wallet')
+        || hasAdminPerm('users.ban')
+        || hasAdminPerm('levels.reset')
+        || hasAdminPerm('withdrawals.process')
+        || hasAdminPerm('moderators.view')
+        || hasAdminPerm('moderators.assign')
+      );
+      allow list: if hasAdminPerm('users.view')
+        || hasAdminPerm('users.edit')
+        || hasAdminPerm('users.wallet')
+        || hasAdminPerm('users.ban')
+        || hasAdminPerm('levels.reset')
+        || hasAdminPerm('withdrawals.process')
+        || hasAdminPerm('moderators.view')
+        || hasAdminPerm('moderators.assign');
       allow create: if isSignedIn() && isValidId(userId) && isOwner(userId)
         && isValidPrivateUser(incoming())
         && incoming().createdAt == request.time
@@ -875,7 +1015,7 @@ service cloud.firestore {
               'recoveryCodeHash', 'recoveryCodeExpiresAt', 'updatedAt'
             ]))
           ||
-          (isSuperAdmin()
+          ((hasAdminPerm('users.edit') || hasAdminPerm('users.wallet') || hasAdminPerm('users.ban') || hasAdminPerm('levels.reset') || hasAdminPerm('withdrawals.process'))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'email', 'phoneNumber', 'coins', 'diamonds', 'walletFrozen', 'deviceId',
               'deletionStatus', 'deletionRequestedAt', 'deletionScheduledFor', 'updatedAt'
@@ -883,15 +1023,15 @@ service cloud.firestore {
         );
       allow delete: if false;
 
-      // Owner-only private withdrawal requests (EasyPaisa, JazzCash, Bank) — Super Admin can approve/reject
+      // Owner-only private withdrawal requests (EasyPaisa, JazzCash, Bank)
       match /withdrawals/{withdrawalId} {
-        allow get, list: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId);
+        allow get, list: if (isOwner(userId) || hasAdminPerm('withdrawals.view') || hasAdminPerm('withdrawals.process')) && isValidId(userId);
         allow create: if isOwner(userId) && isValidId(userId) && isValidId(withdrawalId)
           && isValidWithdrawalRequest(incoming(), userId)
           && incoming().id == withdrawalId
           && incoming().status == 'pending'
           && incoming().createdAt == request.time;
-        allow update: if isSuperAdmin() && isValidId(userId) && isValidId(withdrawalId)
+        allow update: if hasAdminPerm('withdrawals.process') && isValidId(userId) && isValidId(withdrawalId)
           && isValidWithdrawalRequest(incoming(), userId)
           && incoming().id == existing().id
           && incoming().uid == existing().uid
@@ -901,32 +1041,32 @@ service cloud.firestore {
       }
     }
 
-    // Global Withdrawal Requests Queue (Owner creates & views own, Super Admin manages all)
+    // Global Withdrawal Requests Queue
     match /withdrawal_requests/{withdrawalId} {
       allow get: if isSignedIn() && isValidId(withdrawalId)
-        && (existing().uid == request.auth.uid || isSuperAdmin());
+        && (existing().uid == request.auth.uid || hasAdminPerm('withdrawals.view') || hasAdminPerm('withdrawals.process'));
       allow list: if isSignedIn()
-        && (existing().uid == request.auth.uid || isSuperAdmin());
+        && (existing().uid == request.auth.uid || hasAdminPerm('withdrawals.view') || hasAdminPerm('withdrawals.process'));
       allow create: if isSignedIn() && isValidId(withdrawalId)
         && isValidWithdrawalRequest(incoming(), request.auth.uid)
         && incoming().id == withdrawalId
         && incoming().status == 'pending'
         && incoming().createdAt == request.time;
-      allow update: if isSuperAdmin() && isValidId(withdrawalId)
+      allow update: if hasAdminPerm('withdrawals.process') && isValidId(withdrawalId)
         && isValidWithdrawalRequest(incoming(), existing().uid)
         && incoming().id == existing().id
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'updatedAt']);
-      allow delete: if isSuperAdmin() && isValidId(withdrawalId);
+      allow delete: if hasAdminPerm('withdrawals.process') && isValidId(withdrawalId);
     }
 
     // KYC Identity Verification Requests
     match /kyc_requests/{kycId} {
       allow get: if isSignedIn() && isValidId(kycId)
-        && (existing().uid == request.auth.uid || isSuperAdmin());
+        && (existing().uid == request.auth.uid || hasAdminPerm('kyc.view') || hasAdminPerm('kyc.review'));
       allow list: if isSignedIn()
-        && (existing().uid == request.auth.uid || isSuperAdmin());
+        && (existing().uid == request.auth.uid || hasAdminPerm('kyc.view') || hasAdminPerm('kyc.review'));
       allow create: if isSignedIn() && isValidId(kycId)
         && isValidKycRequest(incoming())
         && incoming().id == kycId
@@ -934,97 +1074,98 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isSuperAdmin() && isValidId(kycId)
+      allow update: if hasAdminPerm('kyc.review') && isValidId(kycId)
         && isValidKycRequest(incoming())
         && incoming().id == existing().id
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rejectionReason', 'reviewedBy', 'updatedAt']);
-      allow delete: if isSuperAdmin() && isValidId(kycId);
+      allow delete: if hasAdminPerm('kyc.review') && isValidId(kycId);
     }
 
-    // Banned Devices Registry (Signed-in client checks own deviceId via get; Super Admin manages full list)
+    // Banned Devices Registry
     match /banned_devices/{deviceId} {
       allow get: if isSignedIn() && isValidId(deviceId);
-      allow list: if isSuperAdmin();
-      allow create: if isSuperAdmin() && isValidId(deviceId)
+      allow list: if hasAdminPerm('devices.view') || hasAdminPerm('devices.manage') || hasAdminPerm('users.ban');
+      allow create: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId)
         && isValidBannedDevice(incoming())
         && incoming().id == deviceId
         && incoming().createdAt == request.time;
-      allow update: if isSuperAdmin() && isValidId(deviceId)
+      allow update: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId)
         && isValidBannedDevice(incoming())
         && incoming().id == existing().id;
-      allow delete: if isSuperAdmin() && isValidId(deviceId);
+      allow delete: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId);
     }
 
-    // Super Admin Store & Gifts Catalog Overrides
+    // Super Admin & Delegated Store & Gifts Catalog Overrides
     match /admin_store_items/{itemId} {
       allow get, list: if isSignedIn();
-      allow create, update: if isSuperAdmin() && isValidId(itemId)
+      allow create, update: if hasAdminPerm('store.manage') && isValidId(itemId)
         && isValidAdminStoreItem(incoming())
         && incoming().id == itemId
         && incoming().updatedAt == request.time;
-      allow delete: if isSuperAdmin() && isValidId(itemId);
+      allow delete: if hasAdminPerm('store.manage') && isValidId(itemId);
     }
 
-    // Persistent Cloud Gift Animation Media (Chunked in Firestore so EVERY device/account sees animations)
+    // Persistent Cloud Gift Animation Media
     match /gift_media/{mediaId} {
       allow get: if isSignedIn() && isValidId(mediaId);
-      allow list: if isSuperAdmin();
-      allow create: if isSuperAdmin() && isValidId(mediaId)
+      allow list: if hasAdminPerm('store.view') || hasAdminPerm('store.manage');
+      allow create: if hasAdminPerm('store.manage') && isValidId(mediaId)
         && isValidGiftMedia(incoming())
         && incoming().id == mediaId
         && incoming().createdAt == request.time;
       allow update: if false;
-      allow delete: if isSuperAdmin() && isValidId(mediaId);
+      allow delete: if hasAdminPerm('store.manage') && isValidId(mediaId);
 
       match /chunks/{chunkId} {
         allow get: if isSignedIn() && isValidId(mediaId) && isValidId(chunkId)
           && exists(/databases/$(database)/documents/gift_media/$(mediaId));
         allow list: if isSignedIn() && isValidId(mediaId)
           && exists(/databases/$(database)/documents/gift_media/$(mediaId));
-        allow create: if isSuperAdmin() && isValidId(mediaId) && isValidId(chunkId)
+        allow create: if hasAdminPerm('store.manage') && isValidId(mediaId) && isValidId(chunkId)
           && isValidGiftMediaChunk(incoming(), mediaId)
           && incoming().id == chunkId;
         allow update: if false;
-        allow delete: if isSuperAdmin() && isValidId(mediaId) && isValidId(chunkId);
+        allow delete: if hasAdminPerm('store.manage') && isValidId(mediaId) && isValidId(chunkId);
       }
     }
 
     // Global Moderation Reports Queue
     match /moderation_reports/{reportId} {
       allow get: if isSignedIn() && isValidId(reportId)
-        && (existing().reporterId == request.auth.uid || isSuperAdmin());
-      allow list: if isSuperAdmin();
+        && (existing().reporterId == request.auth.uid || hasAdminPerm('moderation.reports'));
+      allow list: if hasAdminPerm('moderation.reports');
       allow create: if isSignedIn() && isValidId(reportId)
         && isValidModerationReport(incoming())
         && incoming().id == reportId
         && incoming().reporterId == request.auth.uid
         && incoming().status == 'open'
         && incoming().createdAt == request.time;
-      allow update: if isSuperAdmin() && isValidId(reportId)
+      allow update: if hasAdminPerm('moderation.reports') && isValidId(reportId)
         && isValidModerationReport(incoming())
         && incoming().id == existing().id
         && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
-      allow delete: if isSuperAdmin() && isValidId(reportId);
+      allow delete: if hasAdminPerm('moderation.reports') && isValidId(reportId);
     }
 
     // Global App Settings (Single doc: /app_settings/global)
     match /app_settings/{settingId} {
       allow get: if isSignedIn() && settingId == 'global';
-      allow list: if isSuperAdmin();
-      allow create, update: if isSuperAdmin() && settingId == 'global'
+      allow list: if isAnyAdmin();
+      allow create, update: if (hasAdminPerm('settings.general') || hasAdminPerm('settings.economy') || hasAdminPerm('rtc.live') || hasAdminPerm('rtc.party'))
+        && settingId == 'global'
         && isValidAppSettings(incoming())
         && incoming().updatedAt == request.time;
       allow delete: if false;
     }
 
-    // Super Admin Audit Logs (Strict Super Admin Only)
+    // Admin & Official Moderator Audit Logs
     match /admin_audit_logs/{logId} {
-      allow get: if isSuperAdmin() && isValidId(logId);
-      allow list: if isSuperAdmin();
-      allow create: if isSuperAdmin() && isValidId(logId)
+      allow get: if isAnyAdmin() && isValidId(logId);
+      allow list: if isAnyAdmin();
+      allow create: if (isAnyAdmin() || isOfficialModerator()) && isValidId(logId)
         && isValidAdminAuditLog(incoming())
         && incoming().id == logId
         && incoming().createdAt == request.time;
@@ -1034,9 +1175,9 @@ service cloud.firestore {
     // Gift Earnings Ledger (60% Host Diamond Share / 40% App Cut)
     match /gift_earnings/{earningId} {
       allow get: if isSignedIn() && isValidId(earningId)
-        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin());
+        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.reset'));
       allow list: if isSignedIn()
-        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin());
+        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.reset'));
       allow create: if isSignedIn() && isValidId(earningId)
         && isValidGiftEarning(incoming())
         && incoming().id == earningId
@@ -1048,17 +1189,17 @@ service cloud.firestore {
         && existing().claimed == false
         && incoming().claimed == true
         && incoming().diff(existing()).affectedKeys().hasOnly(['claimed']);
-      allow delete: if isSignedIn() && isValidId(earningId) && isSuperAdmin();
+      allow delete: if isSignedIn() && isValidId(earningId) && (isSuperAdmin() || hasAdminPerm('levels.reset'));
     }
 
     // Official Talent Agencies
     match /agencies/{agencyId} {
-      allow get: if isSignedIn() && isValidId(agencyId) && (existing().visibility == 'public' || isSuperAdmin());
-      allow list: if isSignedIn() && (existing().visibility == 'public' || isSuperAdmin());
+      allow get: if isSignedIn() && isValidId(agencyId) && (existing().visibility == 'public' || isAnyAdmin());
+      allow list: if isSignedIn() && (existing().visibility == 'public' || isAnyAdmin());
       allow create: if isSignedIn() && isValidId(agencyId)
         && isValidAgency(incoming())
         && incoming().id == agencyId
-        && (incoming().ownerId == request.auth.uid || isSuperAdmin())
+        && (incoming().ownerId == request.auth.uid || hasAdminPerm('agencies.manage'))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(agencyId)
@@ -1067,17 +1208,17 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (existing().ownerId == request.auth.uid || isSuperAdmin())
+        && (existing().ownerId == request.auth.uid || hasAdminPerm('agencies.manage') || hasAdminPerm('levels.reset'))
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'name', 'tagline', 'bannerUrl', 'membersCount', 'monthlyCharm', 'updatedAt'
         ]);
-      allow delete: if isSuperAdmin() && isValidId(agencyId);
+      allow delete: if hasAdminPerm('agencies.manage') && isValidId(agencyId);
     }
 
     // Live Solo, 1v1 PK, and Party Rooms
     match /rooms/{roomId} {
-      allow get: if isSignedIn() && isValidId(roomId) && (existing().status == 'live' || existing().status == 'ended' || isSuperAdmin());
-      allow list: if isSignedIn() && (existing().status == 'live' || isSuperAdmin());
+      allow get: if isSignedIn() && isValidId(roomId) && (existing().status == 'live' || existing().status == 'ended' || isAnyAdmin() || isOfficialModerator());
+      allow list: if isSignedIn() && (existing().status == 'live' || isAnyAdmin() || isOfficialModerator());
       allow create: if isSignedIn() && isValidId(roomId)
         && isValidLiveRoom(incoming())
         && incoming().id == roomId
@@ -1096,11 +1237,11 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          ((existing().hostId == request.auth.uid || isSuperAdmin())
+          ((existing().hostId == request.auth.uid || isOfficialModerator() || hasAdminPerm('rooms.end'))
             && incoming().status == 'ended'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           ||
-          ((existing().hostId == request.auth.uid || isSuperAdmin())
+          ((existing().hostId == request.auth.uid || hasAdminPerm('rooms.end'))
             && incoming().status == 'live'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'seats', 'seatCapacity', 'vipSeatAssigneeUid', 'vipSeatAssigneeName', 'seatInvites',
@@ -1116,7 +1257,7 @@ service cloud.firestore {
             && incoming().status == 'live'
             && incoming().diff(existing()).affectedKeys().hasOnly(['seats', 'contributors', 'seatInvites', 'updatedAt']))
         );
-      allow delete: if isSuperAdmin() && isValidId(roomId);
+      allow delete: if hasAdminPerm('rooms.end') && isValidId(roomId);
 
       match /messages/{messageId} {
         allow get: if isSignedIn() && isValidId(roomId) && isValidId(messageId)
@@ -1128,7 +1269,8 @@ service cloud.firestore {
                 get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'live'
                 || get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'ended'
               ))
-            || isSuperAdmin()
+            || isAnyAdmin()
+            || isOfficialModerator()
           );
         allow create: if isSignedIn() && isValidId(roomId) && isValidId(messageId)
           && isValidRoomMessage(incoming(), roomId)
@@ -1154,7 +1296,8 @@ service cloud.firestore {
             existing().senderId == request.auth.uid
             || (exists(/databases/$(database)/documents/rooms/$(roomId))
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
-            || isSuperAdmin()
+            || isOfficialModerator()
+            || hasAdminPerm('rooms.end')
           );
       }
 
@@ -1168,7 +1311,8 @@ service cloud.firestore {
                 get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'live'
                 || get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'ended'
               ))
-            || isSuperAdmin()
+            || isAnyAdmin()
+            || isOfficialModerator()
           );
         allow create: if isSignedIn() && isValidId(roomId) && isValidId(viewerId)
           && viewerId == request.auth.uid
@@ -1191,7 +1335,8 @@ service cloud.firestore {
             existing().uid == request.auth.uid
             || (exists(/databases/$(database)/documents/rooms/$(roomId))
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
-            || isSuperAdmin()
+            || isOfficialModerator()
+            || hasAdminPerm('rooms.end')
           );
       }
 
@@ -1205,7 +1350,8 @@ service cloud.firestore {
                 get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'live'
                 || get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'ended'
               ))
-            || isSuperAdmin()
+            || isAnyAdmin()
+            || isOfficialModerator()
           );
         allow create: if isSignedIn() && isValidId(roomId) && isValidId(trackId)
           && trackId == request.auth.uid
@@ -1223,7 +1369,8 @@ service cloud.firestore {
             existing().uid == request.auth.uid
             || (exists(/databases/$(database)/documents/rooms/$(roomId))
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
-            || isSuperAdmin()
+            || isOfficialModerator()
+            || hasAdminPerm('rooms.end')
           );
       }
 
@@ -1237,7 +1384,8 @@ service cloud.firestore {
                 get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'live'
                 || get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'ended'
               ))
-            || isSuperAdmin()
+            || isAnyAdmin()
+            || isOfficialModerator()
           );
         allow create: if isSignedIn() && isValidId(roomId) && isValidId(peerId)
           && peerId == request.auth.uid
@@ -1255,7 +1403,8 @@ service cloud.firestore {
             existing().uid == request.auth.uid
             || (exists(/databases/$(database)/documents/rooms/$(roomId))
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
-            || isSuperAdmin()
+            || isOfficialModerator()
+            || hasAdminPerm('rooms.end')
           );
       }
 
@@ -1278,9 +1427,9 @@ service cloud.firestore {
     // Reels vertical video feed
     match /reels/{reelId} {
       allow get: if isSignedIn() && isValidId(reelId)
-        && (existing().visibility == 'public' || existing().authorId == request.auth.uid || isSuperAdmin());
+        && (existing().visibility == 'public' || existing().authorId == request.auth.uid || hasAdminPerm('moderation.reels') || hasAdminPerm('moderation.reports'));
       allow list: if isSignedIn()
-        && (existing().visibility == 'public' || existing().authorId == request.auth.uid || isSuperAdmin());
+        && (existing().visibility == 'public' || existing().authorId == request.auth.uid || hasAdminPerm('moderation.reels') || hasAdminPerm('moderation.reports'));
       allow create: if isSignedIn() && isValidId(reelId)
         && isValidReel(incoming())
         && incoming().id == reelId
@@ -1294,7 +1443,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          ((existing().authorId == request.auth.uid || isSuperAdmin())
+          ((existing().authorId == request.auth.uid || hasAdminPerm('moderation.reels'))
             && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'tags', 'visibility', 'updatedAt']))
           ||
           incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt'])
@@ -1308,7 +1457,7 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['giftsValue', 'updatedAt'])
         );
       allow delete: if isSignedIn() && isValidId(reelId)
-        && (existing().authorId == request.auth.uid || isSuperAdmin());
+        && (existing().authorId == request.auth.uid || hasAdminPerm('moderation.reels'));
 
       match /comments/{commentId} {
         allow get: if isSignedIn() && isValidId(reelId) && isValidId(commentId)

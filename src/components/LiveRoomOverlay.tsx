@@ -12,6 +12,7 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   Ban,
   Camera,
   CameraOff,
@@ -36,7 +37,9 @@ import {
   Play,
   Plus,
   Send,
+  Share2,
   ShieldAlert,
+  ShieldCheck,
   Sliders,
   Square,
   SwitchCamera,
@@ -48,6 +51,7 @@ import {
   UserPlus,
   Users,
   UserX,
+  VideoOff,
   Volume2,
   VolumeX,
   X,
@@ -58,6 +62,18 @@ import { clampArray, clampString, db, handleFirestoreError, OperationType, sanit
 import { ASSETS, formatCompactNumber } from '../data/angelCatalog';
 import { WebRtcRoomClient } from '../services/webrtcRoom';
 import { CloudflareRoomSfuClient } from '../services/cloudflareSfu';
+import {
+  realtimeSocket,
+  type WsChatMessage,
+  type WsCoHostInvite,
+  type WsCoHostLinkState,
+  type WsEligibleCoHost,
+  type WsGiftBroadcast,
+  type WsPkPending,
+  type WsPkResult,
+  type WsRoomViewer,
+  type WsSfuTrack,
+} from '../services/realtimeSocket';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AngelAvatar } from './AngelAvatar';
 import { GiftBurstOverlay, GiftThumbnail, GiftTrayModal } from './GiftEffects';
@@ -65,9 +81,11 @@ import { AppLeaderboardModal, type LeaderboardInitialTab } from './AppLeaderboar
 import { PartyMusicModal, type PartyMusicTrack } from './PartyMusicModal';
 import { PartyCoverModal } from './PartyCoverModal';
 import { PartyHostControlsModal, type HostControlsTab } from './PartyHostControlsModal';
+import { CoHostInviteModal } from './CoHostInviteModal';
 import {
   BlueTickBadge,
   KycVerifiedBadge,
+  OfficialModeratorBadge,
   VipRibbonBadge,
 } from './VerificationBadges';
 import {
@@ -140,6 +158,37 @@ const CONTRIBUTOR_RINGS = [
   },
 ];
 
+const LiveVideoView: React.FC<{
+  stream: MediaStream | null | undefined;
+  mirrored?: boolean;
+  className?: string;
+}> = ({ stream, mirrored = false, className = '' }) => {
+  const elRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = elRef.current;
+    if (!el) return;
+    el.srcObject = stream || null;
+    if (stream) {
+      el.play().catch(() => undefined);
+    }
+  }, [stream]);
+
+  if (!stream) return null;
+  return (
+    <video
+      ref={elRef}
+      autoPlay
+      playsInline
+      muted
+      onLoadedMetadata={(e) => {
+        e.currentTarget.play().catch(() => undefined);
+      }}
+      className={`${className} ${mirrored ? '-scale-x-100' : ''}`}
+    />
+  );
+};
+
 export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   room: initialRoom,
   onClose,
@@ -154,6 +203,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     privateUser,
     firebaseUser,
     isSuperAdmin,
+    isOfficialModerator,
+    moderatorIssueWarning,
+    moderatorLiveBan24h,
+    moderatorSuspendUser,
+    moderatorClearRoomChat,
     appSettings,
     storeGifts,
     sessionCoverMap,
@@ -166,6 +220,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     endLiveRoom,
     scheduleHostRoomAutoClose,
     cancelHostRoomAutoClose,
+    setActiveOpenRoomId,
     startDirectChat,
     showToast,
   } = useAngelLive();
@@ -197,9 +252,32 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     },
   ]);
   const [roomViewers, setRoomViewers] = useState<RoomViewer[]>([]);
+  const [wsRoomViewers, setWsRoomViewers] = useState<RoomViewer[]>([]);
   const [viewersSheetOpen, setViewersSheetOpen] = useState(false);
   const [selectedRoomUserUid, setSelectedRoomUserUid] = useState<string | null>(null);
   const [cardBusy, setCardBusy] = useState(false);
+  const [modPanelOpen, setModPanelOpen] = useState(false);
+  const [modActionReason, setModActionReason] = useState('');
+  const [modSuspendHours, setModSuspendHours] = useState<24 | 72 | 168>(72);
+  const [modBusy, setModBusy] = useState(false);
+  const [cardModAction, setCardModAction] = useState<'warn' | 'liveban' | 'suspend' | null>(null);
+  const [cardModReason, setCardModReason] = useState('');
+
+  // Solo Live Co-Host 1v1 & 5-Minute PK Real-Time State
+  const [coHostModalOpen, setCoHostModalOpen] = useState(false);
+  const [eligibleCoHosts, setEligibleCoHosts] = useState<WsEligibleCoHost[]>([]);
+  const [outgoingCoHostInvite, setOutgoingCoHostInvite] = useState<WsCoHostInvite | null>(null);
+  const [incomingCoHostInvite, setIncomingCoHostInvite] = useState<WsCoHostInvite | null>(null);
+  const [incomingInviteSeconds, setIncomingInviteSeconds] = useState(0);
+  const [activeCoHostLink, setActiveCoHostLink] = useState<WsCoHostLinkState | null>(null);
+  const [incomingPkRequest, setIncomingPkRequest] = useState<WsPkPending | null>(null);
+  const [incomingPkSeconds, setIncomingPkSeconds] = useState(0);
+  const [coHostPkSecondsLeft, setCoHostPkSecondsLeft] = useState(0);
+  const [pkResultBanner, setPkResultBanner] = useState<WsPkResult | null>(null);
+  const pkResultTimerRef = useRef<number | null>(null);
+  const fsSfuTracksRef = useRef<RoomSfuTrack[]>([]);
+  const wsSfuTracksRef = useRef<RoomSfuTrack[]>([]);
+  const lastWsGiftRef = useRef<{ sig: string; at: number } | null>(null);
 
   const [chatInput, setChatInput] = useState('');
   const [chatComposerOpen, setChatComposerOpen] = useState(false);
@@ -261,6 +339,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const ejectedRef = useRef<boolean>(false);
 
   const [heartsCount, setHeartsCount] = useState(0);
+  const [floatingTapHearts, setFloatingTapHearts] = useState<
+    Array<{ id: string; x: number; y: number; color: string; tilt: number; scale: number }>
+  >([]);
+  const lastStageTapAtRef = useRef<number>(0);
+  const lastTapBurstAtRef = useRef<number>(0);
   const [micOn, setMicOn] = useState(true);
   const [speakerOn, setSpeakerOn] = useState(true);
   const [camOn, setCamOn] = useState(
@@ -314,10 +397,6 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const sfuRef = useRef<CloudflareRoomSfuClient | null>(null);
   const prevEngineRef = useRef<StreamEngineType | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const localPkVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteHostVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteChallengerVideoRef = useRef<HTMLVideoElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -347,8 +426,34 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   onCloseRef.current = onClose;
   showToastRef.current = showToast;
 
-  // Auto-close overlay cleanly if the Host ends the live room (debounced briefly so optimistic
-  // instant room creation never falsely triggers close before Firestore snapshot catches up)
+  // Inform global context which room is currently open so it is NEVER falsely filtered out locally
+  useEffect(() => {
+    setActiveOpenRoomId(room.id);
+    return () => setActiveOpenRoomId(null);
+  }, [room.id, setActiveOpenRoomId]);
+
+  // Track other active occupants in this room (used so Party rooms stay open if host leaves while others remain)
+  const otherOccupantsCount = useMemo(() => {
+    const uids = new Set<string>();
+    roomViewers.forEach((v) => {
+      if (v.uid && v.uid !== currentUser.uid) uids.add(v.uid);
+    });
+    wsRoomViewers.forEach((v) => {
+      if (v.uid && v.uid !== currentUser.uid) uids.add(v.uid);
+    });
+    if (room.type === 'party') {
+      room.seats.forEach((s) => {
+        if (s.uid && s.uid !== currentUser.uid && s.seatIndex !== 0) {
+          uids.add(s.uid);
+        }
+      });
+    }
+    return uids.size;
+  }, [roomViewers, wsRoomViewers, room.type, room.seats, currentUser.uid]);
+  const otherOccupantsCountRef = useRef(otherOccupantsCount);
+  otherOccupantsCountRef.current = otherOccupantsCount;
+
+  // Auto-close overlay cleanly ONLY when the room is actually ended in Firestore
   useEffect(() => {
     if (liveRoomMatch) {
       wasInLiveRoomsRef.current = true;
@@ -359,29 +464,77 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         if (!closingRoomRef.current) {
           closingRoomRef.current = true;
           handleStopMusic();
-          showToastRef.current('This live broadcast has ended', 'info');
+          showToastRef.current(
+            room.type === 'party' ? 'This party room has closed' : 'This live broadcast has ended',
+            'info'
+          );
           onCloseRef.current();
         }
       }, isHost ? 2500 : 1200);
       return () => window.clearTimeout(closeTimer);
     }
-  }, [liveRoomMatch, isHost]);
+  }, [liveRoomMatch, isHost, room.type]);
 
-  // Host lifecycle: cancel pending auto-close on re-enter, send 20s live heartbeat, and auto-close room within 5s on leave
+  // Party Room Multi-Occupant Heartbeat (Host OR designated active occupant keeps Party room alive indefinitely!)
+  useEffect(() => {
+    if (room.type !== 'party' || !firebaseUser) return;
+    if (isHost) {
+      cancelHostRoomAutoClose(room.id);
+    }
+
+    const sendPartyHeartbeat = () => {
+      if (closingRoomRef.current) return;
+      // Host always sends heartbeat when present; if Host left while others remain, first sorted viewer sends it
+      if (!isHost) {
+        const allUids = Array.from(
+          new Set([
+            ...roomViewers.map((v) => v.uid),
+            ...wsRoomViewers.map((v) => v.uid),
+            currentUser.uid,
+          ])
+        )
+          .filter(Boolean)
+          .sort();
+        const hostStillHere = allUids.includes(room.hostId);
+        if (hostStillHere || allUids[0] !== currentUser.uid) return;
+      }
+      void updateDoc(doc(db, 'rooms', room.id), {
+        updatedAt: serverTimestamp(),
+      }).catch(() => undefined);
+    };
+
+    sendPartyHeartbeat();
+    const heartbeatInterval = window.setInterval(sendPartyHeartbeat, 30_000);
+
+    return () => {
+      window.clearInterval(heartbeatInterval);
+    };
+  }, [room.type, room.id, room.hostId, isHost, firebaseUser, currentUser.uid, cancelHostRoomAutoClose, roomViewers, wsRoomViewers]);
+
+  // Host lifecycle:
+  // - Solo / PK: heartbeat + auto-close when Host leaves
+  // - Party: NEVER auto-close while Host or ANY occupant is inside; only auto-close within 5s if completely empty!
   useEffect(() => {
     if (!isHost || !firebaseUser) return;
     cancelHostRoomAutoClose(room.id);
 
-    const sendHostHeartbeat = () => {
+    if (room.type === 'party') {
+      return () => {
+        if (!closingRoomRef.current && otherOccupantsCountRef.current === 0) {
+          scheduleHostRoomAutoClose(room.id, 5000, { onlyIfEmpty: true });
+        }
+      };
+    }
+
+    const sendSoloHeartbeat = () => {
       if (closingRoomRef.current) return;
       void updateDoc(doc(db, 'rooms', room.id), {
         updatedAt: serverTimestamp(),
       }).catch(() => undefined);
     };
 
-    // Immediately mark room fresh on mount, then heartbeat every 20s while Host is active
-    sendHostHeartbeat();
-    const heartbeatInterval = window.setInterval(sendHostHeartbeat, 20_000);
+    sendSoloHeartbeat();
+    const heartbeatInterval = window.setInterval(sendSoloHeartbeat, 25_000);
 
     const handleHostPageExit = () => {
       closingRoomRef.current = true;
@@ -398,12 +551,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         scheduleHostRoomAutoClose(room.id, 4000);
       }
     };
-  }, [isHost, firebaseUser, room.id, cancelHostRoomAutoClose, scheduleHostRoomAutoClose, endLiveRoom]);
+  }, [isHost, firebaseUser, room.id, room.type, cancelHostRoomAutoClose, scheduleHostRoomAutoClose, endLiveRoom]);
 
-  // Viewer-side watchdog: if Host is absent from room viewers for > 4.5s, close overlay cleanly
+  // Viewer-side watchdog: ONLY for Solo/PK broadcasts — Party rooms stay open even if Host steps out!
   useEffect(() => {
-    if (isHost || !firebaseUser || !viewersLoadedRef.current) return;
-    const hostPresent = roomViewers.some((v) => v.uid === room.hostId);
+    if (isHost || room.type === 'party' || !firebaseUser || !viewersLoadedRef.current) return;
+    const hostPresent =
+      roomViewers.some((v) => v.uid === room.hostId) ||
+      wsRoomViewers.some((v) => v.uid === room.hostId);
     if (hostPresent) {
       if (hostMissingTimerRef.current !== null) {
         window.clearTimeout(hostMissingTimerRef.current);
@@ -417,7 +572,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         if (!closingRoomRef.current) {
           closingRoomRef.current = true;
           handleStopMusic();
-          showToastRef.current('Host left — room closed', 'info');
+          showToastRef.current('Host left — broadcast ended', 'info');
           onCloseRef.current();
         }
       }, 4500);
@@ -428,7 +583,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         hostMissingTimerRef.current = null;
       }
     };
-  }, [isHost, firebaseUser, roomViewers, room.hostId]);
+  }, [isHost, room.type, firebaseUser, roomViewers, wsRoomViewers, room.hostId]);
 
   // Automatically unlock remote WebRTC/SFU audio playback on any tap/gesture inside the room
   useEffect(() => {
@@ -448,9 +603,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, []);
 
-  // Enforce Host Kick / Block in real time
+  // Enforce Host Kick / Block in real time (Official Moderators & Super Admins are strictly immune)
   useEffect(() => {
-    if (isHost || isSuperAdmin || ejectedRef.current) return;
+    if (isHost || isSuperAdmin || isOfficialModerator || ejectedRef.current) return;
     const blocked = Array.isArray(room.blockedUids) && room.blockedUids.includes(currentUser.uid);
     const kicked = Array.isArray(room.kickedUids) && room.kickedUids.includes(currentUser.uid);
     if (blocked || kicked) {
@@ -466,7 +621,15 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       );
       onClose();
     }
-  }, [room.blockedUids, room.kickedUids, currentUser.uid, isHost, isSuperAdmin, room.id]);
+  }, [
+    room.blockedUids,
+    room.kickedUids,
+    currentUser.uid,
+    isHost,
+    isSuperAdmin,
+    isOfficialModerator,
+    room.id,
+  ]);
 
   // Register live presence in rooms/{roomId}/viewers/{uid} so Viewer Count, Live Viewers Sheet, and Host Invite reflect active room participants ONLY
   useEffect(() => {
@@ -537,11 +700,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         },
         (err) => {
           if (closingRoomRef.current || disposed) return;
-          if (attempt < 4) {
+          if (attempt < 5) {
             retryTimer = window.setTimeout(() => subscribeViewers(attempt + 1), 650 * (attempt + 1));
             return;
           }
-          handleFirestoreError(err, OperationType.LIST, viewersPath);
+          console.warn(`[LiveRoomOverlay] Viewers listener closed for ${viewersPath}:`, err);
         }
       );
     };
@@ -624,6 +787,37 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         }
       };
 
+      const syncMergedSfuTracks = () => {
+        if (disposed) return;
+        const mergedMap = new Map<string, RoomSfuTrack>();
+        for (const docItem of fsSfuTracksRef.current) {
+          if (docItem?.uid) mergedMap.set(docItem.uid, docItem);
+        }
+        // WebSocket tracks take priority (sub-second updates + bridged cross-room 1v1 Co-Host track)
+        for (const wsItem of wsSfuTracksRef.current) {
+          if (wsItem?.uid) mergedMap.set(wsItem.uid, wsItem);
+        }
+        const merged = Array.from(mergedMap.values());
+        setLivePeerCount(Math.max(1, merged.length));
+        void sfuClient.syncRemoteTracks(merged);
+      };
+
+      const unsubWsSfuTracks = realtimeSocket.on('sfu:tracks_snapshot', (payload) => {
+        if (disposed || payload.roomId !== room.id) return;
+        const tracks = Array.isArray(payload.tracks) ? (payload.tracks as WsSfuTrack[]) : [];
+        wsSfuTracksRef.current = tracks.map((t) => ({
+          id: t.uid,
+          roomId: t.roomId || room.id,
+          uid: t.uid,
+          displayName: t.displayName || 'Angel User',
+          sfuSessionId: t.sfuSessionId,
+          audioTrackName: t.audioTrackName,
+          videoTrackName: t.videoTrackName,
+          isMuted: Boolean(t.isMuted),
+        }));
+        syncMergedSfuTracks();
+      });
+
       const sfuClient = new CloudflareRoomSfuClient(currentUser.uid, {
         onStateChange: (state, msg) => {
           if (state === 'unconfigured') {
@@ -646,6 +840,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           setAudioAutoplayBlocked(false);
         },
         onSessionRepublished: (info) => {
+          realtimeSocket.publishSfuTrack({
+            displayName: clampString(currentUser.displayName || 'Angel User', 60),
+            sfuSessionId: info.sfuSessionId,
+            audioTrackName: info.audioTrackName,
+            videoTrackName: info.videoTrackName,
+            isMuted: !micOn,
+          });
           void writeSfuTrackDoc(info, !micOn);
         },
         onRemoteStream: (uid, stream) => {
@@ -674,25 +875,28 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         unsubTracks = onSnapshot(
           tracksQuery,
           (snap) => {
-            const remoteDocs = snap.docs.map((d) => d.data() as RoomSfuTrack);
-            setLivePeerCount(Math.max(1, remoteDocs.length));
-            void sfuClient.syncRemoteTracks(remoteDocs);
+            fsSfuTracksRef.current = snap.docs.map((d) => d.data() as RoomSfuTrack);
+            syncMergedSfuTracks();
           },
           (err) => {
             if (closingRoomRef.current || disposed) return;
-            if (attempt < 4) {
+            if (attempt < 5) {
               retryTimer = window.setTimeout(() => {
                 subscribeSfuTracks(attempt + 1);
               }, 650 * (attempt + 1));
               return;
             }
-            handleFirestoreError(err, OperationType.LIST, `rooms/${room.id}/sfu_tracks`);
+            console.warn(`[LiveRoomOverlay] SFU tracks listener closed for rooms/${room.id}/sfu_tracks:`, err);
           }
         );
       };
       subscribeSfuTracks(0);
+      if (wsSfuTracksRef.current.length > 0) {
+        syncMergedSfuTracks();
+      }
 
       const cleanupSfuDoc = () => {
+        realtimeSocket.unpublishSfuTrack();
         void deleteDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid)).catch(() => {
           // Ignore cleanup errors on exit
         });
@@ -711,6 +915,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         }
         window.removeEventListener('beforeunload', handleBeforeUnload);
         unsubTracks?.();
+        unsubWsSfuTracks();
+        fsSfuTracksRef.current = [];
         cleanupSfuDoc();
         sfuRef.current = null;
         setLocalMediaStream(null);
@@ -823,6 +1029,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             const localStream = sfuClient.getLocalStream();
             setLocalMediaStream(localStream);
             if (published) {
+              realtimeSocket.publishSfuTrack({
+                displayName: clampString(currentUser.displayName || 'Angel User', 60),
+                sfuSessionId: published.sfuSessionId,
+                audioTrackName: published.audioTrackName,
+                videoTrackName: published.videoTrackName,
+                isMuted: !effectiveMicOn,
+              });
               await persistSfuTrackDoc(published, 0);
             }
           } catch {
@@ -834,6 +1047,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           }
         } else {
           setLocalMediaStream(null);
+          realtimeSocket.unpublishSfuTrack();
           await sfuClient.unpublishLocalMedia();
           await deleteDoc(doc(db, 'rooms', room.id, 'sfu_tracks', currentUser.uid)).catch(
             () => undefined
@@ -900,40 +1114,345 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }
   }, [speakerOn]);
 
-  // Bind local camera preview to Solo Live or 1v1 PK video element
+  // Real-Time WebSocket Room Hub (sub-second presence, comments, hearts, isolated gifts, Co-Host 1v1 & 5-Min PK)
   useEffect(() => {
-    const hasLocalVideo = Boolean(localMediaStream && localMediaStream.getVideoTracks().length > 0);
-    if (videoRef.current) {
-      videoRef.current.srcObject = hasLocalVideo ? localMediaStream : null;
-      if (hasLocalVideo) {
-        videoRef.current.play().catch(() => undefined);
-      }
-    }
-    if (localPkVideoRef.current) {
-      localPkVideoRef.current.srcObject = hasLocalVideo ? localMediaStream : null;
-      if (hasLocalVideo) {
-        localPkVideoRef.current.play().catch(() => undefined);
-      }
-    }
-  }, [localMediaStream, camOn, room.type]);
+    if (!firebaseUser || !currentUser.uid) return;
+    wsSfuTracksRef.current = [];
+    void realtimeSocket.ensureConnected();
 
-  // Bind remote Host / Challenger live camera streams in Solo & PK rooms
+    const avatarSafe =
+      currentUser.avatarUrl && currentUser.avatarUrl.length <= 500 ? currentUser.avatarUrl : '';
+    realtimeSocket.joinRoom({
+      roomId: room.id,
+      roomType: room.type,
+      title: room.title,
+      hostId: room.hostId,
+      hostName: room.hostName,
+      hostAvatar: room.hostAvatar || '',
+      hostLevel: room.hostLevel || 1,
+      coverUrl: effectiveCoverUrl,
+      profile: {
+        displayName: clampString(currentUser.displayName || 'Angel User', 60),
+        username: clampString(currentUser.username || '', 30),
+        avatarUrl: avatarSafe,
+        level: Math.min(50, Math.max(0, Math.floor(currentUser.level || 0))),
+        vipLevel: Math.min(12, Math.max(0, getEffectiveVipLevel(currentUser))),
+        superVipLevel: Math.min(6, Math.max(0, getEffectiveSuperVipLevel(currentUser))),
+        blueTick: hasEffectiveBlueTick(currentUser),
+      },
+    });
+
+    const unsubs: Array<() => void> = [];
+
+    unsubs.push(
+      realtimeSocket.on('room:presence', (payload) => {
+        if (payload.roomId !== room.id) return;
+        const viewers = Array.isArray(payload.viewers) ? (payload.viewers as WsRoomViewer[]) : [];
+        viewersLoadedRef.current = true;
+        setWsRoomViewers(
+          viewers.map((v) => ({
+            id: v.uid,
+            roomId: room.id,
+            uid: v.uid,
+            displayName: v.displayName,
+            username: v.username,
+            avatarUrl: v.avatarUrl,
+            level: v.level,
+            vipLevel: v.vipLevel,
+            superVipLevel: v.superVipLevel,
+            blueTick: v.blueTick,
+          }))
+        );
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('room:chat', (payload) => {
+        if (payload.roomId !== room.id || !payload.message) return;
+        const msg = payload.message as WsChatMessage;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          return [...prev.slice(-79), msg as RoomMessage];
+        });
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('room:hearts_snapshot', (payload) => {
+        if (payload.roomId !== room.id) return;
+        const count = Number(payload.heartsCount);
+        if (Number.isFinite(count) && count > 0) {
+          setHeartsCount((prev) => Math.max(prev, count));
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('room:heart', (payload) => {
+        if (payload.roomId !== room.id) return;
+        const serverCount = Number(payload.heartsCount);
+        if (payload.senderUid === currentUser.uid) {
+          if (Number.isFinite(serverCount) && serverCount > 0) {
+            setHeartsCount((prev) => Math.max(prev, serverCount));
+          }
+          return;
+        }
+        setHeartsCount((prev) =>
+          Number.isFinite(serverCount) && serverCount > prev ? serverCount : prev + 1
+        );
+        // Float a remote heart up from the right edge of the screen
+        if (typeof window !== 'undefined') {
+          const rx = window.innerWidth - 34 - Math.random() * 44;
+          const ry = window.innerHeight - 130 - Math.random() * 40;
+          const heartId = `rh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const palette = ['#FB7185', '#F43F5E', '#F5C451', '#C084FC', '#F472B6'];
+          const color = palette[Math.floor(Math.random() * palette.length)];
+          setFloatingTapHearts((prev) => [
+            ...prev.slice(-22),
+            {
+              id: heartId,
+              x: rx,
+              y: ry,
+              color,
+              tilt: Math.round((Math.random() - 0.5) * 34),
+              scale: 0.85 + Math.random() * 0.35,
+            },
+          ]);
+          window.setTimeout(() => {
+            setFloatingTapHearts((prev) => prev.filter((h) => h.id !== heartId));
+          }, 1050);
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('room:gift', (payload) => {
+        if (payload.roomId !== room.id || !payload.gift) return;
+        const g = payload.gift as WsGiftBroadcast;
+        if (seenGiftIdsRef.current.has(g.replayKey)) return;
+        seenGiftIdsRef.current.add(g.replayKey);
+        lastWsGiftRef.current = {
+          sig: `${g.senderUid}:${g.giftId}:${g.comboCount}`,
+          at: Date.now(),
+        };
+        const matchedGift: StoreGiftItem =
+          storeGiftsRef.current.find((item) => item.id === g.giftId) || {
+            id: g.giftId,
+            name: g.giftName || 'Stage Gift',
+            subtitle: 'Live Stage Gift',
+            price: g.coins,
+            charmValue: g.charmValue || g.coins,
+            category: 'royal',
+            accentGradient: 'from-amber-400 to-yellow-600',
+            symbol: 'crown',
+          };
+        triggerGiftStageAnimation(matchedGift, g.senderName, g.replayKey, g.comboCount || 1, {
+          senderUid: g.senderUid,
+          senderAvatar: g.senderAvatar || '',
+          recipientName: g.recipientName || room.hostName,
+          coins: g.coins,
+        });
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:eligible_list', (payload) => {
+        const list = Array.isArray(payload.hosts) ? (payload.hosts as WsEligibleCoHost[]) : [];
+        setEligibleCoHosts(list);
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:invite_sent', (payload) => {
+        if (payload.invite) {
+          setOutgoingCoHostInvite(payload.invite as WsCoHostInvite);
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:invite_received', (payload) => {
+        if (payload.invite) {
+          setIncomingCoHostInvite(payload.invite as WsCoHostInvite);
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:invite_rejected', (payload) => {
+        setOutgoingCoHostInvite(null);
+        setIncomingCoHostInvite(null);
+        if (payload.byUid !== currentUser.uid) {
+          const byName = typeof payload.byName === 'string' ? payload.byName : 'Host';
+          showToastRef.current(`${byName} rejected your Co-Host invite`, 'info');
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:invite_expired', () => {
+        setOutgoingCoHostInvite(null);
+        setIncomingCoHostInvite(null);
+        showToastRef.current('Co-Host invite expired (30s)', 'info');
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:invite_cancelled', () => {
+        setOutgoingCoHostInvite(null);
+        setIncomingCoHostInvite(null);
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:state', (payload) => {
+        const nextLink = (payload.link as WsCoHostLinkState | null) || null;
+        setActiveCoHostLink(nextLink);
+        if (nextLink) {
+          setOutgoingCoHostInvite(null);
+          setIncomingCoHostInvite(null);
+          setCoHostModalOpen(false);
+          if (!nextLink.pkPending) {
+            setIncomingPkRequest(null);
+          }
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:ended', (payload) => {
+        setActiveCoHostLink(null);
+        setIncomingPkRequest(null);
+        setPkResultBanner(null);
+        const endedBy = typeof payload.endedBy === 'string' ? payload.endedBy : '';
+        showToastRef.current(
+          endedBy ? `1v1 Co-Host ended by ${endedBy}` : '1v1 Co-Host session ended',
+          'info'
+        );
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('cohost:error', (payload) => {
+        if (typeof payload.error === 'string' && payload.error) {
+          showToastRef.current(payload.error, 'info');
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('pk:request_received', (payload) => {
+        if (payload.request) {
+          setIncomingPkRequest(payload.request as WsPkPending);
+        }
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('pk:started', () => {
+        setIncomingPkRequest(null);
+        setPkResultBanner(null);
+        showToastRef.current('5-Minute PK Battle Started!', 'gold');
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('pk:rejected', (payload) => {
+        setIncomingPkRequest(null);
+        const byName = typeof payload.byName === 'string' ? payload.byName : 'Co-Host';
+        showToastRef.current(`${byName} declined the PK battle request`, 'info');
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('pk:expired', () => {
+        setIncomingPkRequest(null);
+        showToastRef.current('PK battle request expired', 'info');
+      })
+    );
+
+    unsubs.push(
+      realtimeSocket.on('pk:ended', (payload) => {
+        if (payload.result) {
+          const result = payload.result as WsPkResult;
+          setPkResultBanner(result);
+          if (pkResultTimerRef.current) {
+            window.clearTimeout(pkResultTimerRef.current);
+          }
+          pkResultTimerRef.current = window.setTimeout(() => {
+            setPkResultBanner(null);
+            pkResultTimerRef.current = null;
+          }, 8000);
+        }
+      })
+    );
+
+    return () => {
+      unsubs.forEach((u) => u());
+      if (pkResultTimerRef.current) {
+        window.clearTimeout(pkResultTimerRef.current);
+        pkResultTimerRef.current = null;
+      }
+      realtimeSocket.leaveRoom();
+      setWsRoomViewers([]);
+      setActiveCoHostLink(null);
+      setOutgoingCoHostInvite(null);
+      setIncomingCoHostInvite(null);
+      setIncomingPkRequest(null);
+    };
+  }, [firebaseUser, currentUser.uid, room.id, room.type]);
+
+  // Live 30s countdown for incoming Co-Host invite popup
   useEffect(() => {
-    if (remoteHostVideoRef.current) {
-      const hostStream = remoteVideoStreams[room.hostId] || null;
-      remoteHostVideoRef.current.srcObject = hostStream;
-      if (hostStream) {
-        remoteHostVideoRef.current.play().catch(() => undefined);
-      }
+    if (!incomingCoHostInvite) {
+      setIncomingInviteSeconds(0);
+      return;
     }
-    if (remoteChallengerVideoRef.current && room.pkChallengerId) {
-      const challengerStream = remoteVideoStreams[room.pkChallengerId] || null;
-      remoteChallengerVideoRef.current.srcObject = challengerStream;
-      if (challengerStream) {
-        remoteChallengerVideoRef.current.play().catch(() => undefined);
-      }
+    const tick = () => {
+      const rem = Math.max(
+        0,
+        Math.ceil((incomingCoHostInvite.expiresAt - realtimeSocket.getServerNow()) / 1000)
+      );
+      setIncomingInviteSeconds(rem);
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [incomingCoHostInvite]);
+
+  // Live 30s countdown for incoming PK request popup
+  useEffect(() => {
+    if (!incomingPkRequest) {
+      setIncomingPkSeconds(0);
+      return;
     }
-  }, [remoteVideoStreams, room.hostId, room.pkChallengerId]);
+    const tick = () => {
+      const rem = Math.max(
+        0,
+        Math.ceil((incomingPkRequest.expiresAt - realtimeSocket.getServerNow()) / 1000)
+      );
+      setIncomingPkSeconds(rem);
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [incomingPkRequest]);
+
+  // Authoritative 5-minute countdown clock for active 1v1 Co-Host PK Battle
+  useEffect(() => {
+    const endsAt = activeCoHostLink?.pkActive?.endsAt;
+    if (!endsAt) {
+      setCoHostPkSecondsLeft(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((endsAt - realtimeSocket.getServerNow()) / 1000));
+      setCoHostPkSecondsLeft(rem);
+    };
+    tick();
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [activeCoHostLink?.pkActive?.endsAt]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -1052,114 +1571,146 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   // (Sender, Host, Seated Guests, Viewers, Listeners) receive every Gift Animation & Combo in real time
   useEffect(() => {
     if (!firebaseUser) return;
+    let disposed = false;
+    let unsubMessages: (() => void) | null = null;
+    let retryTimer: number | null = null;
     initialMessagesLoadedRef.current = false;
     seenGiftIdsRef.current.clear();
     const path = `rooms/${room.id}/messages`;
-    const q = query(
-      collection(db, 'rooms', room.id, 'messages'),
-      orderBy('createdAt', 'desc'),
-      limit(80)
-    );
-    const unsub = onSnapshot(
-      q,
-      (snap) => {
-        const loaded = snap.docs.map((d) => d.data() as RoomMessage).reverse();
 
-        if (!initialMessagesLoadedRef.current) {
-          initialMessagesLoadedRef.current = true;
-          loaded.forEach((m) => {
-            if (m.giftId) seenGiftIdsRef.current.add(m.id);
-            if (m.entryType) {
-              seenEntryIdsRef.current.add(m.id);
-            }
-          });
+    const subscribeMessages = (attempt: number) => {
+      if (disposed || closingRoomRef.current) return;
+      unsubMessages?.();
+      const q = query(
+        collection(db, 'rooms', room.id, 'messages'),
+        orderBy('createdAt', 'desc'),
+        limit(80)
+      );
+      unsubMessages = onSnapshot(
+        q,
+        (snap) => {
+          const loaded = snap.docs.map((d) => d.data() as RoomMessage).reverse();
+
+          if (!initialMessagesLoadedRef.current) {
+            initialMessagesLoadedRef.current = true;
+            loaded.forEach((m) => {
+              if (m.giftId) seenGiftIdsRef.current.add(m.id);
+              if (m.entryType) {
+                seenEntryIdsRef.current.add(m.id);
+              }
+            });
+            setMessages(loaded);
+            return;
+          }
+
           setMessages(loaded);
-          return;
-        }
 
-        setMessages(loaded);
+          const addedMessages = snap
+            .docChanges()
+            .filter((change) => change.type === 'added')
+            .map((change) => change.doc.data() as RoomMessage)
+            .reverse();
 
-        const addedMessages = snap
-          .docChanges()
-          .filter((change) => change.type === 'added')
-          .map((change) => change.doc.data() as RoomMessage)
-          .reverse();
-
-        for (const msg of addedMessages) {
-          if (
-            (msg.entryType === 'vip' || msg.entryType === 'svip') &&
-            !seenEntryIdsRef.current.has(msg.id)
-          ) {
-            seenEntryIdsRef.current.add(msg.id);
-            const tier =
-              msg.entryType === 'svip' && (msg.senderSuperVip || 0) > 0
-                ? getSuperVipTierConfig(msg.senderSuperVip || 1)
-                : getVipTierConfig(msg.senderVip || 1);
-            if (tier) {
-              setActiveEntryBanner({
+          for (const msg of addedMessages) {
+            if (
+              (msg.entryType === 'vip' || msg.entryType === 'svip') &&
+              !seenEntryIdsRef.current.has(msg.id)
+            ) {
+              seenEntryIdsRef.current.add(msg.id);
+              const tier =
+                msg.entryType === 'svip' && (msg.senderSuperVip || 0) > 0
+                  ? getSuperVipTierConfig(msg.senderSuperVip || 1)
+                  : getVipTierConfig(msg.senderVip || 1);
+              if (tier) {
+                setActiveEntryBanner({
+                  id: msg.id,
+                  uid: msg.senderId,
+                  name: msg.senderName,
+                  avatar: msg.senderAvatar || '',
+                  blueTick: Boolean(msg.senderBlueTick),
+                  tier,
+                });
+              }
+            } else if (
+              (msg.entryType === 'normal' || msg.entryType === 'left') &&
+              !seenEntryIdsRef.current.has(msg.id)
+            ) {
+              seenEntryIdsRef.current.add(msg.id);
+              showTransientJoinNotice({
                 id: msg.id,
                 uid: msg.senderId,
                 name: msg.senderName,
                 avatar: msg.senderAvatar || '',
+                level: msg.senderLevel || 1,
+                vip: msg.senderVip || 0,
+                svip: msg.senderSuperVip || 0,
                 blueTick: Boolean(msg.senderBlueTick),
-                tier,
+                text: msg.text || (msg.entryType === 'left' ? 'left the room' : 'joined the room'),
+                isLeft: msg.entryType === 'left',
               });
             }
-          } else if (
-            (msg.entryType === 'normal' || msg.entryType === 'left') &&
-            !seenEntryIdsRef.current.has(msg.id)
-          ) {
-            seenEntryIdsRef.current.add(msg.id);
-            showTransientJoinNotice({
-              id: msg.id,
-              uid: msg.senderId,
-              name: msg.senderName,
-              avatar: msg.senderAvatar || '',
-              level: msg.senderLevel || 1,
-              vip: msg.senderVip || 0,
-              svip: msg.senderSuperVip || 0,
-              blueTick: Boolean(msg.senderBlueTick),
-              text: msg.text || (msg.entryType === 'left' ? 'left the room' : 'joined the room'),
-              isLeft: msg.entryType === 'left',
-            });
-          }
 
-          if (msg.giftId && !seenGiftIdsRef.current.has(msg.id)) {
-            seenGiftIdsRef.current.add(msg.id);
-            const matchedGift: StoreGiftItem =
-              storeGiftsRef.current.find((g) => g.id === msg.giftId) || {
-                id: msg.giftId,
-                name: msg.giftName || 'Stage Gift',
-                subtitle: 'Live Stage Gift',
-                price: 0,
-                charmValue: 100,
-                category: 'royal',
-                accentGradient: 'from-amber-400 to-yellow-600',
-                symbol: 'crown',
-              };
-            const comboMatch = msg.text?.match(/×(\d+)/);
-            const comboNum = comboMatch ? Math.max(1, Number(comboMatch[1])) : 1;
-            const recipientMatch = msg.text?.match(/\bto\s+(.+)$/i);
-            const recipientName = recipientMatch ? recipientMatch[1].trim() : room.hostName;
-            const coinsMatch = msg.text?.match(/\(([0-9,]+)\s*Coins?\)/i);
-            const parsedCoins = coinsMatch
-              ? Number(coinsMatch[1].replace(/,/g, ''))
-              : matchedGift.price * comboNum;
-            triggerGiftStageAnimation(matchedGift, msg.senderName, msg.id, comboNum, {
-              senderUid: msg.senderId,
-              senderAvatar: msg.senderAvatar || '',
-              recipientName,
-              coins: Number.isFinite(parsedCoins) ? parsedCoins : matchedGift.price * comboNum,
-            });
+            if (msg.giftId && !seenGiftIdsRef.current.has(msg.id)) {
+              seenGiftIdsRef.current.add(msg.id);
+              const comboMatch = msg.text?.match(/×(\d+)/);
+              const comboNum = comboMatch ? Math.max(1, Number(comboMatch[1])) : 1;
+              const wsSig = `${msg.senderId}:${msg.giftId}:${comboNum}`;
+              // Skip if this exact gift was already played milliseconds ago via WebSocket!
+              if (
+                lastWsGiftRef.current &&
+                lastWsGiftRef.current.sig === wsSig &&
+                Date.now() - lastWsGiftRef.current.at < 3500
+              ) {
+                continue;
+              }
+              const matchedGift: StoreGiftItem =
+                storeGiftsRef.current.find((g) => g.id === msg.giftId) || {
+                  id: msg.giftId,
+                  name: msg.giftName || 'Stage Gift',
+                  subtitle: 'Live Stage Gift',
+                  price: 0,
+                  charmValue: 100,
+                  category: 'royal',
+                  accentGradient: 'from-amber-400 to-yellow-600',
+                  symbol: 'crown',
+                };
+              const recipientMatch = msg.text?.match(/\bto\s+(.+)$/i);
+              const recipientName = recipientMatch ? recipientMatch[1].trim() : room.hostName;
+              const coinsMatch = msg.text?.match(/\(([0-9,]+)\s*Coins?\)/i);
+              const parsedCoins = coinsMatch
+                ? Number(coinsMatch[1].replace(/,/g, ''))
+                : matchedGift.price * comboNum;
+              triggerGiftStageAnimation(matchedGift, msg.senderName, msg.id, comboNum, {
+                senderUid: msg.senderId,
+                senderAvatar: msg.senderAvatar || '',
+                recipientName,
+                coins: Number.isFinite(parsedCoins) ? parsedCoins : matchedGift.price * comboNum,
+              });
+            }
           }
+        },
+        (err) => {
+          if (closingRoomRef.current || disposed) return;
+          // Retry gracefully while parent rooms/{roomId} document finishes committing on Firestore
+          if (attempt < 5) {
+            retryTimer = window.setTimeout(
+              () => subscribeMessages(attempt + 1),
+              650 * (attempt + 1)
+            );
+            return;
+          }
+          // After retries, if room was deleted/expired, exit overlay cleanly instead of crashing the app
+          console.warn(`[LiveRoomOverlay] Messages listener closed for ${path}:`, err);
         }
-      },
-      (err) => {
-        if (closingRoomRef.current) return;
-        handleFirestoreError(err, OperationType.LIST, path);
-      }
-    );
-    return () => unsub();
+      );
+    };
+
+    subscribeMessages(0);
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      unsubMessages?.();
+    };
   }, [firebaseUser, room.id, room.hostName]);
 
   // Auto-dismiss Special VIP/SVIP Entry Banner after 6.5s (5–10s transient ribbon)
@@ -1343,12 +1894,28 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: currentUser.level || 1,
       senderAvatar: avatarForMsg,
       senderBlueTick: hasEffectiveBlueTick(currentUser),
+      senderIsModerator: currentUser.isOfficialModerator === true,
       entryType: '',
       edited: false,
       text: clean,
       giftId: '',
       giftName: '',
     };
+
+    // Broadcast immediately via WebSocket for sub-second delivery across all viewers
+    realtimeSocket.sendRoomChat({
+      id: msgId,
+      text: clean,
+      senderName: newMsg.senderName,
+      senderVip: newMsg.senderVip,
+      senderSuperVip: newMsg.senderSuperVip,
+      senderLevel: newMsg.senderLevel,
+      senderAvatar: newMsg.senderAvatar,
+      senderBlueTick: newMsg.senderBlueTick,
+      entryType: '',
+      edited: false,
+    });
+    setMessages((prev) => (prev.some((m) => m.id === msgId) ? prev : [...prev.slice(-79), newMsg]));
 
     if (firebaseUser) {
       try {
@@ -1426,10 +1993,44 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }
   };
 
+  const broadcastGiftRealtime = (
+    gift: StoreGiftItem,
+    comboCount: number,
+    targetUid?: string
+  ) => {
+    const recipientObj =
+      room.type === 'party' && targetUid
+        ? partyRecipients?.find((r) => r.uid === targetUid)
+        : null;
+    const recipientUid =
+      room.type === 'pk' && pkSide === 'challenger' && room.pkChallengerId
+        ? room.pkChallengerId
+        : recipientObj?.uid || room.hostId;
+    const recipientName =
+      room.type === 'pk' && pkSide === 'challenger'
+        ? room.pkChallengerName || 'Challenger'
+        : recipientObj?.displayName || room.hostName;
+    const replayKey = `wsgift_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    realtimeSocket.sendRoomGift({
+      replayKey,
+      giftId: gift.id,
+      giftName: gift.name,
+      senderName: clampString(currentUser.displayName || 'Angel User', 60),
+      senderAvatar:
+        currentUser.avatarUrl && currentUser.avatarUrl.length <= 500 ? currentUser.avatarUrl : '',
+      recipientUid,
+      recipientName,
+      coins: gift.price * Math.max(1, comboCount),
+      charmValue: (gift.charmValue || gift.price) * Math.max(1, comboCount),
+      comboCount: Math.max(1, comboCount),
+    });
+  };
+
   const handleSendGift = async (gift: StoreGiftItem): Promise<boolean> => {
     const targetUid = room.type === 'party' ? partyGiftTargetUid : undefined;
     const ok = await sendGiftInRoom(room, gift, pkSide, targetUid, 1);
     if (!ok) return false;
+    broadcastGiftRealtime(gift, 1, targetUid);
     setGiftTrayOpen(false);
     // Offer a quick on-stage Combo button for 5.5s if user still has coins for another hit
     if (privateUser.coins - gift.price >= gift.price) {
@@ -1451,7 +2052,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     comboCount: number
   ): Promise<boolean> => {
     const targetUid = room.type === 'party' ? partyGiftTargetUid : undefined;
-    return sendGiftInRoom(room, gift, pkSide, targetUid, comboCount);
+    const ok = await sendGiftInRoom(room, gift, pkSide, targetUid, comboCount);
+    if (ok) {
+      broadcastGiftRealtime(gift, comboCount, targetUid);
+    }
+    return ok;
   };
 
   const handleStageComboTap = () => {
@@ -1470,7 +2075,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       stageCombo.pkSide,
       stageCombo.partyRecipientUid,
       nextCount
-    );
+    ).then((ok) => {
+      if (ok) {
+        broadcastGiftRealtime(stageCombo.gift, nextCount, stageCombo.partyRecipientUid);
+      }
+    });
   };
 
   const openPartyGiftFor = (uid: string) => {
@@ -1616,7 +2225,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       });
     };
 
-    // Always include active Host, seated guests, and registered live viewers
+    // Always include active Host, seated guests, Firestore viewers, and real-time WS viewers
     upsert(room.hostId, {
       displayName: room.hostName,
       avatarUrl: room.hostAvatar,
@@ -1629,6 +2238,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       })
     );
     roomViewers.forEach((v) => upsert(v.uid, v));
+    wsRoomViewers.forEach((v) => upsert(v.uid, v));
 
     return Array.from(map.values()).sort((a, b) => {
       if (a.isHostUser) return -1;
@@ -1638,9 +2248,52 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       if (a.seatIndex !== null && b.seatIndex !== null) return a.seatIndex - b.seatIndex;
       return b.superVipLevel * 20 + b.vipLevel - (a.superVipLevel * 20 + a.vipLevel);
     });
-  }, [room.blockedUids, room.kickedUids, room.seats, room.hostId, room.hostName, room.hostAvatar, roomViewers, userProfileById]);
+  }, [room.blockedUids, room.kickedUids, room.seats, room.hostId, room.hostName, room.hostAvatar, roomViewers, wsRoomViewers, userProfileById]);
 
   const activeViewerCount = Math.max(liveParticipants.length, livePeerCount, 1);
+
+  // Derived 1v1 Co-Host & 5-Minute PK Perspective (Left = This Room's Host, Right = Partner Co-Host)
+  const isInCoHost1v1 = room.type === 'solo' && Boolean(activeCoHostLink);
+  const coHostIsRoomA = activeCoHostLink ? activeCoHostLink.roomAId === room.id : true;
+  const partnerHostUid = activeCoHostLink
+    ? coHostIsRoomA
+      ? activeCoHostLink.hostBUid
+      : activeCoHostLink.hostAUid
+    : '';
+  const partnerHostName = activeCoHostLink
+    ? coHostIsRoomA
+      ? activeCoHostLink.hostBName
+      : activeCoHostLink.hostAName
+    : '';
+  const partnerHostAvatar = activeCoHostLink
+    ? coHostIsRoomA
+      ? activeCoHostLink.hostBAvatar
+      : activeCoHostLink.hostAAvatar
+    : '';
+  const partnerHostLevel = activeCoHostLink
+    ? coHostIsRoomA
+      ? activeCoHostLink.hostBLevel
+      : activeCoHostLink.hostALevel
+    : 1;
+  const coHostPkActive = activeCoHostLink?.pkActive || null;
+  const coHostPkPending = activeCoHostLink?.pkPending || null;
+  const coHostLeftScore = coHostPkActive
+    ? coHostIsRoomA
+      ? coHostPkActive.hostAScore
+      : coHostPkActive.hostBScore
+    : 0;
+  const coHostRightScore = coHostPkActive
+    ? coHostIsRoomA
+      ? coHostPkActive.hostBScore
+      : coHostPkActive.hostAScore
+    : 0;
+  const coHostPkTotal = Math.max(1, coHostLeftScore + coHostRightScore);
+  const coHostLeftPct =
+    coHostLeftScore === 0 && coHostRightScore === 0
+      ? 50
+      : Math.max(10, Math.min(90, Math.round((coHostLeftScore / coHostPkTotal) * 100)));
+  const coHostPkMins = String(Math.floor(coHostPkSecondsLeft / 60)).padStart(2, '0');
+  const coHostPkSecs = String(coHostPkSecondsLeft % 60).padStart(2, '0');
 
   const selectedRoomUser = useMemo(() => {
     if (!selectedRoomUserUid) return null;
@@ -1812,6 +2465,10 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     mode: 'kick' | 'block'
   ) => {
     if (!isHost || target.isTargetHost) return;
+    if (target.profile.isOfficialModerator) {
+      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+      return;
+    }
     setCardBusy(true);
     try {
       const nextSeats = room.seats.filter((s) => s.uid !== target.uid);
@@ -1871,8 +2528,131 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     return { avatar, level, svip, vip, prof };
   };
 
+  const isSoloViewer = room.type === 'solo' && !isHost;
+
+  const spawnTapHeartAt = (clientX: number, clientY: number) => {
+    const heartId = `th_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const palette = ['#FB7185', '#F43F5E', '#F5C451', '#C084FC', '#F472B6'];
+    const color = palette[Math.floor(Math.random() * palette.length)];
+    setFloatingTapHearts((prev) => [
+      ...prev.slice(-22),
+      {
+        id: heartId,
+        x: clientX,
+        y: clientY,
+        color,
+        tilt: Math.round((Math.random() - 0.5) * 36),
+        scale: 0.95 + Math.random() * 0.4,
+      },
+    ]);
+    window.setTimeout(() => {
+      setFloatingTapHearts((prev) => prev.filter((h) => h.id !== heartId));
+    }, 1050);
+  };
+
+  const handleStageTapHeart = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (room.type !== 'solo') return;
+    if (
+      giftTrayOpen ||
+      hostControlsOpen ||
+      viewersSheetOpen ||
+      Boolean(selectedRoomUserUid) ||
+      hostExitOpen ||
+      leaderboardOpen ||
+      coHostModalOpen ||
+      Boolean(incomingCoHostInvite) ||
+      Boolean(incomingPkRequest)
+    ) {
+      return;
+    }
+    const targetEl = e.target as HTMLElement | null;
+    if (
+      targetEl?.closest(
+        'button, input, textarea, form, a, header, footer, [data-no-tap-heart="true"]'
+      )
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const isDoubleTap = now - lastStageTapAtRef.current <= 420;
+    const isBurstContinuation = now - lastTapBurstAtRef.current <= 1200;
+    lastStageTapAtRef.current = now;
+
+    if (isDoubleTap || isBurstContinuation) {
+      lastTapBurstAtRef.current = now;
+      setHeartsCount((c) => c + 1);
+      spawnTapHeartAt(e.clientX, e.clientY);
+      realtimeSocket.sendRoomHeart();
+    }
+  };
+
+  const handleShareBroadcast = async () => {
+    const origin =
+      typeof window !== 'undefined' && window.location.origin
+        ? window.location.origin
+        : 'https://angellive.app';
+    const shareUrl = `${origin}/?live=${encodeURIComponent(room.id)}`;
+    const shareTitle = `${room.hostName} is LIVE on Angel Live`;
+    const shareText = `Join ${room.hostName}'s live broadcast "${room.title}" on Angel Live!`;
+
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+        await navigator.share({
+          title: shareTitle,
+          text: shareText,
+          url: shareUrl,
+        });
+        showToast('Broadcast shared!', 'gold');
+        return;
+      }
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'AbortError') return;
+    }
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        showToast('Live broadcast link copied!', 'gold');
+        return;
+      }
+    } catch {
+      // Fallback below
+    }
+    showToast(`Share link: ${shareUrl}`, 'info');
+  };
+
   return (
-    <div className="fixed inset-0 z-50 w-screen h-[100dvh] min-h-[100dvh] bg-[#090612] overflow-hidden select-none">
+    <div
+      onPointerDown={handleStageTapHeart}
+      className="fixed inset-0 z-50 w-screen h-[100dvh] min-h-[100dvh] bg-[#090612] overflow-hidden select-none"
+    >
+      {/* Floating Full-Screen Tap-Tap Hearts Layer */}
+      {floatingTapHearts.length > 0 && (
+        <div className="pointer-events-none fixed inset-0 z-30 overflow-hidden">
+          <AnimatePresence>
+            {floatingTapHearts.map((h) => (
+              <motion.div
+                key={h.id}
+                initial={{ opacity: 0.98, scale: 0.4, x: h.x - 16, y: h.y - 16, rotate: h.tilt }}
+                animate={{
+                  opacity: 0,
+                  scale: h.scale * 1.45,
+                  x: h.x - 16 + h.tilt * 0.9,
+                  y: h.y - 150,
+                  rotate: h.tilt * 1.4,
+                }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.95, ease: [0.16, 1, 0.3, 1] }}
+                className="absolute top-0 left-0 drop-shadow-[0_4px_14px_rgba(244,63,94,0.65)]"
+              >
+                <Heart className="w-8 h-8" style={{ color: h.color, fill: h.color }} />
+              </motion.div>
+            ))}
+          </AnimatePresence>
+        </div>
+      )}
       {/* Hidden HTML5 Audio Player for Party Music */}
       <audio
         ref={audioRef}
@@ -1882,31 +2662,20 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
       {/* FULL-BLEED 100% EDGE-TO-EDGE BACKGROUND LAYER (Cover Photo / Full-Screen Live Video / PK Split) */}
       <div className="absolute inset-0 z-0 w-full h-full overflow-hidden">
-        {room.type === 'pk' ? (
+        {isInCoHost1v1 ? (
+          <div className="absolute inset-0 w-full h-full bg-gradient-to-b from-[#130B28] via-[#0B0718] to-[#07040F]" />
+        ) : room.type === 'pk' ? (
           <div className="absolute inset-0 w-full h-full grid grid-cols-2">
             <div className="relative w-full h-full overflow-hidden">
               {isHost && camOn && localMediaStream && localMediaStream.getVideoTracks().length > 0 ? (
-                <video
-                  ref={localPkVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.play().catch(() => undefined);
-                  }}
-                  className={`absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center ${
-                    cameraFacing === 'user' ? '-scale-x-100' : ''
-                  }`}
+                <LiveVideoView
+                  stream={localMediaStream}
+                  mirrored={cameraFacing === 'user'}
+                  className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
                 />
               ) : remoteVideoStreams[room.hostId] ? (
-                <video
-                  ref={remoteHostVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.play().catch(() => undefined);
-                  }}
+                <LiveVideoView
+                  stream={remoteVideoStreams[room.hostId]}
                   className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
                 />
               ) : (
@@ -1921,27 +2690,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </div>
             <div className="relative w-full h-full overflow-hidden border-l-2 border-[#F5C451]/70">
               {isPkChallenger && camOn && localMediaStream && localMediaStream.getVideoTracks().length > 0 ? (
-                <video
-                  ref={localPkVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.play().catch(() => undefined);
-                  }}
-                  className={`absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center ${
-                    cameraFacing === 'user' ? '-scale-x-100' : ''
-                  }`}
+                <LiveVideoView
+                  stream={localMediaStream}
+                  mirrored={cameraFacing === 'user'}
+                  className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
                 />
               ) : room.pkChallengerId && remoteVideoStreams[room.pkChallengerId] ? (
-                <video
-                  ref={remoteChallengerVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onLoadedMetadata={(e) => {
-                    e.currentTarget.play().catch(() => undefined);
-                  }}
+                <LiveVideoView
+                  stream={remoteVideoStreams[room.pkChallengerId]}
                   className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
                 />
               ) : (
@@ -1958,27 +2714,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         ) : (
           <div className="absolute inset-0 w-full h-full overflow-hidden">
             {camOn && isHost && localMediaStream && localMediaStream.getVideoTracks().length > 0 ? (
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                onLoadedMetadata={(e) => {
-                  e.currentTarget.play().catch(() => undefined);
-                }}
-                className={`absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center ${
-                  cameraFacing === 'user' ? '-scale-x-100' : ''
-                }`}
+              <LiveVideoView
+                stream={localMediaStream}
+                mirrored={cameraFacing === 'user'}
+                className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
               />
             ) : !isHost && room.type === 'solo' && remoteVideoStreams[room.hostId] ? (
-              <video
-                ref={remoteHostVideoRef}
-                autoPlay
-                playsInline
-                muted
-                onLoadedMetadata={(e) => {
-                  e.currentTarget.play().catch(() => undefined);
-                }}
+              <LiveVideoView
+                stream={remoteVideoStreams[room.hostId]}
                 className="absolute inset-0 block w-full h-full min-w-full min-h-full object-cover object-center"
               />
             ) : (
@@ -2029,10 +2772,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 showBlueTick={hasEffectiveBlueTick(hostProfile)}
               />
               <div className="min-w-0 text-left">
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1 flex-wrap">
                   <p className="text-[11px] font-bold text-white truncate max-w-[78px] sm:max-w-[140px]">
                     {room.hostName}
                   </p>
+                  {hostProfile?.isOfficialModerator && <OfficialModeratorBadge compact />}
                   {isKycVerified(hostProfile) && <KycVerifiedBadge compact />}
                 </div>
                 <p className="text-[9px] text-[#E4DCF5] font-mono-num flex items-center gap-1">
@@ -2082,8 +2826,37 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             )}
           </div>
 
-          {/* Right: Top 3 Party Contributors + X Exit */}
+          {/* Right: Official Moderator Shield + Solo Hearts / Party Contributors + X Exit */}
           <div className="flex items-center gap-1.5 shrink-0">
+            {isOfficialModerator && (
+              <button
+                type="button"
+                onClick={() => {
+                  setModActionReason('');
+                  setModPanelOpen(true);
+                }}
+                title="Official Moderator Room Controls"
+                aria-label="Open Official Moderator Controls"
+                className="h-8 sm:h-9 px-2.5 rounded-xl bg-gradient-to-r from-emerald-700/90 to-amber-700/85 hover:brightness-110 border border-emerald-400/70 text-[#ECFDF5] flex items-center gap-1 text-[10px] font-extrabold shadow-[0_0_14px_rgba(16,185,129,0.4)] cursor-pointer shrink-0"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-[#FDE68A]" />
+                <span>MOD</span>
+              </button>
+            )}
+
+            {room.type === 'solo' && (
+              <div
+                title="Live Tap-Tap Hearts"
+                aria-label={`${heartsCount} hearts`}
+                className="h-8 sm:h-9 px-2.5 rounded-xl bg-black/42 backdrop-blur-md border border-rose-400/35 text-white flex items-center gap-1.5 shadow-sm shrink-0"
+              >
+                <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 shrink-0" />
+                <span className="text-[11px] font-mono-num font-bold">
+                  {formatCompactNumber(heartsCount)}
+                </span>
+              </div>
+            )}
+
             {room.type === 'party' && (
               <button
                 type="button"
@@ -2228,6 +3001,210 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* SOLO LIVE 1v1 CO-HOST & 5-MINUTE PK SPLIT-SCREEN STAGE (Starts below top header, 52dvh height) */}
+        {isInCoHost1v1 && activeCoHostLink && (
+          <section className="shrink-0 w-full mt-1">
+            {/* Top 1v1 Bar: PK Action / End 1v1 OR Active 5-Minute PK Score Bar */}
+            {coHostPkActive ? (
+              <div className="px-2.5 pb-1.5 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-bold">
+                  <span className="font-mono-num text-[#F5C451] flex items-center gap-1">
+                    <Crown className="w-3 h-3" />
+                    {coHostLeftScore.toLocaleString()}
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-full bg-gradient-to-r from-[#D99B26]/35 via-[#F43F5E]/40 to-[#9B5CFF]/35 border border-[#F5C451]/60 text-white font-mono-num text-[11px] flex items-center gap-1 shadow">
+                    <Swords className="w-3 h-3 text-[#F5C451]" />
+                    PK {coHostPkMins}:{coHostPkSecs}
+                  </span>
+                  <span className="font-mono-num text-[#C084FC]">
+                    {coHostRightScore.toLocaleString()}
+                  </span>
+                </div>
+                <div className="h-2.5 rounded-full bg-[#1C1235] border border-white/15 overflow-hidden flex shadow-inner">
+                  <div
+                    style={{ width: `${coHostLeftPct}%` }}
+                    className="h-full bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#FDE047] transition-all duration-300"
+                  />
+                  <div
+                    style={{ width: `${100 - coHostLeftPct}%` }}
+                    className="h-full bg-gradient-to-r from-[#9B5CFF] via-[#C084FC] to-[#F43F5E] transition-all duration-300"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="px-2.5 pb-1.5 flex items-center justify-between gap-2">
+                <span className="px-2.5 py-1 rounded-xl bg-black/45 border border-[#F5C451]/35 text-[10px] font-bold text-[#F5C451] flex items-center gap-1">
+                  <Users className="w-3 h-3" />
+                  1v1 Co-Host Live
+                </span>
+                {isHost && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(coHostPkPending)}
+                      onClick={() => realtimeSocket.requestPk()}
+                      className={`h-7 px-3 rounded-xl text-[11px] font-extrabold flex items-center gap-1 transition-all ${
+                        coHostPkPending
+                          ? 'bg-[#9B5CFF]/35 border border-[#C084FC]/60 text-white/80 cursor-wait'
+                          : 'bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#F43F5E] text-[#140D04] shadow hover:brightness-110 active:scale-95 cursor-pointer'
+                      }`}
+                    >
+                      <Swords className="w-3.5 h-3.5" />
+                      {coHostPkPending ? 'PK Sent...' : 'PK'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => realtimeSocket.endCoHost()}
+                      className="h-7 px-2.5 rounded-xl bg-rose-500/25 hover:bg-rose-500/40 border border-rose-400/50 text-rose-100 text-[10px] font-bold cursor-pointer"
+                    >
+                      End 1v1
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 50%–55% Screen Height Dual Video Split Window */}
+            <div className="relative w-full h-[52dvh] max-h-[520px] min-h-[260px] grid grid-cols-2 border-y border-[#F5C451]/40 bg-[#0D081B] overflow-hidden shadow-2xl">
+              {/* LEFT HALF: Current Room's Host (Host A) */}
+              <div
+                className={`relative w-full h-full overflow-hidden transition-shadow ${
+                  speakingUids.has(room.hostId) ? 'ring-2 ring-inset ring-emerald-400/80' : ''
+                }`}
+              >
+                {isHost && camOn && localMediaStream && localMediaStream.getVideoTracks().length > 0 ? (
+                  <LiveVideoView
+                    stream={localMediaStream}
+                    mirrored={cameraFacing === 'user'}
+                    className="absolute inset-0 block w-full h-full object-cover object-center"
+                  />
+                ) : remoteVideoStreams[room.hostId] ? (
+                  <LiveVideoView
+                    stream={remoteVideoStreams[room.hostId]}
+                    className="absolute inset-0 block w-full h-full object-cover object-center"
+                  />
+                ) : (
+                  <img
+                    src={hostProfile?.avatarUrl || room.hostAvatar || effectiveCoverUrl}
+                    alt={room.hostName}
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                )}
+                <div className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/70 via-transparent to-black/25" />
+
+                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-1">
+                  <button
+                    type="button"
+                    onClick={() => openRoomUserCard(room.hostId)}
+                    className="min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/55 backdrop-blur-md border border-[#F5C451]/45 cursor-pointer"
+                  >
+                    <AngelAvatar
+                      src={hostProfile?.avatarUrl || room.hostAvatar}
+                      name={room.hostName}
+                      size="xs"
+                    />
+                    <span className="text-[10px] font-bold text-white truncate max-w-[82px]">
+                      {room.hostName}
+                    </span>
+                  </button>
+                  {speakingUids.has(room.hostId) && (
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399] shrink-0" />
+                  )}
+                </div>
+              </div>
+
+              {/* RIGHT HALF: Connected Partner Co-Host (Host B) */}
+              <div
+                className={`relative w-full h-full overflow-hidden border-l border-[#F5C451]/55 transition-shadow ${
+                  speakingUids.has(partnerHostUid) ? 'ring-2 ring-inset ring-emerald-400/80' : ''
+                }`}
+              >
+                {partnerHostUid && remoteVideoStreams[partnerHostUid] ? (
+                  <LiveVideoView
+                    stream={remoteVideoStreams[partnerHostUid]}
+                    className="absolute inset-0 block w-full h-full object-cover object-center"
+                  />
+                ) : (
+                  <img
+                    src={partnerHostAvatar || ASSETS.soloSinger}
+                    alt={partnerHostName}
+                    referrerPolicy="no-referrer"
+                    className="absolute inset-0 w-full h-full object-cover"
+                  />
+                )}
+                <div className="absolute inset-0 pointer-events-none bg-gradient-to-t from-black/70 via-transparent to-black/25" />
+
+                <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-1">
+                  <button
+                    type="button"
+                    onClick={() => openRoomUserCard(partnerHostUid)}
+                    className="min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/55 backdrop-blur-md border border-[#C084FC]/45 cursor-pointer"
+                  >
+                    <AngelAvatar
+                      src={partnerHostAvatar}
+                      name={partnerHostName}
+                      size="xs"
+                    />
+                    <div className="min-w-0 text-left">
+                      <p className="text-[10px] font-bold text-white truncate max-w-[78px]">
+                        {partnerHostName}
+                      </p>
+                      <p className="text-[8px] text-[#E5D4FF] font-mono-num leading-none">
+                        Co-Host · Lv.{partnerHostLevel}
+                      </p>
+                    </div>
+                  </button>
+                  {speakingUids.has(partnerHostUid) && (
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_10px_#34d399] shrink-0" />
+                  )}
+                </div>
+              </div>
+
+              {/* Center VS Emblem during active PK */}
+              {coHostPkActive && (
+                <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-gradient-to-tr from-[#D99B26] via-[#F43F5E] to-[#9B5CFF] border-2 border-white/90 flex items-center justify-center shadow-[0_0_24px_rgba(244,63,94,0.6)]">
+                  <span className="font-display text-xs font-black text-white">VS</span>
+                </div>
+              )}
+
+              {/* End-of-PK Result Overlay (8s) */}
+              <AnimatePresence>
+                {pkResultBanner && (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.88 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    exit={{ opacity: 0, scale: 0.9 }}
+                    className="absolute inset-0 z-20 flex items-center justify-center bg-black/60 backdrop-blur-[3px] p-4"
+                  >
+                    <div className="rounded-3xl bg-gradient-to-b from-[#251748] to-[#130B26] border border-[#F5C451]/65 px-6 py-4 text-center space-y-1.5 shadow-2xl max-w-xs w-full">
+                      <Trophy className="w-8 h-8 text-[#F5C451] mx-auto" />
+                      <h4 className="font-display text-base font-black text-white">
+                        {pkResultBanner.isDraw
+                          ? 'PK Draw!'
+                          : pkResultBanner.winnerUid === room.hostId
+                          ? 'Victory!'
+                          : `${pkResultBanner.winnerName} Wins!`}
+                      </h4>
+                      <p className="text-xs font-mono-num text-[#F5C451] font-bold">
+                        {(coHostIsRoomA
+                          ? pkResultBanner.hostAScore
+                          : pkResultBanner.hostBScore
+                        ).toLocaleString()}{' '}
+                        vs{' '}
+                        {(coHostIsRoomA
+                          ? pkResultBanner.hostBScore
+                          : pkResultBanner.hostAScore
+                        ).toLocaleString()}
+                      </p>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          </section>
+        )}
 
         {/* 1v1 PK Battle Score Bar */}
         {room.type === 'pk' && (
@@ -2712,7 +3689,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               const isRegularComment = m.senderId !== 'system';
               const canEdit = isMine && isRegularComment;
               const canDelete =
-                m.senderId !== 'system' && (isMine || isHost || isSuperAdmin);
+                m.senderId !== 'system' &&
+                (isMine || isHost || isSuperAdmin || isOfficialModerator);
+              const isSenderMod = Boolean(
+                m.senderIsModerator || userProfileById.get(m.senderId)?.isOfficialModerator
+              );
 
               // Regular Comment Row: DP + Name + Level + VIP/SVIP on top, comment text below
               const isEditingThis = editingMsgId === m.id;
@@ -2744,7 +3725,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                     </button>
 
                     <div className="min-w-0 flex-1">
-                      {/* Header line: Name + Level + VIP/SVIP + Edit/Delete */}
+                      {/* Header line: Name + Mod Badge + Level + VIP/SVIP + Edit/Delete */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1 flex-wrap min-w-0">
                           <button
@@ -2758,6 +3739,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                             {m.senderName}
                             {m.senderBlueTick && <BlueTickBadge size="xs" />}
                           </button>
+                          {isSenderMod && <OfficialModeratorBadge compact />}
                           {m.senderId !== 'system' && (
                             <span className="px-1 py-[0.5px] rounded bg-[#9B5CFF]/35 text-[#F1E8FF] text-[8px] font-bold font-mono-num">
                               Lv.{level}
@@ -2854,8 +3836,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           </div>
         </section>
 
-        {/* Sleek Transparent Comment Composer (pops up cleanly above single-row bottom bar when tapped) */}
-        {chatComposerOpen && (
+        {/* Sleek Transparent Comment Composer (Host / Party / PK popup; Solo Live Viewer uses inline bar below) */}
+        {chatComposerOpen && !isSoloViewer && (
           <form
             onSubmit={handleSendChat}
             className="shrink-0 px-2.5 sm:px-4 pb-1.5 flex items-center gap-1.5"
@@ -2892,7 +3874,98 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           </form>
         )}
 
-        {/* BOTTOM ~5% SINGLE-ROW TRANSPARENT CONTROL BAR (ALL BUTTONS IN ONE COMPACT LINE ON MOBILE & WEB!) */}
+        {/* BOTTOM CONTROL BAR: Clean Solo Live Viewer Bar (Comment Bar + Share Broadcast + Gift Box) vs Full Host / Party Controls */}
+        {isSoloViewer ? (
+          <footer className="shrink-0 px-2.5 sm:px-4 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-2 flex-nowrap">
+            {/* 1. Inline Comment Bar */}
+            <form
+              onSubmit={handleSendChat}
+              className="flex-1 min-w-0 h-10 px-3 rounded-2xl bg-black/48 backdrop-blur-md border border-white/18 focus-within:border-[#F5C451]/70 flex items-center gap-2 transition-colors"
+            >
+              <MessageCircle className="w-4 h-4 text-white/65 shrink-0" />
+              <input
+                ref={chatInputRef}
+                type="text"
+                maxLength={300}
+                disabled={Boolean(room.chatLocked && !isSuperAdmin)}
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={
+                  room.chatLocked && !isSuperAdmin
+                    ? 'Comments locked by Host...'
+                    : 'Say something...'
+                }
+                className="flex-1 min-w-0 bg-transparent text-xs text-white placeholder:text-white/60 focus:outline-none"
+              />
+              {chatInput.trim().length > 0 && (
+                <button
+                  type="submit"
+                  aria-label="Send comment"
+                  className="w-7 h-7 rounded-xl bg-gradient-to-r from-[#9B5CFF] to-[#C084FC] text-white flex items-center justify-center cursor-pointer shrink-0 shadow"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </form>
+
+            {/* 2. Share Broadcast */}
+            <button
+              type="button"
+              onClick={() => void handleShareBroadcast()}
+              title="Share Live Broadcast"
+              aria-label="Share Live Broadcast"
+              className="w-10 h-10 sm:w-auto sm:px-3 rounded-xl bg-black/45 backdrop-blur-md border border-white/18 hover:border-[#F5C451]/60 text-white flex items-center justify-center gap-1.5 active:scale-95 transition-all cursor-pointer shrink-0"
+            >
+              <Share2 className="w-4 h-4 text-[#F5C451]" />
+              <span className="hidden sm:inline text-[11px] font-semibold">Share</span>
+            </button>
+
+            {/* 3. Gift Box (+ Floating Rapid Stage Combo Button right above when active) */}
+            <div className="relative shrink-0">
+              <AnimatePresence>
+                {stageCombo && privateUser.coins >= stageCombo.gift.price && (
+                  <motion.button
+                    key="stage-combo-btn"
+                    type="button"
+                    initial={{ opacity: 0, scale: 0.7, y: 12 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.7, y: 12 }}
+                    whileTap={{ scale: 0.9 }}
+                    onClick={handleStageComboTap}
+                    title={`Rapid Combo ${stageCombo.gift.name} (${stageCombo.gift.price.toLocaleString()} Coins)`}
+                    className="absolute bottom-[calc(100%+10px)] right-0 z-30 flex items-center gap-1.5 pl-1.5 pr-3 py-1.5 rounded-2xl bg-gradient-to-r from-[#7C3AED] via-[#A855F7] to-[#F5C451] text-white shadow-[0_6px_26px_rgba(168,85,247,0.6)] border border-[#F5C451]/70 cursor-pointer whitespace-nowrap"
+                  >
+                    <GiftThumbnail
+                      gift={stageCombo.gift}
+                      sizeClass="w-7 h-7 shrink-0"
+                      iconClass="w-3.5 h-3.5"
+                    />
+                    <div className="text-left leading-tight">
+                      <div className="flex items-center gap-0.5 text-[11px] font-black tracking-wide">
+                        <Zap className="w-3 h-3 fill-current text-[#FEF08A]" />
+                        <span>COMBO ×{stageCombo.count}</span>
+                      </div>
+                      <p className="text-[9px] font-mono-num font-bold text-[#FEF08A]">
+                        {stageCombo.gift.price.toLocaleString()} Coins
+                      </p>
+                    </div>
+                  </motion.button>
+                )}
+              </AnimatePresence>
+
+              <button
+                type="button"
+                onClick={() => setGiftTrayOpen(true)}
+                title="Send Gift"
+                aria-label="Send Gift"
+                className="w-10 h-10 sm:w-auto sm:px-3.5 rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] font-extrabold text-xs flex items-center justify-center gap-1 shadow-[0_4px_18px_rgba(245,196,81,0.4)] hover:brightness-110 active:scale-95 transition-all cursor-pointer shrink-0"
+              >
+                <Gift className="w-4 h-4" />
+                <span className="hidden sm:inline">Gift</span>
+              </button>
+            </div>
+          </footer>
+        ) : (
         <footer className="shrink-0 px-2 sm:px-4 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-1 flex-nowrap">
           {/* 1. Comment Trigger */}
           <button
@@ -3044,6 +4117,27 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </>
           )}
 
+          {/* Solo Live Host Co-Host Invite Button (Only visible to Solo Live Host when not yet in 1v1) */}
+          {room.type === 'solo' && isHost && !isInCoHost1v1 && (
+            <button
+              type="button"
+              onClick={() => setCoHostModalOpen(true)}
+              title="Invite Active Solo Host for 1v1 Co-Host"
+              aria-label="Invite Co-Host"
+              className={`relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                outgoingCoHostInvite
+                  ? 'bg-[#9B5CFF]/45 border-[#C084FC] text-white'
+                  : 'bg-gradient-to-r from-[#9B5CFF]/35 to-[#D99B26]/35 border-[#C084FC]/60 hover:border-[#F5C451] text-[#FDE047]'
+              }`}
+            >
+              <UserPlus className="w-4 h-4" />
+              <span className="hidden sm:inline text-[11px] font-bold text-white">Co-Host</span>
+              {outgoingCoHostInvite && (
+                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#F5C451] animate-pulse" />
+              )}
+            </button>
+          )}
+
           {/* 7. NEW HOST CONTROLS BUTTON (VIP Seat, Invite, Kick, Block, Clear Chat, Broadcast Settings) */}
           {isHost && (
             <button
@@ -3058,24 +4152,29 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </button>
           )}
 
-          {/* 8. Like / Heart */}
-          <button
-            type="button"
-            onClick={() => setHeartsCount((c) => c + 1)}
-            title="Send Like"
-            aria-label="Send Like"
-            className="relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-rose-400/60 text-white flex items-center justify-center gap-1 active:scale-95 transition-all cursor-pointer shrink-0"
-          >
-            <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
-            <span className="hidden sm:inline text-[11px] font-mono-num font-bold">
-              {heartsCount}
-            </span>
-            {heartsCount > 0 && (
-              <span className="sm:hidden absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full bg-rose-500 text-white text-[8px] font-mono-num font-bold flex items-center justify-center">
-                {heartsCount > 99 ? '99+' : heartsCount}
+          {/* 8. Like / Heart (Party & PK — Solo Live uses full-screen Tap-Tap & upper header counter) */}
+          {room.type !== 'solo' && (
+            <button
+              type="button"
+              onClick={() => {
+                setHeartsCount((c) => c + 1);
+                realtimeSocket.sendRoomHeart();
+              }}
+              title="Send Like"
+              aria-label="Send Like"
+              className="relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-rose-400/60 text-white flex items-center justify-center gap-1 active:scale-95 transition-all cursor-pointer shrink-0"
+            >
+              <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
+              <span className="hidden sm:inline text-[11px] font-mono-num font-bold">
+                {heartsCount}
               </span>
-            )}
-          </button>
+              {heartsCount > 0 && (
+                <span className="sm:hidden absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full bg-rose-500 text-white text-[8px] font-mono-num font-bold flex items-center justify-center">
+                  {heartsCount > 99 ? '99+' : heartsCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {/* 9. Send Gift (+ Floating Rapid Stage Combo Button right above when active) */}
           <div className="relative shrink-0">
@@ -3122,6 +4221,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </button>
           </div>
         </footer>
+        )}
       </div>
 
       {/* Host Controls Sheet (VIP Seat Assignment, Seat Invites, Kick/Block, Clear History, Broadcast Settings) */}
@@ -3210,6 +4310,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           <p className="text-xs font-bold text-white truncate max-w-[140px]">
                             {p.displayName}
                           </p>
+                          {userProfileById.get(p.uid)?.isOfficialModerator && (
+                            <OfficialModeratorBadge compact />
+                          )}
                           <span className="px-1.5 py-[0.5px] rounded bg-[#9B5CFF]/35 text-[#F1E8FF] text-[9px] font-bold font-mono-num">
                             Lv.{p.level}
                           </span>
@@ -3267,10 +4370,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   showBlueTick={selectedRoomUser.blueTick}
                 />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <h3 className="font-display text-base font-extrabold text-white truncate">
                       {selectedRoomUser.displayName}
                     </h3>
+                    {selectedRoomUser.profile.isOfficialModerator && (
+                      <OfficialModeratorBadge compact />
+                    )}
                     {isKycVerified(selectedRoomUser.profile) && <KycVerifiedBadge compact />}
                   </div>
                   <p className="text-[11px] text-[#A99DC9] truncate">
@@ -3299,7 +4405,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedRoomUserUid(null)}
+                onClick={() => {
+                  setCardModAction(null);
+                  setCardModReason('');
+                  setSelectedRoomUserUid(null);
+                }}
                 aria-label="Close user card"
                 className="w-8 h-8 rounded-xl bg-white/8 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer shrink-0"
               >
@@ -3435,28 +4545,377 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                     </button>
                   ) : null}
 
-                  <button
-                    type="button"
-                    disabled={cardBusy}
-                    onClick={() => void handleCardKickOrBlock(selectedRoomUser, 'kick')}
-                    className="min-h-[40px] px-2.5 rounded-xl bg-rose-500/18 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    <UserX className="w-3.5 h-3.5" />
-                    Kick
-                  </button>
+                  {selectedRoomUser.profile.isOfficialModerator ? (
+                    <div className="col-span-2 rounded-xl bg-emerald-500/12 border border-emerald-400/40 px-3 py-2 text-[11px] text-emerald-200 font-bold flex items-center justify-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-300" />
+                      Official Moderator — Protected from Kick &amp; Block
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={cardBusy}
+                        onClick={() => void handleCardKickOrBlock(selectedRoomUser, 'kick')}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-rose-500/18 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <UserX className="w-3.5 h-3.5" />
+                        Kick
+                      </button>
 
-                  <button
-                    type="button"
-                    disabled={cardBusy}
-                    onClick={() => void handleCardKickOrBlock(selectedRoomUser, 'block')}
-                    className="min-h-[40px] px-2.5 rounded-xl bg-rose-600/30 hover:bg-rose-600/45 border border-rose-500/55 text-rose-100 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
-                  >
-                    <Ban className="w-3.5 h-3.5" />
-                    Block
-                  </button>
+                      <button
+                        type="button"
+                        disabled={cardBusy}
+                        onClick={() => void handleCardKickOrBlock(selectedRoomUser, 'block')}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-rose-600/30 hover:bg-rose-600/45 border border-rose-500/55 text-rose-100 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        Block
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             )}
+
+            {/* Official Moderator On-the-Spot Actions (Warn, 24h Live Ban, Suspend) */}
+            {isOfficialModerator &&
+              !selectedRoomUser.isSelf &&
+              (!selectedRoomUser.profile.isOfficialModerator || isSuperAdmin) && (
+                <div className="pt-3 border-t border-emerald-400/25 space-y-2.5">
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    Official Moderator Actions
+                  </p>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardModAction((prev) => (prev === 'warn' ? null : 'warn'))
+                      }
+                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                        cardModAction === 'warn'
+                          ? 'bg-amber-500 text-[#140D04] border-amber-400'
+                          : 'bg-amber-500/18 border-amber-400/40 text-amber-200'
+                      }`}
+                    >
+                      <AlertTriangle className="w-3 h-3" />
+                      Warn
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardModAction((prev) => (prev === 'liveban' ? null : 'liveban'))
+                      }
+                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                        cardModAction === 'liveban'
+                          ? 'bg-rose-500 text-white border-rose-400'
+                          : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
+                      }`}
+                    >
+                      <VideoOff className="w-3 h-3" />
+                      24h Ban
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCardModAction((prev) => (prev === 'suspend' ? null : 'suspend'))
+                      }
+                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                        cardModAction === 'suspend'
+                          ? 'bg-red-600 text-white border-red-400'
+                          : 'bg-red-600/25 border-red-500/50 text-red-100'
+                      }`}
+                    >
+                      <Ban className="w-3 h-3" />
+                      Suspend
+                    </button>
+                  </div>
+
+                  {cardModAction && (
+                    <div className="rounded-xl bg-[#0D0919] border border-white/12 p-2.5 space-y-2">
+                      <input
+                        type="text"
+                        maxLength={200}
+                        value={cardModReason}
+                        onChange={(e) => setCardModReason(e.target.value)}
+                        placeholder={
+                          cardModAction === 'warn'
+                            ? 'Warning reason...'
+                            : cardModAction === 'liveban'
+                            ? '24h Live Ban reason...'
+                            : 'Suspension reason...'
+                        }
+                        className="w-full min-h-[36px] px-3 rounded-lg bg-[#151026] border border-white/12 text-xs text-white placeholder:text-[#7E72A3]"
+                      />
+                      <button
+                        type="button"
+                        disabled={cardBusy}
+                        onClick={async () => {
+                          setCardBusy(true);
+                          try {
+                            let ok = false;
+                            if (cardModAction === 'warn') {
+                              ok = await moderatorIssueWarning(
+                                selectedRoomUser.uid,
+                                cardModReason,
+                                room.id
+                              );
+                            } else if (cardModAction === 'liveban') {
+                              ok = await moderatorLiveBan24h(
+                                selectedRoomUser.uid,
+                                cardModReason,
+                                room.id
+                              );
+                              if (ok && selectedRoomUser.isTargetHost) {
+                                onClose();
+                              }
+                            } else if (cardModAction === 'suspend') {
+                              ok = await moderatorSuspendUser(
+                                selectedRoomUser.uid,
+                                cardModReason,
+                                72
+                              );
+                              if (ok && selectedRoomUser.isTargetHost) {
+                                onClose();
+                              }
+                            }
+                            if (ok) {
+                              setCardModAction(null);
+                              setCardModReason('');
+                              setSelectedRoomUserUid(null);
+                            }
+                          } finally {
+                            setCardBusy(false);
+                          }
+                        }}
+                        className="w-full min-h-[36px] rounded-lg bg-gradient-to-r from-emerald-600 to-amber-500 text-[#0B0814] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                      >
+                        {cardBusy
+                          ? 'Applying...'
+                          : cardModAction === 'warn'
+                          ? 'Send Official Warning Now'
+                          : cardModAction === 'liveban'
+                          ? 'Confirm 24-Hour Live Ban'
+                          : 'Suspend User On the Spot'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+          </div>
+        </div>
+      )}
+
+      {/* Official Moderator Room Control Sheet (Available in BOTH Solo Live & Party Rooms) */}
+      {isOfficialModerator && modPanelOpen && (
+        <div
+          className="fixed inset-0 z-[76] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4"
+          onClick={() => setModPanelOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-[#130E24] border border-emerald-400/50 p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="font-display text-sm font-extrabold text-white truncate">
+                    Official Moderator Panel
+                  </h3>
+                  <p className="text-[11px] text-emerald-300 truncate">
+                    Room: {room.title} · Host: {room.hostName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setModPanelOpen(false)}
+                className="w-8 h-8 rounded-xl bg-white/8 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Reason Input + Quick Presets */}
+            <div className="space-y-2">
+              <label className="text-[11px] font-semibold text-[#C8BEE3] block">
+                Moderation Reason (for Warning, 24h Live Ban, or Suspend)
+              </label>
+              <input
+                type="text"
+                maxLength={200}
+                value={modActionReason}
+                onChange={(e) => setModActionReason(e.target.value)}
+                placeholder="Enter reason (e.g. Abusive behavior, policy violation)..."
+                className="w-full min-h-[40px] px-3.5 rounded-xl bg-[#0B0814] border border-white/14 text-xs text-white placeholder:text-[#7E72A3]"
+              />
+              <div className="flex flex-wrap gap-1.5">
+                {['Abusive language', 'Inappropriate content', 'Harassment', 'Spam / Scam'].map(
+                  (preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setModActionReason(preset)}
+                      className="px-2 py-1 rounded-lg bg-white/6 hover:bg-white/12 text-[10px] text-[#D7CEF0] cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            {/* Room Actions */}
+            <div className="space-y-2">
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={async () => {
+                  setModBusy(true);
+                  try {
+                    const cleared = await moderatorClearRoomChat(room.id);
+                    if (cleared >= 0) setMessages([]);
+                  } finally {
+                    setModBusy(false);
+                  }
+                }}
+                className="w-full min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/15 border border-white/12 text-white text-xs font-bold flex items-center justify-between cursor-pointer disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Trash2 className="w-4 h-4 text-[#F5C451]" />
+                  Clear All Room Comment History
+                </span>
+                <span className="text-[10px] text-[#9B8FC0]">Instant</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={modBusy}
+                onClick={async () => {
+                  setModBusy(true);
+                  try {
+                    realtimeSocket.sendPartyForceClose(room.id);
+                    await endLiveRoom(room.id, false);
+                    setModPanelOpen(false);
+                    onClose();
+                  } finally {
+                    setModBusy(false);
+                  }
+                }}
+                className="w-full min-h-[42px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-100 text-xs font-extrabold flex items-center justify-between cursor-pointer disabled:opacity-50"
+              >
+                <span className="flex items-center gap-2">
+                  <Square className="w-4 h-4 text-rose-300" />
+                  Force End {room.type === 'party' ? 'Party Room' : 'Live Broadcast'} Now
+                </span>
+                <span className="text-[10px] text-rose-200">Close</span>
+              </button>
+            </div>
+
+            {/* Host Discipline Actions (Hidden if target Host is self or protected Official Mod) */}
+            {room.hostId !== currentUser.uid &&
+              (!hostProfile?.isOfficialModerator || isSuperAdmin) && (
+                <div className="pt-3 border-t border-white/10 space-y-2.5">
+                  <p className="text-[10px] font-bold uppercase tracking-wider text-[#F5C451]">
+                    Actions Against Host ({room.hostName})
+                  </p>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={modBusy}
+                      onClick={async () => {
+                        setModBusy(true);
+                        try {
+                          const ok = await moderatorIssueWarning(
+                            room.hostId,
+                            modActionReason,
+                            room.id
+                          );
+                          if (ok) setModPanelOpen(false);
+                        } finally {
+                          setModBusy(false);
+                        }
+                      }}
+                      className="min-h-[42px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-400/45 text-amber-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <AlertTriangle className="w-4 h-4" />
+                      Warn Host
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={modBusy}
+                      onClick={async () => {
+                        setModBusy(true);
+                        try {
+                          const ok = await moderatorLiveBan24h(
+                            room.hostId,
+                            modActionReason,
+                            room.id
+                          );
+                          if (ok) {
+                            setModPanelOpen(false);
+                            onClose();
+                          }
+                        } finally {
+                          setModBusy(false);
+                        }
+                      }}
+                      className="min-h-[42px] px-3 rounded-xl bg-rose-600/30 hover:bg-rose-600/45 border border-rose-500/55 text-rose-100 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <VideoOff className="w-4 h-4" />
+                      24h Live Ban
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={modSuspendHours}
+                      onChange={(e) =>
+                        setModSuspendHours(Number(e.target.value) as 24 | 72 | 168)
+                      }
+                      className="min-h-[42px] px-2.5 rounded-xl bg-[#0B0814] border border-white/15 text-xs font-bold text-white"
+                    >
+                      <option value={24}>24 Hours</option>
+                      <option value={72}>3 Days</option>
+                      <option value={168}>7 Days</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={modBusy}
+                      onClick={async () => {
+                        setModBusy(true);
+                        try {
+                          const ok = await moderatorSuspendUser(
+                            room.hostId,
+                            modActionReason,
+                            modSuspendHours
+                          );
+                          if (ok) {
+                            setModPanelOpen(false);
+                            onClose();
+                          }
+                        } finally {
+                          setModBusy(false);
+                        }
+                      }}
+                      className="flex-1 min-h-[42px] px-3 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:brightness-110 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Ban className="w-4 h-4" />
+                      Suspend Host Immediately
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            <p className="text-[10px] text-[#9B8FC0] text-center">
+              Tip: Tap any viewer, seated guest, or commenter to Warn, 24h Live Ban, or Suspend
+              them directly.
+            </p>
           </div>
         </div>
       )}
@@ -3489,12 +4948,15 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 closingRoomRef.current = true;
                 handleStopMusic();
                 setHostExitOpen(false);
+                if (room.type === 'party') {
+                  realtimeSocket.sendPartyForceClose(roomIdToEnd);
+                }
                 onClose();
                 void endLiveRoom(roomIdToEnd);
               }}
               className="w-full min-h-[46px] rounded-xl bg-rose-600 hover:bg-rose-500 text-sm font-bold text-white cursor-pointer"
             >
-              End Live &amp; Close Room
+              {room.type === 'party' ? 'End Party & Close Room' : 'End Live & Close Room'}
             </button>
             <button
               type="button"
@@ -3502,12 +4964,22 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 postLeaveNotice();
                 handleStopMusic();
                 setHostExitOpen(false);
-                scheduleHostRoomAutoClose(room.id, 4000);
+                if (room.type === 'party') {
+                  if (otherOccupantsCount === 0) {
+                    scheduleHostRoomAutoClose(room.id, 5000, { onlyIfEmpty: true });
+                  }
+                } else {
+                  scheduleHostRoomAutoClose(room.id, 4000);
+                }
                 onClose();
               }}
-              className="w-full min-h-[44px] rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-white cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl bg-white/8 hover:bg-white/14 text-xs font-semibold text-white cursor-pointer px-3"
             >
-              Leave Room (Auto-Closes in 5s)
+              {room.type === 'party'
+                ? otherOccupantsCount > 0
+                  ? `Leave Room (Stays Open for ${otherOccupantsCount} ${otherOccupantsCount === 1 ? 'person' : 'people'})`
+                  : 'Leave Room (Empty — Auto-Closes in 5s)'
+                : 'Leave Room (Auto-Closes in 5s)'}
             </button>
             <button
               type="button"
@@ -3556,6 +5028,127 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         onSelectTheme={(url) => void updateRoomCover(room.id, url)}
         onSelectDevicePhoto={(localUrl) => void updateRoomCover(room.id, room.coverUrl, localUrl)}
       />
+
+      {/* Solo Live Co-Host 1v1 Invite Modal (Lists ONLY Active Solo Hosts) */}
+      <CoHostInviteModal
+        open={coHostModalOpen}
+        onClose={() => setCoHostModalOpen(false)}
+        eligibleHosts={eligibleCoHosts}
+        outgoingInvite={outgoingCoHostInvite}
+        onInviteHost={(targetRoomId) => realtimeSocket.sendCoHostInvite(targetRoomId)}
+        onCancelInvite={(inviteId) => realtimeSocket.cancelCoHostInvite(inviteId)}
+        onRefreshList={() => realtimeSocket.listEligibleCoHosts()}
+      />
+
+      {/* Incoming Solo Co-Host 1v1 Invite Popup (30s Countdown + Accept / Reject) */}
+      <AnimatePresence>
+        {incomingCoHostInvite && isHost && (
+          <motion.div
+            initial={{ opacity: 0, y: -24, scale: 0.94 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -24, scale: 0.94 }}
+            className="fixed top-[max(4rem,calc(env(safe-area-inset-top)+3.25rem))] left-3 right-3 z-[80] max-w-sm mx-auto"
+          >
+            <div className="rounded-3xl bg-[#18102B]/96 backdrop-blur-xl border border-[#F5C451]/60 p-4 shadow-[0_14px_40px_rgba(0,0,0,0.65)] space-y-3">
+              <div className="flex items-center gap-3">
+                <AngelAvatar
+                  src={incomingCoHostInvite.fromAvatar}
+                  name={incomingCoHostInvite.fromName}
+                  size="sm"
+                />
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-extrabold text-[#F5C451]">
+                    1v1 Co-Host Invitation
+                  </p>
+                  <p className="text-xs font-bold text-white truncate">
+                    {incomingCoHostInvite.fromName} invited you to go 1v1 Live!
+                  </p>
+                  <p className="text-[10px] text-[#C8BEE3] font-mono-num flex items-center gap-1 mt-0.5">
+                    <Clock className="w-3 h-3 text-[#F5C451]" />
+                    Expires in {incomingInviteSeconds}s
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    realtimeSocket.respondCoHostInvite(incomingCoHostInvite.id, 'reject');
+                    setIncomingCoHostInvite(null);
+                  }}
+                  className="min-h-[38px] rounded-xl bg-white/10 hover:bg-rose-500/30 border border-white/15 text-xs font-bold text-white cursor-pointer"
+                >
+                  Reject
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    realtimeSocket.respondCoHostInvite(incomingCoHostInvite.id, 'accept');
+                    setIncomingCoHostInvite(null);
+                  }}
+                  className="min-h-[38px] rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] text-xs font-extrabold shadow cursor-pointer"
+                >
+                  Accept 1v1
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Incoming 5-Minute PK Battle Request Popup (Accept / Reject) */}
+      <AnimatePresence>
+        {incomingPkRequest && isHost && isInCoHost1v1 && (
+          <motion.div
+            initial={{ opacity: 0, y: -24, scale: 0.94 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -24, scale: 0.94 }}
+            className="fixed top-[max(4rem,calc(env(safe-area-inset-top)+3.25rem))] left-3 right-3 z-[80] max-w-sm mx-auto"
+          >
+            <div className="rounded-3xl bg-gradient-to-b from-[#2A1445]/96 to-[#160C28]/96 backdrop-blur-xl border border-[#F5C451]/70 p-4 shadow-[0_14px_40px_rgba(0,0,0,0.7)] space-y-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-[#D99B26] via-[#F43F5E] to-[#9B5CFF] flex items-center justify-center text-white shrink-0 shadow">
+                  <Swords className="w-5 h-5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-extrabold text-[#F5C451]">
+                    5-Minute PK Challenge!
+                  </p>
+                  <p className="text-xs font-bold text-white truncate">
+                    {incomingPkRequest.fromName} wants to start a 5-min PK Battle
+                  </p>
+                  <p className="text-[10px] text-[#C8BEE3] font-mono-num flex items-center gap-1 mt-0.5">
+                    <Clock className="w-3 h-3 text-[#F5C451]" />
+                    Respond in {incomingPkSeconds}s
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    realtimeSocket.respondPk('reject');
+                    setIncomingPkRequest(null);
+                  }}
+                  className="min-h-[38px] rounded-xl bg-white/10 hover:bg-rose-500/30 border border-white/15 text-xs font-bold text-white cursor-pointer"
+                >
+                  Reject
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    realtimeSocket.respondPk('accept');
+                    setIncomingPkRequest(null);
+                  }}
+                  className="min-h-[38px] rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#F43F5E] text-[#140D04] text-xs font-extrabold shadow cursor-pointer"
+                >
+                  Accept PK (5m)
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Gift Tray Modal */}
       <GiftTrayModal

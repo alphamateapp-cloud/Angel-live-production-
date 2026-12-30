@@ -160,3 +160,42 @@ export const VipRibbonBadge: React.FC<VipRibbonBadgeProps> = ({
     </span>
   );
 };
+
+interface OfficialModeratorBadgeProps {
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * Permanent Angel Live Official Moderator badge displayed beside Moderator names everywhere.
+ */
+export const OfficialModeratorBadge: React.FC<OfficialModeratorBadgeProps> = ({
+  compact = false,
+  className = '',
+}) => {
+  return (
+    <span
+      title="Angel Live Official Moderator"
+      aria-label="Official Moderator"
+      className={`relative inline-flex items-center shrink-0 rounded-md border border-emerald-400/70 bg-gradient-to-r from-[#064E3B] via-[#047857] to-[#B45309] text-[#ECFDF5] font-extrabold tracking-wide whitespace-nowrap select-none overflow-hidden shadow-[0_2px_10px_rgba(16,185,129,0.45)] ${
+        compact ? 'h-[18px] px-1.5 text-[9px] gap-1' : 'h-[22px] px-2 text-[10px] gap-1'
+      } ${className}`}
+    >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[45%] bg-white/15"
+      />
+      <ShieldCheck
+        className={
+          compact
+            ? 'w-2.5 h-2.5 text-[#FDE68A] relative z-10 shrink-0'
+            : 'w-3 h-3 text-[#FDE68A] relative z-10 shrink-0'
+        }
+      />
+      <span className="relative z-10">
+        {compact ? 'Official Mod' : 'Official Moderator'}
+      </span>
+    </span>
+  );
+};
+

@@ -12,6 +12,11 @@ import {
 } from 'firebase/firestore';
 import { auth, clampString, db, sanitizeId } from '../firebase';
 import { apiUrl } from '../config/api';
+import {
+  realtimeSocket,
+  type WsRtcPeer,
+  type WsRtcSignal,
+} from './realtimeSocket';
 
 export type WebRtcConnectionState =
   | 'idle'
@@ -137,6 +142,31 @@ function findTransceiverByKind(
   return null;
 }
 
+function preferHighQualityOpus(sdp: string): string {
+  if (!sdp) return sdp;
+  const opusMatch = sdp.match(/a=rtpmap:(\d+)\s+opus\/48000\/2/i);
+  if (!opusMatch) return sdp;
+  const pt = opusMatch[1];
+  const fmtpRegex = new RegExp(`a=fmtp:${pt}\\s+([^\\r\\n]+)`, 'i');
+  if (fmtpRegex.test(sdp)) {
+    return sdp.replace(fmtpRegex, (_m, existing: string) => {
+      const cleaned = existing
+        .replace(/;?\s*usedtx=\d+/gi, '')
+        .replace(/;?\s*useinbandfec=\d+/gi, '')
+        .replace(/;?\s*maxaveragebitrate=\d+/gi, '')
+        .replace(/;?\s*minptime=\d+/gi, '')
+        .trim()
+        .replace(/^;|;$/g, '');
+      const prefix = cleaned ? `${cleaned};` : '';
+      return `a=fmtp:${pt} ${prefix}minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000`;
+    });
+  }
+  return sdp.replace(
+    new RegExp(`(a=rtpmap:${pt}\\s+opus\\/48000\\/2\\r?\\n)`, 'i'),
+    `$1a=fmtp:${pt} minptime=10;useinbandfec=1;usedtx=0;maxaveragebitrate=64000\r\n`
+  );
+}
+
 /**
  * Pure Built-in WebRTC Mesh & Broadcast Engine (Zero Agora / Zero SFU required).
  * Uses Firebase Firestore subcollections (`/rooms/{roomId}/rtc_peers` and
@@ -154,6 +184,8 @@ export class WebRtcRoomClient {
 
   private iceServers: RTCIceServer[] = DEFAULT_ICE_SERVERS;
   private peers = new Map<string, PeerEntry>();
+  private firestorePeerDocs = new Map<string, RoomRtcPeerDoc>();
+  private wsPeerDocs = new Map<string, RoomRtcPeerDoc>();
   private knownPeerDocs = new Map<string, RoomRtcPeerDoc>();
   private processedSignalIds = new Set<string>();
 
@@ -175,6 +207,9 @@ export class WebRtcRoomClient {
 
   private unsubPeers: Unsubscribe | null = null;
   private unsubSignals: Unsubscribe | null = null;
+  private unsubWsPeers: (() => void) | null = null;
+  private unsubWsSignals: (() => void) | null = null;
+  private unsubWsReconnect: (() => void) | null = null;
   private retryTimers: number[] = [];
   private startPromise: Promise<void> | null = null;
   private started = false;
@@ -208,15 +243,17 @@ export class WebRtcRoomClient {
       await this.loadIceServers();
       if (this.destroyed) return;
 
-      // 1. Subscribe ONLY to WebRTC signaling docs addressed to our UID FIRST
-      // so we never miss an offer/answer emitted right after presence is announced.
+      // 1. Subscribe to real-time WebSocket signaling & peer snapshots first (sub-second latency + 1v1 cross-room bridging!)
+      this.subscribeToWebSocketSignaling();
+
+      // 2. Also keep Firestore signaling & peers active as automatic resilience fallback
       this.subscribeToSignals(0);
 
-      // 2. Announce our presence so peers know our sessionId & publishing state
+      // 3. Announce our presence on BOTH WebSocket and Firestore
       await this.announceSelfPresence(0);
       if (this.destroyed) return;
 
-      // 3. Subscribe to all peers in this room
+      // 4. Subscribe to Firestore peers in this room
       this.subscribeToPeers(0);
 
       this.started = true;
@@ -225,6 +262,77 @@ export class WebRtcRoomClient {
     })();
 
     return this.startPromise;
+  }
+
+  private mergeAndReconcilePeers(): void {
+    const merged = new Map<string, RoomRtcPeerDoc>();
+    for (const [uid, docData] of this.firestorePeerDocs.entries()) {
+      if (uid !== this.selfUid) merged.set(uid, docData);
+    }
+    // WebSocket peers take priority (real-time + includes cross-room 1v1 Co-Host peers)
+    for (const [uid, docData] of this.wsPeerDocs.entries()) {
+      if (uid !== this.selfUid) merged.set(uid, docData);
+    }
+    this.knownPeerDocs = merged;
+    this.reconcilePeers();
+  }
+
+  private subscribeToWebSocketSignaling(): void {
+    this.unsubWsPeers?.();
+    this.unsubWsSignals?.();
+    this.unsubWsReconnect?.();
+
+    this.unsubWsPeers = realtimeSocket.on('rtc:peers_snapshot', (payload) => {
+      if (this.destroyed) return;
+      if (payload.roomId !== this.roomId) return;
+      const peers = Array.isArray(payload.peers) ? (payload.peers as WsRtcPeer[]) : [];
+      const nextWs = new Map<string, RoomRtcPeerDoc>();
+      for (const p of peers) {
+        if (!p || !p.uid || p.uid === this.selfUid) continue;
+        nextWs.set(p.uid, {
+          id: p.uid,
+          roomId: p.roomId || this.roomId,
+          uid: p.uid,
+          displayName: p.displayName || 'Angel User',
+          sessionId: p.sessionId,
+          publishingAudio: Boolean(p.publishingAudio),
+          publishingVideo: Boolean(p.publishingVideo),
+          isMuted: Boolean(p.isMuted),
+        });
+      }
+      this.wsPeerDocs = nextWs;
+      this.mergeAndReconcilePeers();
+    });
+
+    this.unsubWsSignals = realtimeSocket.on('rtc:signal', (payload) => {
+      if (this.destroyed) return;
+      const sig = payload as unknown as WsRtcSignal;
+      if (!sig || !sig.fromUid || sig.toUid !== this.selfUid) return;
+      void this.handleIncomingSignal(
+        {
+          id: `ws_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          roomId: sig.roomId || this.roomId,
+          fromUid: sig.fromUid,
+          toUid: sig.toUid,
+          fromSessionId: sig.fromSessionId || '',
+          toSessionId: sig.toSessionId || '',
+          type: sig.signalType,
+          payload: sig.payload,
+        },
+        false
+      );
+    });
+
+    this.unsubWsReconnect = realtimeSocket.on('ws:connected', () => {
+      if (this.destroyed) return;
+      realtimeSocket.sendRtcPeerState({
+        displayName: this.displayName,
+        sessionId: this.sessionId,
+        publishingAudio: this.publishingAudio,
+        publishingVideo: this.publishingVideo,
+        isMuted: this.localMuted,
+      });
+    });
   }
 
   private scheduleRetry(fn: () => void, delayMs: number): void {
@@ -280,8 +388,8 @@ export class WebRtcRoomClient {
           if (!data.uid || data.uid === this.selfUid) continue;
           nextDocs.set(data.uid, data);
         }
-        this.knownPeerDocs = nextDocs;
-        this.reconcilePeers();
+        this.firestorePeerDocs = nextDocs;
+        this.mergeAndReconcilePeers();
       },
       () => {
         // Retry briefly in case room doc was still propagating to Firestore server on instant room entry
@@ -304,7 +412,7 @@ export class WebRtcRoomClient {
     if (this.iceLoadedPromise) return this.iceLoadedPromise;
     this.iceLoadedPromise = (async () => {
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 2500);
+      const timeoutId = window.setTimeout(() => controller.abort(), 6000);
       try {
         const token = await auth.currentUser?.getIdToken().catch(() => null);
         const res = await fetch(apiUrl('/api/sfu/ice-servers'), {
@@ -330,6 +438,14 @@ export class WebRtcRoomClient {
 
   private async announceSelfPresence(attempt = 0): Promise<void> {
     if (this.destroyed) return;
+    // Always publish to WebSocket immediately (sub-second + supports 1v1 cross-room bridging)
+    realtimeSocket.sendRtcPeerState({
+      displayName: this.displayName,
+      sessionId: this.sessionId,
+      publishingAudio: this.publishingAudio,
+      publishingVideo: this.publishingVideo,
+      isMuted: this.localMuted,
+    });
     try {
       await setDoc(doc(db, 'rooms', this.roomId, 'rtc_peers', this.selfUid), {
         id: this.selfUid,
@@ -660,8 +776,8 @@ export class WebRtcRoomClient {
       const existing = this.peers.get(remoteUid);
       if (existing) {
         // If remote peer started publishing video/audio after we connected, ensure we can receive it
+        // (works for BOTH initiator and non-initiator so viewers never stay deaf/blank!)
         if (
-          this.selfUid < remoteUid &&
           existing.pc.signalingState === 'stable' &&
           existing.pc.remoteDescription
         ) {
@@ -766,12 +882,13 @@ export class WebRtcRoomClient {
       }
 
       if (track.kind === 'audio') {
+        // NOTE: Do NOT call AudioContext.createMediaStreamSource on remote WebRTC tracks
+        // (prevents Chromium/Android WebView audio ducking/muting bug). Remote speaking
+        // is tracked via pc.getStats() audioLevel.
         this.attachRemoteAudio(remoteUid, entry.remoteStream);
-        this.attachAnalyser(remoteUid, entry.remoteStream);
         track.onunmute = () => {
           if (this.destroyed) return;
           this.attachRemoteAudio(remoteUid, entry.remoteStream);
-          this.attachAnalyser(remoteUid, entry.remoteStream);
         };
       }
 
@@ -995,13 +1112,17 @@ export class WebRtcRoomClient {
 
     try {
       entry.makingOffer = true;
-      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      const rawOffer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      const offer: RTCSessionDescriptionInit = {
+        type: rawOffer.type,
+        sdp: preferHighQualityOpus(rawOffer.sdp || ''),
+      };
       if (pc.signalingState !== 'stable') return;
       await pc.setLocalDescription(offer);
       if (pc.localDescription) {
         await this.sendSignal(entry.uid, entry.remoteSessionId, 'offer', {
           type: pc.localDescription.type,
-          sdp: pc.localDescription.sdp || '',
+          sdp: preferHighQualityOpus(pc.localDescription.sdp || ''),
         });
       }
     } catch {
@@ -1028,8 +1149,25 @@ export class WebRtcRoomClient {
   ): Promise<void> {
     if (this.destroyed) return;
     const serialized = JSON.stringify(data);
-    if (serialized.length < 2 || serialized.length > 15800) return;
+    if (serialized.length < 2 || serialized.length > 31500) return;
 
+    // Primary path: Sub-second WebSocket signaling (works both in-room AND across linked 1v1 rooms!)
+    if (realtimeSocket.isConnected()) {
+      realtimeSocket.sendRtcSignal({
+        toUid,
+        fromSessionId: this.sessionId,
+        toSessionId: clampString(toSessionId || '', 64),
+        signalType: type,
+        payload: serialized,
+      });
+      // If peer is known via WebSocket, no need to write redundant Firestore signal docs
+      if (this.wsPeerDocs.has(toUid)) {
+        return;
+      }
+    }
+
+    // Fallback path: Firestore signaling (when WS is reconnecting or for same-room Firestore-only peer)
+    if (serialized.length > 15800) return;
     const signalId = sanitizeId(
       `sig_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
     );
@@ -1050,9 +1188,13 @@ export class WebRtcRoomClient {
     }
   }
 
-  private async handleIncomingSignal(signal: RoomRtcSignalDoc): Promise<void> {
-    // Always delete processed signaling doc after reading to keep subcollection lean
+  private async handleIncomingSignal(
+    signal: RoomRtcSignalDoc,
+    fromFirestore = true
+  ): Promise<void> {
+    // Delete processed Firestore signaling doc after reading to keep subcollection lean
     const cleanupSignal = () => {
+      if (!fromFirestore) return;
       void deleteDoc(doc(db, 'rooms', this.roomId, 'rtc_signals', signal.id)).catch(
         () => undefined
       );
@@ -1136,12 +1278,16 @@ export class WebRtcRoomClient {
             const peerDoc = this.knownPeerDocs.get(fromUid);
             await this.syncLocalTracksToPeer(targetEntry, peerDoc, false);
 
-            const answer = await pc.createAnswer();
+            const rawAnswer = await pc.createAnswer();
+            const answer: RTCSessionDescriptionInit = {
+              type: rawAnswer.type,
+              sdp: preferHighQualityOpus(rawAnswer.sdp || ''),
+            };
             await pc.setLocalDescription(answer);
             if (pc.localDescription) {
               await this.sendSignal(fromUid, targetEntry.remoteSessionId, 'answer', {
                 type: pc.localDescription.type,
-                sdp: pc.localDescription.sdp || '',
+                sdp: preferHighQualityOpus(pc.localDescription.sdp || ''),
               });
             }
 
@@ -1363,29 +1509,65 @@ export class WebRtcRoomClient {
   private startVoiceActivityLoop(): void {
     if (this.vadTimer !== null) return;
     const buffer = new Uint8Array(128);
+    let polling = false;
     this.vadTimer = window.setInterval(() => {
-      if (this.destroyed) return;
-      const active: string[] = [];
-      for (const [uid, { analyser }] of this.analysers.entries()) {
-        if (uid === this.selfUid && this.localMuted) continue;
-        analyser.getByteTimeDomainData(buffer);
-        let sumSquares = 0;
-        for (let i = 0; i < buffer.length; i++) {
-          const normalized = (buffer[i] - 128) / 128;
-          sumSquares += normalized * normalized;
+      if (this.destroyed || polling) return;
+      polling = true;
+      void (async () => {
+        try {
+          const activeSet = new Set<string>();
+
+          // 1. Local microphone analyser
+          for (const [uid, { analyser }] of this.analysers.entries()) {
+            if (uid === this.selfUid && this.localMuted) continue;
+            analyser.getByteTimeDomainData(buffer);
+            let sumSquares = 0;
+            for (let i = 0; i < buffer.length; i++) {
+              const normalized = (buffer[i] - 128) / 128;
+              sumSquares += normalized * normalized;
+            }
+            const rms = Math.sqrt(sumSquares / buffer.length);
+            if (rms > 0.028) {
+              activeSet.add(uid);
+            }
+          }
+
+          // 2. Remote speakers via WebRTC inbound-rtp audioLevel (avoids Chrome/Android AudioContext muting)
+          const peerEntries = Array.from(this.peers.entries());
+          await Promise.all(
+            peerEntries.map(async ([remoteUid, entry]) => {
+              if (entry.pc.connectionState === 'closed') return;
+              try {
+                const stats = await entry.pc.getStats();
+                stats.forEach((report) => {
+                  if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+                    const level =
+                      typeof (report as { audioLevel?: unknown }).audioLevel === 'number'
+                        ? (report as { audioLevel: number }).audioLevel
+                        : 0;
+                    if (level > 0.015) {
+                      activeSet.add(remoteUid);
+                    }
+                  }
+                });
+              } catch {
+                // Ignore transient getStats error
+              }
+            })
+          );
+
+          if (this.destroyed) return;
+          const active = Array.from(activeSet).sort();
+          const signature = active.join(',');
+          if (signature !== this.lastSpeakingSignature) {
+            this.lastSpeakingSignature = signature;
+            this.callbacks.onSpeakingChange?.(active);
+          }
+        } finally {
+          polling = false;
         }
-        const rms = Math.sqrt(sumSquares / buffer.length);
-        if (rms > 0.032) {
-          active.push(uid);
-        }
-      }
-      active.sort();
-      const signature = active.join(',');
-      if (signature !== this.lastSpeakingSignature) {
-        this.lastSpeakingSignature = signature;
-        this.callbacks.onSpeakingChange?.(active);
-      }
-    }, 180);
+      })();
+    }, 200);
   }
 
   async destroy(): Promise<void> {
@@ -1406,11 +1588,19 @@ export class WebRtcRoomClient {
     this.unsubPeers = null;
     this.unsubSignals?.();
     this.unsubSignals = null;
+    this.unsubWsPeers?.();
+    this.unsubWsPeers = null;
+    this.unsubWsSignals?.();
+    this.unsubWsSignals = null;
+    this.unsubWsReconnect?.();
+    this.unsubWsReconnect = null;
 
     for (const remoteUid of Array.from(this.peers.keys())) {
       this.closePeer(remoteUid);
     }
     this.peers.clear();
+    this.firestorePeerDocs.clear();
+    this.wsPeerDocs.clear();
     this.knownPeerDocs.clear();
 
     if (this.localAudioTrack) {

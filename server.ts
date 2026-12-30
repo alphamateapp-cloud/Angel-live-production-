@@ -7,6 +7,7 @@ import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import nodemailer from 'nodemailer';
+import { attachRealtimeWebSocketServer } from './server/realtimeHub.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -332,6 +333,24 @@ interface AuthedRequest extends Request {
   authEmail?: string;
 }
 
+async function verifyFirebaseIdToken(token: string): Promise<{ uid: string; email: string } | null> {
+  try {
+    if (!token || !firebaseProjectId) return null;
+    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+      audience: firebaseProjectId,
+    });
+    const uid = typeof payload.sub === 'string' ? payload.sub : '';
+    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) return null;
+    return {
+      uid,
+      email: typeof payload.email === 'string' ? payload.email : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
 async function requireFirebaseAuth(
   req: AuthedRequest,
   res: Response,
@@ -344,22 +363,17 @@ async function requireFirebaseAuth(
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-    const token = match[1];
     if (!firebaseProjectId) {
       res.status(503).json({ error: 'Firebase project configuration missing on server.' });
       return;
     }
-    const { payload } = await jwtVerify(token, FIREBASE_JWKS, {
-      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
-      audience: firebaseProjectId,
-    });
-    const uid = typeof payload.sub === 'string' ? payload.sub : '';
-    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) {
-      res.status(401).json({ error: 'Invalid authentication token.' });
+    const verified = await verifyFirebaseIdToken(match[1]);
+    if (!verified) {
+      res.status(401).json({ error: 'Invalid or expired authentication token.' });
       return;
     }
-    req.authUid = uid;
-    req.authEmail = typeof payload.email === 'string' ? payload.email : '';
+    req.authUid = verified.uid;
+    req.authEmail = verified.email;
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired authentication token.' });
@@ -446,10 +460,10 @@ function buildSafeR2Key(
 // ---------------------------------------------------------------------------
 // Cloudflare Realtime SFU (Calls) & TURN Configuration
 // ---------------------------------------------------------------------------
-const CF_SFU_APP_ID = (process.env.CF_SFU_APP_ID || '').trim();
-const CF_SFU_API_TOKEN = (process.env.CF_SFU_API_TOKEN || '').trim();
-const CF_TURN_KEY_ID = (process.env.CF_TURN_KEY_ID || '').trim();
-const CF_TURN_API_TOKEN = (process.env.CF_TURN_API_TOKEN || '').trim();
+const CF_SFU_APP_ID = cleanEnv('CF_SFU_APP_ID') || cleanEnv('CLOUDFLARE_SFU_APP_ID');
+const CF_SFU_API_TOKEN = cleanEnv('CF_SFU_API_TOKEN') || cleanEnv('CLOUDFLARE_SFU_API_TOKEN');
+const CF_TURN_KEY_ID = cleanEnv('CF_TURN_KEY_ID') || cleanEnv('CLOUDFLARE_TURN_KEY_ID');
+const CF_TURN_API_TOKEN = cleanEnv('CF_TURN_API_TOKEN') || cleanEnv('CLOUDFLARE_TURN_API_TOKEN');
 
 const isSfuConfigured = Boolean(CF_SFU_APP_ID && CF_SFU_API_TOKEN);
 const isTurnConfigured = Boolean(CF_TURN_KEY_ID && CF_TURN_API_TOKEN);
@@ -457,13 +471,18 @@ const isTurnConfigured = Boolean(CF_TURN_KEY_ID && CF_TURN_API_TOKEN);
 const SFU_BASE_URL = `https://rtc.live.cloudflare.com/v1/apps/${encodeURIComponent(CF_SFU_APP_ID)}`;
 const SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
 
+// Server-side TURN ICE cache (TTL requested from Cloudflare is 24h; cache for 12h so /api/sfu/ice-servers replies in <5ms)
+let cachedTurnIceServers: unknown[] | null = null;
+let cachedTurnFetchedAt = 0;
+const SERVER_TURN_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
 async function proxyCloudflareSfu(
   method: 'POST' | 'PUT' | 'GET',
   endpointPath: string,
   payload?: unknown
 ): Promise<{ status: number; data: unknown }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const response = await fetch(`${SFU_BASE_URL}${endpointPath}`, {
       method,
@@ -850,8 +869,13 @@ async function startServer() {
       return;
     }
 
+    if (cachedTurnIceServers && Date.now() - cachedTurnFetchedAt < SERVER_TURN_CACHE_TTL_MS) {
+      res.json({ iceServers: [...cachedTurnIceServers, ...fallbackIceServers], turnConfigured: true });
+      return;
+    }
+
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 6500);
     try {
       const turnRes = await fetch(
         `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(
@@ -868,6 +892,7 @@ async function startServer() {
         }
       );
       if (!turnRes.ok) {
+        console.warn('Cloudflare TURN credential request failed:', turnRes.status);
         res.json({ iceServers: fallbackIceServers, turnConfigured: false });
         return;
       }
@@ -876,9 +901,16 @@ async function startServer() {
         ? data.iceServers
         : data.iceServers
         ? [data.iceServers]
-        : fallbackIceServers;
-      res.json({ iceServers: [...list, ...fallbackIceServers], turnConfigured: true });
-    } catch {
+        : [];
+      if (list.length > 0) {
+        cachedTurnIceServers = list;
+        cachedTurnFetchedAt = Date.now();
+        res.json({ iceServers: [...list, ...fallbackIceServers], turnConfigured: true });
+        return;
+      }
+      res.json({ iceServers: fallbackIceServers, turnConfigured: false });
+    } catch (err) {
+      console.warn('Cloudflare TURN fetch error:', err instanceof Error ? err.message : err);
       res.json({ iceServers: fallbackIceServers, turnConfigured: false });
     } finally {
       clearTimeout(timer);
@@ -1448,8 +1480,15 @@ export class ErrorOverlay extends HTMLElement {}
     console.log(`Angel Live server listening on http://0.0.0.0:${PORT}`);
   });
 
+  const realtimeWss = attachRealtimeWebSocketServer(server, verifyFirebaseIdToken);
+
   const gracefulShutdown = (signal: string) => {
     console.log(`Received ${signal}, shutting down Angel Live server cleanly...`);
+    try {
+      realtimeWss.close();
+    } catch {
+      // Ignore WebSocket shutdown errors
+    }
     server.close(() => {
       process.exit(0);
     });

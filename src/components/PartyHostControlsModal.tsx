@@ -341,6 +341,11 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   };
 
   const handleKickUser = async (user: RoomParticipant) => {
+    const targetProf = allUsers.find((u) => u.uid === user.uid);
+    if (targetProf?.isOfficialModerator) {
+      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+      return;
+    }
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);
     const nextKicked = clampArray(Array.from(new Set([...kickedUids, user.uid])), 100);
     const nextInvites = seatInvites.filter((i) => i.uid !== user.uid);
@@ -362,6 +367,11 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   };
 
   const handleBlockUser = async (user: RoomParticipant) => {
+    const targetProf = allUsers.find((u) => u.uid === user.uid);
+    if (targetProf?.isOfficialModerator) {
+      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+      return;
+    }
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);
     const nextBlocked = clampArray(Array.from(new Set([...blockedUids, user.uid])), 200);
     const nextInvites = seatInvites.filter((i) => i.uid !== user.uid);

@@ -42,10 +42,36 @@
         "blockedIds": { "type": "array", "description": "Up to 100 blocked user UIDs" },
         "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned", "deactivated", "deleted"] },
         "deletionScheduledFor": { "type": "string", "maxLength": 40 },
+        "isOfficialModerator": { "type": "boolean", "description": "Permanent Official Moderator status & tag granted by Admin" },
+        "liveBanUntil": { "type": "string", "maxLength": 40, "description": "ISO timestamp until which user cannot start Live or Party rooms (24h Live Ban)" },
+        "liveBanReason": { "type": "string", "maxLength": 220 },
+        "warningsCount": { "type": "number", "description": "Official Moderator warnings count (0-999)" },
+        "lastWarningReason": { "type": "string", "maxLength": 220 },
+        "lastWarningAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "username", "angelId", "visibility", "onboardingCompleted", "termsAccepted", "level", "vipLevel", "createdAt", "updatedAt"]
+    },
+    "StaffRole": {
+      "title": "StaffRole",
+      "description": "Delegated Sub-Admin granular permissions and Official Moderator role assignments managed by Main Super Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "angelId": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "avatarUrl": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["admin", "moderator", "admin_moderator"] },
+        "permissions": { "type": "array", "description": "Up to 40 granular Admin permission keys granted to this Sub-Admin" },
+        "assignedBy": { "type": "string", "maxLength": 128 },
+        "assignedByEmail": { "type": "string", "maxLength": 160 },
+        "note": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "angelId", "email", "role", "permissions", "assignedBy", "assignedByEmail", "createdAt", "updatedAt"]
     },
     "PrivateUser": {
       "title": "PrivateUser",
@@ -165,6 +191,7 @@
         "senderLevel": { "type": "number" },
         "senderAvatar": { "type": "string", "maxLength": 500 },
         "senderBlueTick": { "type": "boolean" },
+        "senderIsModerator": { "type": "boolean" },
         "entryType": { "type": "string", "enum": ["", "normal", "vip", "svip", "left"] },
         "edited": { "type": "boolean" },
         "text": { "type": "string", "minLength": 1, "maxLength": 300 },
@@ -532,6 +559,10 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/PrivateUser" },
       "description": "Owner-only private user record holding email, wallet balances, store inventory, deletion schedule, and liked/saved reel IDs."
+    },
+    "/staff_roles/{staffUid}": {
+      "schema": { "$ref": "#/entities/StaffRole" },
+      "description": "Delegated Sub-Admin granular permissions and Official Moderator assignments."
     },
     "/cp_requests/{requestId}": {
       "schema": { "$ref": "#/entities/CpRequest" },
