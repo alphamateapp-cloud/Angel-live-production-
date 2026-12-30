@@ -17,7 +17,7 @@ import {
 import { useAngelLive } from '../context/AngelLiveContext';
 import { ANGEL_LOGO_URL } from '../data/angelCatalog';
 import { type LegalPolicyId } from '../data/legalPolicies';
-import { apiUrl } from '../config/api';
+import { apiUrl, isNativeMissingApiBase, parseJsonApiResponse } from '../config/api';
 import {
   completePasswordResetWithCode,
   formatAuthError,
@@ -151,27 +151,51 @@ export const AuthScreen: React.FC = () => {
       throw new Error('Please enter a valid email address.');
     }
 
-    const res = await fetch(apiUrl('/api/auth/send-otp'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail, purpose }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
+    if (isNativeMissingApiBase()) {
+      throw new Error(
+        'Backend server URL (VITE_API_BASE_URL) is not configured in this Android app build. Add your Railway HTTPS URL to GitHub Secrets (VITE_API_BASE_URL) and rebuild.'
+      );
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(apiUrl('/api/auth/send-otp'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, purpose }),
+      });
+    } catch {
+      throw new Error(
+        'Unable to connect to Angel Live server. Please check your internet connection and try again.'
+      );
+    }
+
+    const { data, isHtmlResponse } = await parseJsonApiResponse<{
       sent?: boolean;
       deliveryMode?: 'email' | 'preview';
       previewCode?: string;
       error?: string;
-    };
+    }>(res);
+
+    if (isHtmlResponse) {
+      throw new Error(
+        'App could not reach the Railway OTP API (received webpage HTML instead of JSON). Verify VITE_API_BASE_URL in GitHub Secrets matches your live Railway HTTPS domain.'
+      );
+    }
 
     if (!res.ok || !data.sent) {
-      throw new Error(data.error || 'Could not send verification OTP. Please try again.');
+      throw new Error(
+        data.error || `Could not send verification OTP (HTTP ${res.status}). Please try again.`
+      );
     }
 
     setEmail(cleanEmail);
     setOtpCode('');
     setResendSeconds(30);
     setOtpDeliveryMode(data.deliveryMode || 'email');
-    setOtpPreviewCode(data.deliveryMode === 'preview' && data.previewCode ? data.previewCode : null);
+    setOtpPreviewCode(
+      data.deliveryMode === 'preview' && data.previewCode ? data.previewCode : null
+    );
   };
 
   const verifyOtpOnServer = async (targetEmail: string, code: string, purpose: 'signup' | 'reset') => {
@@ -181,16 +205,36 @@ export const AuthScreen: React.FC = () => {
       throw new Error('Please enter the 6-digit OTP code.');
     }
 
-    const res = await fetch(apiUrl('/api/auth/verify-otp'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail, code: cleanCode, purpose }),
-    });
-    const data = (await res.json().catch(() => ({}))) as {
+    if (isNativeMissingApiBase()) {
+      throw new Error(
+        'Backend server URL (VITE_API_BASE_URL) is not configured in this Android app build.'
+      );
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(apiUrl('/api/auth/verify-otp'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode, purpose }),
+      });
+    } catch {
+      throw new Error(
+        'Unable to reach Angel Live server to verify OTP. Please check your internet connection.'
+      );
+    }
+
+    const { data, isHtmlResponse } = await parseJsonApiResponse<{
       verified?: boolean;
       email?: string;
       error?: string;
-    };
+    }>(res);
+
+    if (isHtmlResponse) {
+      throw new Error(
+        'App could not reach the Railway OTP API (received webpage HTML instead of JSON). Verify VITE_API_BASE_URL in GitHub Secrets.'
+      );
+    }
 
     if (!res.ok || !data.verified) {
       throw new Error(data.error || 'OTP verification failed. Please check the code.');

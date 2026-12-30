@@ -1,6 +1,21 @@
 import { Capacitor } from '@capacitor/core';
 
-const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+function normalizeApiBase(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!cleaned) return '';
+  if (/^https?:\/\//i.test(cleaned)) {
+    return cleaned;
+  }
+  return `https://${cleaned}`;
+}
+
+const RAW_API_BASE = normalizeApiBase(import.meta.env.VITE_API_BASE_URL || '');
+
+const VIDEO_URL_PATTERN = /\.(mp4|webm|mov|m4v|3gp|3g2|mkv|ogv|mpeg|mpg|ts)(\?.*|#.*)?$/i;
 
 /**
  * Returns true when running inside the packaged Capacitor Android / iOS native app.
@@ -23,6 +38,13 @@ export function getApiBaseUrl(): string {
 }
 
 /**
+ * True when running inside the native Android/iOS app without a Railway backend URL baked in.
+ */
+export function isNativeMissingApiBase(): boolean {
+  return isNativeCapacitorApp() && !RAW_API_BASE;
+}
+
+/**
  * Resolves an API path (e.g. `/api/sfu/ice-servers`) to either a relative path (Web)
  * or full Railway HTTPS URL (Capacitor Android / external Web).
  */
@@ -42,3 +64,47 @@ export function resolveServerMediaUrl(url: string): string {
   }
   return url;
 }
+
+/**
+ * Detects whether a media URL points to a video asset (e.g. Cloudflare R2 `.mp4` / `.mov` / `.webm`).
+ */
+export function isVideoMediaUrl(url?: string | null): boolean {
+  if (!url) return false;
+  return VIDEO_URL_PATTERN.test(url.trim());
+}
+
+/**
+ * Safely parses JSON from an API response and detects Capacitor/SPA HTML fallbacks
+ * (which happen when a native APK hits `https://localhost/api/...` with no VITE_API_BASE_URL).
+ */
+export async function parseJsonApiResponse<T extends Record<string, unknown>>(
+  res: Response
+): Promise<{ data: Partial<T>; isHtmlResponse: boolean; rawText: string }> {
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    /^<!doctype html/i.test(trimmed) ||
+    /^<html[\s>]/i.test(trimmed);
+
+  if (looksLikeHtml) {
+    return { data: {}, isHtmlResponse: true, rawText };
+  }
+
+  if (!trimmed) {
+    return { data: {}, isHtmlResponse: false, rawText: '' };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed) as Partial<T>;
+    return {
+      data: parsed && typeof parsed === 'object' ? parsed : {},
+      isHtmlResponse: false,
+      rawText,
+    };
+  } catch {
+    return { data: {}, isHtmlResponse: false, rawText };
+  }
+}
+

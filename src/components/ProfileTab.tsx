@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
+import { isVideoMediaUrl, resolveServerMediaUrl } from '../config/api';
 import { formatCompactNumber, STORE_TAGS } from '../data/angelCatalog';
 import { AngelAvatar } from './AngelAvatar';
 import { CharmSystemModal } from './CharmSystemModal';
@@ -969,8 +970,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 sm:gap-3">
             {displayedVideos.map((reel) => {
               const localMedia = sessionMediaMap[reel.id];
-              const mediaUrl = localMedia?.url || reel.mediaUrl;
-              const mediaType = localMedia?.mediaType || reel.mediaType;
+              const mediaUrl = resolveServerMediaUrl(localMedia?.url || reel.mediaUrl);
+              const mediaType: 'video' | 'image' =
+                localMedia?.mediaType || (isVideoMediaUrl(mediaUrl) ? 'video' : reel.mediaType);
               const isPrivate = reel.visibility === 'private';
 
               return (
@@ -1110,27 +1112,30 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               </button>
             </div>
             <div className="aspect-[9/14] bg-black flex items-center justify-center">
-              {(sessionMediaMap[previewPrivateReel.id]?.mediaType ||
-                previewPrivateReel.mediaType) === 'video' ? (
-                <video
-                  src={
-                    sessionMediaMap[previewPrivateReel.id]?.url || previewPrivateReel.mediaUrl
-                  }
-                  controls
-                  autoPlay
-                  playsInline
-                  className="w-full h-full object-contain"
-                />
-              ) : (
-                <img
-                  src={
-                    sessionMediaMap[previewPrivateReel.id]?.url || previewPrivateReel.mediaUrl
-                  }
-                  alt={previewPrivateReel.caption}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover"
-                />
-              )}
+              {(() => {
+                const previewUrlResolved = resolveServerMediaUrl(
+                  sessionMediaMap[previewPrivateReel.id]?.url || previewPrivateReel.mediaUrl
+                );
+                const previewTypeResolved =
+                  sessionMediaMap[previewPrivateReel.id]?.mediaType ||
+                  (isVideoMediaUrl(previewUrlResolved) ? 'video' : previewPrivateReel.mediaType);
+                return previewTypeResolved === 'video' ? (
+                  <video
+                    src={previewUrlResolved}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="w-full h-full object-contain"
+                  />
+                ) : (
+                  <img
+                    src={previewUrlResolved}
+                    alt={previewPrivateReel.caption}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                );
+              })()}
             </div>
             <div className="p-4 flex items-center justify-between gap-3">
               <p className="text-xs text-white line-clamp-2 flex-1">

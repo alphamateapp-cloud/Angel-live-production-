@@ -52,6 +52,7 @@ import {
   hasEffectiveBlueTick,
   isKycVerified,
 } from '../data/vipCharmSystem';
+import { isVideoMediaUrl, resolveServerMediaUrl } from '../config/api';
 import { registerNativeBackHandler } from '../utils/capacitorNative';
 import type { PublicProfile, Reel, ReelComment, StoreGiftItem } from '../types/angel';
 
@@ -127,9 +128,34 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
 
   const [isPaused, setIsPaused] = useState(false);
   const [isBuffering, setIsBuffering] = useState(resolvedMediaType === 'video');
+  const [videoError, setVideoError] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [progress, setProgress] = useState(0);
   const [expandedCaption, setExpandedCaption] = useState(false);
   const [doubleTapHeart, setDoubleTapHeart] = useState(false);
+
+  const attemptVideoPlay = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !isActive || isPaused) return;
+    video.muted = isMuted;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err) => {
+        const errName = (err as { name?: string })?.name || '';
+        // Only fall back to muted playback if browser autoplay policy blocked unmuted sound
+        if (errName === 'NotAllowedError' && !video.muted) {
+          video.muted = true;
+          video.play().catch(() => {});
+        }
+      });
+    }
+  }, [isActive, isPaused, isMuted]);
+
+  // Reset error state when media URL changes
+  useEffect(() => {
+    setVideoError(false);
+    setIsBuffering(resolvedMediaType === 'video');
+  }, [resolvedMediaUrl, resolvedMediaType, retryCount]);
 
   // Sync play/pause strictly with active slide state (crucial for Android memory & smooth playback)
   useEffect(() => {
@@ -140,21 +166,14 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
     }
 
     if (isActive && !isPaused) {
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => {
-          // If unmuted autoplay is blocked by browser policy, mute & retry cleanly
-          video.muted = true;
-          video.play().catch(() => {});
-        });
-      }
+      attemptVideoPlay();
     } else {
       video.pause();
       if (!isActive) {
         setIsPaused(false);
       }
     }
-  }, [isActive, isPaused]);
+  }, [isActive, isPaused, isAdjacent, resolvedMediaUrl, attemptVideoPlay]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -164,6 +183,16 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
   }, [isMuted]);
 
   const handleStageTap = () => {
+    if (videoError) {
+      setVideoError(false);
+      setIsBuffering(true);
+      setRetryCount((c) => c + 1);
+      window.setTimeout(() => {
+        videoRef.current?.load();
+        attemptVideoPlay();
+      }, 30);
+      return;
+    }
     const now = Date.now();
     if (now - lastTapRef.current < 280) {
       // Double tap to like
@@ -179,7 +208,7 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
     setIsPaused((prev) => !prev);
   };
 
-  const discSpinning = isActive && !isPaused;
+  const discSpinning = isActive && !isPaused && !videoError;
 
   return (
     <section
@@ -194,16 +223,35 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
       >
         {resolvedMediaType === 'video' ? (
           <video
+            key={`${reel.id}_${retryCount}`}
             ref={videoRef}
             src={isAdjacent ? resolvedMediaUrl : undefined}
             loop
             playsInline
             muted={isMuted}
             preload={isActive ? 'auto' : isAdjacent ? 'metadata' : 'none'}
-            onLoadStart={() => setIsBuffering(true)}
+            onLoadStart={() => {
+              setVideoError(false);
+              setIsBuffering(true);
+            }}
+            onLoadedMetadata={() => {
+              if (isActive && !isPaused) attemptVideoPlay();
+            }}
             onWaiting={() => setIsBuffering(true)}
-            onCanPlay={() => setIsBuffering(false)}
-            onPlaying={() => setIsBuffering(false)}
+            onCanPlay={() => {
+              setIsBuffering(false);
+              if (isActive && !isPaused) attemptVideoPlay();
+            }}
+            onPlaying={() => {
+              setVideoError(false);
+              setIsBuffering(false);
+            }}
+            onError={() => {
+              if (isAdjacent) {
+                setIsBuffering(false);
+                setVideoError(true);
+              }
+            }}
             onTimeUpdate={(e) => {
               const v = e.currentTarget;
               if (v.duration > 0) {
@@ -233,7 +281,7 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
         />
 
         {/* Video Buffering Indicator */}
-        {resolvedMediaType === 'video' && isBuffering && isActive && !isPaused && (
+        {resolvedMediaType === 'video' && isBuffering && !videoError && isActive && !isPaused && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <div className="w-12 h-12 rounded-full bg-black/55 backdrop-blur-md flex items-center justify-center">
               <Loader2 className="w-6 h-6 text-[#F5C451] animate-spin" />
@@ -241,8 +289,20 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           </div>
         )}
 
+        {/* Video Playback Retry Overlay */}
+        {resolvedMediaType === 'video' && videoError && isActive && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 px-6 text-center">
+            <div className="w-14 h-14 rounded-full bg-black/65 backdrop-blur-md border border-[#F5C451]/45 flex items-center justify-center">
+              <Play className="w-6 h-6 text-[#F5C451] fill-[#F5C451] ml-0.5" />
+            </div>
+            <span className="px-3.5 py-1.5 rounded-xl bg-black/70 border border-white/15 text-xs font-semibold text-white">
+              Tap to retry video
+            </span>
+          </div>
+        )}
+
         {/* Paused Indicator */}
-        {isPaused && (
+        {isPaused && !videoError && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <div className="w-16 h-16 rounded-full bg-black/55 backdrop-blur-md border border-white/15 flex items-center justify-center shadow-2xl">
               <Play className="w-7 h-7 text-white fill-white ml-0.5" />
@@ -1083,8 +1143,10 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
             {visibleReels.map((reel, idx) => {
               const authorProfile = resolveAuthorProfile(reel);
               const localMedia = sessionMediaMap[reel.id];
-              const resolvedMediaUrl = localMedia?.url || reel.mediaUrl;
-              const resolvedMediaType = localMedia?.mediaType || reel.mediaType;
+              const resolvedMediaUrl = resolveServerMediaUrl(localMedia?.url || reel.mediaUrl);
+              const resolvedMediaType: 'video' | 'image' =
+                localMedia?.mediaType ||
+                (isVideoMediaUrl(resolvedMediaUrl) ? 'video' : reel.mediaType);
               const isLiked = privateUser.likedReelIds.includes(reel.id);
               const isSaved = privateUser.savedReelIds.includes(reel.id);
               const isSoundSaved = (privateUser.savedSounds || []).includes(reel.musicTitle);

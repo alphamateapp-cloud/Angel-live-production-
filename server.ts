@@ -283,15 +283,16 @@ function buildAllowedOrigins(): Set<string> {
     'https://localhost',
     'http://localhost',
     'capacitor://localhost',
+    'ionic://localhost',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
   ]);
 
   const candidates = [
-    process.env.APP_URL || '',
-    process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : '',
-    process.env.RAILWAY_STATIC_URL ? `https://${process.env.RAILWAY_STATIC_URL}` : '',
-    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+    cleanEnv('APP_URL'),
+    cleanEnv('RAILWAY_PUBLIC_DOMAIN') ? `https://${cleanEnv('RAILWAY_PUBLIC_DOMAIN')}` : '',
+    cleanEnv('RAILWAY_STATIC_URL') ? `https://${cleanEnv('RAILWAY_STATIC_URL')}` : '',
+    ...cleanEnv('ALLOWED_ORIGINS').split(','),
   ];
 
   for (const item of candidates) {
@@ -299,6 +300,15 @@ function buildAllowedOrigins(): Set<string> {
     if (normalized) allowed.add(normalized);
   }
   return allowed;
+}
+
+function isAllowedOrigin(reqOrigin: string, hostOrigin: string): boolean {
+  if (!reqOrigin) return false;
+  if (ALLOWED_ORIGINS.has(reqOrigin)) return true;
+  if (hostOrigin && reqOrigin === hostOrigin) return true;
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(reqOrigin)) return true;
+  if (/^(capacitor|ionic):\/\/localhost$/i.test(reqOrigin)) return true;
+  return false;
 }
 
 const ALLOWED_ORIGINS = buildAllowedOrigins();
@@ -349,11 +359,15 @@ async function requireFirebaseAuth(
 // ---------------------------------------------------------------------------
 // Cloudflare R2 Configuration & Strict File Validation
 // ---------------------------------------------------------------------------
-const R2_ACCOUNT_ID = (process.env.R2_ACCOUNT_ID || '').trim();
-const R2_ACCESS_KEY_ID = (process.env.R2_ACCESS_KEY_ID || '').trim();
-const R2_SECRET_ACCESS_KEY = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
-const R2_BUCKET_NAME = (process.env.R2_BUCKET_NAME || '').trim();
-const R2_PUBLIC_URL = (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '');
+const R2_ACCOUNT_ID = cleanEnv('R2_ACCOUNT_ID');
+const R2_ACCESS_KEY_ID = cleanEnv('R2_ACCESS_KEY_ID');
+const R2_SECRET_ACCESS_KEY = cleanEnv('R2_SECRET_ACCESS_KEY');
+const R2_BUCKET_NAME = cleanEnv('R2_BUCKET_NAME');
+const rawR2PublicUrl = cleanEnv('R2_PUBLIC_URL').replace(/\/+$/, '');
+const R2_PUBLIC_URL =
+  rawR2PublicUrl && !/^https?:\/\//i.test(rawR2PublicUrl)
+    ? `https://${rawR2PublicUrl}`
+    : rawR2PublicUrl;
 
 const isR2Configured = Boolean(
   R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY && R2_BUCKET_NAME && R2_PUBLIC_URL
@@ -506,9 +520,7 @@ async function startServer() {
     if (reqOrigin) {
       const hostOrigin =
         req.headers.host ? `${req.protocol}://${req.headers.host}` : '';
-      const isAllowed =
-        ALLOWED_ORIGINS.has(reqOrigin) ||
-        (hostOrigin !== '' && reqOrigin === hostOrigin);
+      const isAllowed = isAllowedOrigin(reqOrigin, hostOrigin);
 
       if (isAllowed) {
         res.setHeader('Access-Control-Allow-Origin', reqOrigin);
@@ -516,7 +528,7 @@ async function startServer() {
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
         res.setHeader(
           'Access-Control-Allow-Headers',
-          'Authorization, Content-Type, X-Upload-Folder, Range'
+          'Authorization, Content-Type, X-Upload-Folder, X-File-Name, X-Media-Type, Range'
         );
         res.setHeader('Access-Control-Max-Age', '86400');
       }
@@ -627,7 +639,7 @@ async function startServer() {
     '/api/r2/upload',
     requireFirebaseAuth,
     express.raw({
-      type: Object.keys(ALLOWED_MIME_TO_EXT),
+      type: ['video/*', 'image/*', 'audio/*', 'application/x-svga', 'application/octet-stream'],
       limit: '150mb',
     }),
     async (req: AuthedRequest, res: Response) => {
@@ -639,12 +651,21 @@ async function startServer() {
         return;
       }
 
-      const contentType = String(req.headers['content-type'] || '')
+      const folder = sanitizeUploadFolder(req.headers['x-upload-folder']);
+      let contentType = String(req.headers['content-type'] || '')
         .split(';')[0]
         .trim()
         .toLowerCase();
+      if (contentType === 'image/jpg') contentType = 'image/jpeg';
+      if (contentType === 'video/m4v') contentType = 'video/x-m4v';
+      if (contentType === 'application/octet-stream' || !contentType) {
+        const hintType = String(req.headers['x-media-type'] || '').toLowerCase();
+        contentType = hintType === 'image' ? 'image/jpeg' : 'video/mp4';
+      }
       if (!ALLOWED_MIME_TO_EXT[contentType]) {
-        res.status(400).json({ error: 'Unsupported media file type for R2 upload.' });
+        res.status(400).json({
+          error: `Unsupported media file type (${contentType || 'unknown'}) for R2 upload.`,
+        });
         return;
       }
       if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
@@ -659,7 +680,6 @@ async function startServer() {
         return;
       }
 
-      const folder = sanitizeUploadFolder(req.headers['x-upload-folder']);
       try {
         const key = buildSafeR2Key(req.authUid!, folder, contentType);
         await r2Client.send(

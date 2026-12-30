@@ -128,7 +128,6 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
       const isLocalBlob = previewUrl.startsWith('blob:');
       let persistedUrl = previewUrl;
       let persistedType: 'video' | 'image' = mediaType;
-      let keepLocalPreview = false;
 
       if (selectedFile && firebaseUser) {
         const r2Res = await uploadMediaToR2(
@@ -140,28 +139,19 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
         if (r2Res.uploaded && r2Res.publicUrl) {
           persistedUrl = r2Res.publicUrl;
           persistedType = mediaType;
-        } else if (!r2Res.configured) {
-          // Graceful fallback ONLY if R2 bucket secrets aren't configured yet
-          persistedUrl = ASSETS.reelDance;
-          persistedType = 'image';
-          keepLocalPreview = isLocalBlob;
-          showToast(
-            'Cloud storage is not configured yet — preview saved for this session',
-            'info'
-          );
         } else {
-          // Real upload failure: abort cleanly and let user retry instead of publishing stock image
-          const errMsg =
-            r2Res.error || 'Video upload failed. Please check your internet connection and try again.';
+          // Never silently publish a fake stock placeholder image to For You when a real file fails to upload
+          const errMsg = !r2Res.configured
+            ? 'Cloudflare R2 storage is not configured on the backend server yet. Please verify R2_* variables in Railway.'
+            : r2Res.error || 'Video upload failed. Please check your internet connection and try again.';
           setUploadError(errMsg);
           showToast(errMsg, 'error');
           setUploadProgress(0);
           return;
         }
-      } else if (isLocalBlob && firebaseUser) {
-        persistedUrl = ASSETS.reelDance;
-        persistedType = 'image';
-        keepLocalPreview = true;
+      } else if (isLocalBlob) {
+        setUploadError('Please re-select your video file so it can be uploaded to cloud storage.');
+        return;
       }
 
       const created = await publishReel({
@@ -171,11 +161,9 @@ export const UploadReelModal: React.FC<UploadReelModalProps> = ({
         mediaUrl: persistedUrl,
         mediaType: persistedType,
         visibility,
-        localPreviewUrl: keepLocalPreview ? previewUrl : undefined,
-        localMediaType: keepLocalPreview ? mediaType : undefined,
       });
 
-      if (!keepLocalPreview && activeBlobUrlRef.current) {
+      if (activeBlobUrlRef.current) {
         URL.revokeObjectURL(activeBlobUrlRef.current);
         activeBlobUrlRef.current = null;
       }

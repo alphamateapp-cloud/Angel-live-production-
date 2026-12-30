@@ -1,5 +1,5 @@
 import { auth } from '../firebase';
-import { apiUrl } from '../config/api';
+import { apiUrl, isNativeMissingApiBase, parseJsonApiResponse } from '../config/api';
 
 export type R2UploadFolder = 'reels' | 'covers' | 'audio' | 'gifts';
 
@@ -109,6 +109,15 @@ export async function uploadMediaToR2(
       };
     }
 
+    if (isNativeMissingApiBase()) {
+      return {
+        uploaded: false,
+        configured: true,
+        error:
+          'Backend server URL (VITE_API_BASE_URL) is not configured in this Android app build. Add your Railway HTTPS URL to GitHub Secrets (VITE_API_BASE_URL) and rebuild.',
+      };
+    }
+
     let authHeaders = await getAuthHeader(false);
     const contentType = resolveUploadMimeType(file, hintMediaType);
 
@@ -135,13 +144,22 @@ export async function uploadMediaToR2(
       prepRes = await requestUploadUrl(authHeaders);
     }
 
-    const prepData = (await prepRes.json().catch(() => ({}))) as {
+    const { data: prepData, isHtmlResponse } = await parseJsonApiResponse<{
       configured?: boolean;
       uploadUrl?: string;
       publicUrl?: string;
       key?: string;
       error?: string;
-    };
+    }>(prepRes);
+
+    if (isHtmlResponse) {
+      return {
+        uploaded: false,
+        configured: true,
+        error:
+          'App could not reach the Railway upload API (received webpage HTML instead of JSON). Verify VITE_API_BASE_URL points to your live Railway HTTPS backend.',
+      };
+    }
 
     if (prepRes.status === 503 || prepData.configured === false) {
       return {
@@ -196,6 +214,7 @@ export async function uploadMediaToR2(
         ...authHeaders,
         'Content-Type': contentType,
         'X-Upload-Folder': folder,
+        'X-Media-Type': hintMediaType || (contentType.startsWith('image/') ? 'image' : 'video'),
       },
       onProgress
     );
