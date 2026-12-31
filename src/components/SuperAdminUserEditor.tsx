@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Ban,
   CheckCircle2,
   Coins,
   Crown,
   Diamond,
+  Loader2,
   Lock,
   Save,
   ShieldAlert,
@@ -14,7 +15,15 @@ import {
   UserCog,
   X,
 } from 'lucide-react';
-import { deleteDoc, doc, serverTimestamp, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  deleteDoc,
+  doc,
+  getDoc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
 import { clampString, db, sanitizeId, sanitizeUsername } from '../firebase';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { getLevelEntry, MAX_ANGEL_LEVEL } from '../data/levelSystem';
@@ -90,19 +99,75 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
     'Violation of Angel Live community guidelines'
   );
   const [saving, setSaving] = useState(false);
+  const [savingWallet, setSavingWallet] = useState(false);
   const [banningDevice, setBanningDevice] = useState(false);
+  const [fetchedPrivate, setFetchedPrivate] = useState<PrivateUser | null>(null);
+  const [loadingPrivate, setLoadingPrivate] = useState(false);
 
+  const hydratedUidRef = useRef<string | null>(null);
+  const walletHydratedUidRef = useRef<string | null>(null);
+  const walletDirtyRef = useRef(false);
+
+  const effectivePrivate = privateRecord ?? fetchedPrivate;
+
+  // Directly load /users/{uid} whenever the editor opens for a user whose private doc isn't in privateMap yet
+  useEffect(() => {
+    if (!profile) {
+      hydratedUidRef.current = null;
+      walletHydratedUidRef.current = null;
+      walletDirtyRef.current = false;
+      setFetchedPrivate(null);
+      setLoadingPrivate(false);
+      return;
+    }
+
+    const uid = sanitizeId(profile.uid);
+    if (privateRecord && privateRecord.uid === profile.uid) {
+      setFetchedPrivate(privateRecord);
+      setLoadingPrivate(false);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingPrivate(true);
+    void getDoc(doc(db, 'users', uid))
+      .then((snap) => {
+        if (cancelled) return;
+        if (snap.exists()) {
+          setFetchedPrivate(snap.data() as PrivateUser);
+        } else {
+          setFetchedPrivate(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setFetchedPrivate(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPrivate(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profile?.uid, privateRecord?.uid]);
+
+  // Hydrate profile form fields ONLY when opening a different user (prevents live snapshot refreshes from wiping unsaved edits!)
   useEffect(() => {
     if (!profile) return;
+    if (hydratedUidRef.current === profile.uid) return;
+    hydratedUidRef.current = profile.uid;
+    walletHydratedUidRef.current = null;
+    walletDirtyRef.current = false;
+
     setDisplayName(profile.displayName || '');
     setUsername(profile.username || '');
     setAngelId(profile.angelId || '');
-    setEmail(privateRecord?.email || '');
+    setEmail(effectivePrivate?.email || '');
     setBio(profile.bio || '');
     setCountry(profile.country || '');
-    setCoins(privateRecord?.coins ?? 0);
-    setDiamonds(privateRecord?.diamonds ?? 0);
-    setWalletFrozen(Boolean(profile.walletFrozen || privateRecord?.walletFrozen));
+    setCoins(effectivePrivate?.coins ?? 0);
+    setDiamonds(effectivePrivate?.diamonds ?? 0);
+    setWalletFrozen(Boolean(profile.walletFrozen || effectivePrivate?.walletFrozen));
     setLevel(Math.max(0, Math.min(MAX_ANGEL_LEVEL, profile.level || 0)));
     setVipLevel(Math.max(0, Math.min(MAX_VIP_LEVEL, profile.vipLevel || 0)));
     setSuperVipLevel(Math.max(0, Math.min(MAX_SUPER_VIP_LEVEL, profile.superVipLevel || 0)));
@@ -115,8 +180,25 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
     setAccountStatus(profile.accountStatus || 'active');
     setStatusReason(profile.statusReason || '');
     setSuspendedUntil(profile.suspendedUntil || '');
-    setDeviceIdInput(profile.deviceId || privateRecord?.deviceId || '');
-  }, [profile, privateRecord]);
+    setDeviceIdInput(profile.deviceId || effectivePrivate?.deviceId || '');
+    if (effectivePrivate) {
+      walletHydratedUidRef.current = profile.uid;
+    }
+  }, [profile, effectivePrivate]);
+
+  // Hydrate private wallet fields ONCE when private doc finishes loading for the opened user
+  useEffect(() => {
+    if (!profile || !effectivePrivate) return;
+    if (walletHydratedUidRef.current === profile.uid) return;
+    walletHydratedUidRef.current = profile.uid;
+    if (!walletDirtyRef.current) {
+      setCoins(effectivePrivate.coins ?? 0);
+      setDiamonds(effectivePrivate.diamonds ?? 0);
+      setEmail((prev) => prev || effectivePrivate.email || '');
+      setWalletFrozen((prev) => prev || Boolean(effectivePrivate.walletFrozen));
+      setDeviceIdInput((prev) => prev || effectivePrivate.deviceId || '');
+    }
+  }, [profile?.uid, effectivePrivate]);
 
   if (!hasAdminAccess || !profile) return null;
 
@@ -125,11 +207,123 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
   );
 
   const adjustCoins = (delta: number) => {
+    walletDirtyRef.current = true;
     setCoins((prev) => Math.max(0, Math.min(10000000000, prev + delta)));
   };
 
   const adjustDiamonds = (delta: number) => {
+    walletDirtyRef.current = true;
     setDiamonds((prev) => Math.max(0, Math.min(10000000000, prev + delta)));
+  };
+
+  const buildFreshPrivateUserPayload = (
+    uid: string,
+    nextCoins: number,
+    nextDiamonds: number,
+    nextEmail: string,
+    nextFrozen: boolean,
+    nextDeviceId: string
+  ) => ({
+    uid,
+    email: nextEmail,
+    coins: nextCoins,
+    diamonds: nextDiamonds,
+    ownedFrames: [],
+    ownedTags: [],
+    ownedGifts: [],
+    claimedAchievements: [],
+    likedReelIds: [],
+    savedReelIds: [],
+    savedSounds: [],
+    walletFrozen: nextFrozen,
+    deviceId: nextDeviceId,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  const handleQuickSaveWallet = async (kind: 'coins' | 'diamonds') => {
+    if (!canEditWallet) {
+      showToast('You do not have permission to edit user wallets.', 'error');
+      return;
+    }
+    if (savingWallet || saving) return;
+    const uid = sanitizeId(profile.uid);
+    const cleanCoins = Math.max(0, Math.min(10000000000, Math.floor(Number(coins) || 0)));
+    const cleanDiamonds = Math.max(0, Math.min(10000000000, Math.floor(Number(diamonds) || 0)));
+    const cleanEmail = clampString(email, 160);
+    const cleanDeviceId = clampString(deviceIdInput.replace(/[^a-zA-Z0-9_-]/g, ''), 64);
+
+    setSavingWallet(true);
+    try {
+      const privRef = doc(db, 'users', uid);
+      let docExists = Boolean(effectivePrivate);
+      if (!docExists) {
+        const snap = await getDoc(privRef);
+        docExists = snap.exists();
+        if (docExists) {
+          setFetchedPrivate(snap.data() as PrivateUser);
+        }
+      }
+
+      if (docExists) {
+        await updateDoc(privRef, {
+          ...(kind === 'coins' ? { coins: cleanCoins } : { diamonds: cleanDiamonds }),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(
+          privRef,
+          buildFreshPrivateUserPayload(
+            uid,
+            cleanCoins,
+            cleanDiamonds,
+            cleanEmail,
+            walletFrozen,
+            cleanDeviceId
+          )
+        );
+      }
+
+      setFetchedPrivate((prev) =>
+        prev
+          ? { ...prev, coins: kind === 'coins' ? cleanCoins : prev.coins, diamonds: kind === 'diamonds' ? cleanDiamonds : prev.diamonds }
+          : ({
+              uid,
+              email: cleanEmail,
+              coins: cleanCoins,
+              diamonds: cleanDiamonds,
+              ownedFrames: [],
+              ownedTags: [],
+              ownedGifts: [],
+              claimedAchievements: [],
+              likedReelIds: [],
+              savedReelIds: [],
+              savedSounds: [],
+              walletFrozen,
+              deviceId: cleanDeviceId,
+            } as PrivateUser)
+      );
+      walletDirtyRef.current = false;
+
+      await logAdminAction(
+        kind === 'coins' ? 'UPDATE_USER_COINS' : 'UPDATE_USER_DIAMONDS',
+        uid,
+        `Updated ${profile.displayName} (@${profile.username}) ${kind === 'coins' ? `Coins -> ${cleanCoins.toLocaleString()}` : `Diamonds -> ${cleanDiamonds.toLocaleString()}`}`
+      );
+      showToast(
+        kind === 'coins'
+          ? `Coins saved: ${cleanCoins.toLocaleString()} for ${profile.displayName}`
+          : `Diamonds saved: ${cleanDiamonds.toLocaleString()} for ${profile.displayName}`,
+        'gold'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : `Failed to update user ${kind}.`,
+        'error'
+      );
+    } finally {
+      setSavingWallet(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -179,64 +373,128 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
     try {
       const batch = writeBatch(db);
       const uid = sanitizeId(profile.uid);
+      let hasAnyWrite = false;
 
-      const pubPatch: Record<string, unknown> = {
-        updatedAt: serverTimestamp(),
-      };
+      const pubPatch: Record<string, unknown> = {};
       if (canEditProfile) {
-        pubPatch.displayName = cleanName;
-        pubPatch.username = cleanUser;
-        pubPatch.angelId = cleanAngelId;
-        pubPatch.bio = cleanBio;
-        pubPatch.country = cleanCountry;
-        pubPatch.blueTick = nextBlueTick;
-        pubPatch.blueTickRevoked = nextBlueTickRevoked;
-        pubPatch.agencyId = selectedAgency ? selectedAgency.id : '';
-        pubPatch.agencyName = selectedAgency ? selectedAgency.name : '';
-        pubPatch.kycStatus = kycStatus;
-        pubPatch.deviceId = cleanDeviceId;
+        if (cleanName !== (profile.displayName || '')) pubPatch.displayName = cleanName;
+        if (cleanUser !== (profile.username || '')) pubPatch.username = cleanUser;
+        if (cleanAngelId !== (profile.angelId || '')) pubPatch.angelId = cleanAngelId;
+        if (cleanBio !== (profile.bio || '')) pubPatch.bio = cleanBio;
+        if (cleanCountry !== (profile.country || '')) pubPatch.country = cleanCountry;
+
+        const prevBlueTickMode = profile.blueTickRevoked
+          ? 'revoked'
+          : profile.blueTick
+          ? 'granted'
+          : 'auto';
+        if (blueTickMode !== prevBlueTickMode) {
+          pubPatch.blueTick = nextBlueTick;
+          pubPatch.blueTickRevoked = nextBlueTickRevoked;
+        }
+
+        const nextAgencyId = selectedAgency ? selectedAgency.id : '';
+        const nextAgencyName = selectedAgency ? selectedAgency.name : '';
+        if (nextAgencyId !== (profile.agencyId || '') || nextAgencyName !== (profile.agencyName || '')) {
+          pubPatch.agencyId = nextAgencyId;
+          pubPatch.agencyName = nextAgencyName;
+        }
+        if (kycStatus !== (profile.kycStatus || 'unverified')) pubPatch.kycStatus = kycStatus;
+        if (cleanDeviceId !== (profile.deviceId || '')) pubPatch.deviceId = cleanDeviceId;
       }
       if (canEditLevels) {
-        pubPatch.level = cleanLevel;
-        pubPatch.xp = syncedXp;
-        pubPatch.vipLevel = cleanVip;
-        pubPatch.superVipLevel = cleanSvip;
-        pubPatch.charmPoints = cleanCharm;
+        if (cleanLevel !== (profile.level || 0)) {
+          pubPatch.level = cleanLevel;
+          pubPatch.xp = syncedXp;
+        }
+        if (cleanVip !== (profile.vipLevel || 0)) pubPatch.vipLevel = cleanVip;
+        if (cleanSvip !== (profile.superVipLevel || 0)) pubPatch.superVipLevel = cleanSvip;
+        if (cleanCharm !== (profile.charmPoints || 0)) pubPatch.charmPoints = cleanCharm;
       }
       if (canEditWallet) {
-        pubPatch.walletFrozen = walletFrozen;
+        if (walletFrozen !== Boolean(profile.walletFrozen)) {
+          pubPatch.walletFrozen = walletFrozen;
+        }
       }
       if (canBanUser) {
-        pubPatch.accountStatus = accountStatus;
-        pubPatch.statusReason = accountStatus === 'active' ? '' : cleanReason;
-        pubPatch.suspendedUntil = accountStatus === 'suspended' ? cleanSuspendedUntil : '';
+        const nextStatusReason = accountStatus === 'active' ? '' : cleanReason;
+        const nextSuspendedUntil = accountStatus === 'suspended' ? cleanSuspendedUntil : '';
+        if (
+          accountStatus !== (profile.accountStatus || 'active') ||
+          nextStatusReason !== (profile.statusReason || '') ||
+          nextSuspendedUntil !== (profile.suspendedUntil || '')
+        ) {
+          pubPatch.accountStatus = accountStatus;
+          pubPatch.statusReason = nextStatusReason;
+          pubPatch.suspendedUntil = nextSuspendedUntil;
+        }
       }
 
-      if (Object.keys(pubPatch).length > 1) {
+      if (Object.keys(pubPatch).length > 0) {
+        pubPatch.updatedAt = serverTimestamp();
         batch.update(doc(db, 'public_profiles', uid), pubPatch);
+        hasAnyWrite = true;
       }
 
-      if (privateRecord && (canEditWallet || canEditProfile)) {
-        const privPatch: Record<string, unknown> = {
-          updatedAt: serverTimestamp(),
-        };
+      if (canEditWallet || canEditProfile) {
+        const privRef = doc(db, 'users', uid);
+        let livePrivate = effectivePrivate;
+        if (!livePrivate) {
+          const snap = await getDoc(privRef);
+          if (snap.exists()) {
+            livePrivate = snap.data() as PrivateUser;
+            setFetchedPrivate(livePrivate);
+          }
+        }
+
+        const privPatch: Record<string, unknown> = {};
         if (canEditProfile) {
-          privPatch.email = cleanEmail;
-          privPatch.deviceId = cleanDeviceId;
+          if (cleanEmail !== (livePrivate?.email || '')) privPatch.email = cleanEmail;
+          if (cleanDeviceId !== (livePrivate?.deviceId || '')) privPatch.deviceId = cleanDeviceId;
         }
         if (canEditWallet) {
-          privPatch.coins = cleanCoins;
-          privPatch.diamonds = cleanDiamonds;
-          privPatch.walletFrozen = walletFrozen;
+          if (cleanCoins !== (livePrivate?.coins ?? 0) || !livePrivate) privPatch.coins = cleanCoins;
+          if (cleanDiamonds !== (livePrivate?.diamonds ?? 0) || !livePrivate) {
+            privPatch.diamonds = cleanDiamonds;
+          }
+          if (walletFrozen !== Boolean(livePrivate?.walletFrozen)) {
+            privPatch.walletFrozen = walletFrozen;
+          }
         }
-        batch.update(doc(db, 'users', uid), privPatch);
+
+        if (Object.keys(privPatch).length > 0) {
+          if (livePrivate) {
+            privPatch.updatedAt = serverTimestamp();
+            batch.update(privRef, privPatch);
+          } else {
+            batch.set(
+              privRef,
+              buildFreshPrivateUserPayload(
+                uid,
+                cleanCoins,
+                cleanDiamonds,
+                cleanEmail,
+                walletFrozen,
+                cleanDeviceId
+              )
+            );
+          }
+          hasAnyWrite = true;
+        }
+      }
+
+      if (!hasAnyWrite) {
+        showToast('No changes detected to save.', 'info');
+        setSaving(false);
+        return;
       }
 
       await batch.commit();
+      walletDirtyRef.current = false;
       await logAdminAction(
         'UPDATE_USER',
         uid,
-        `Updated ${cleanName} (@${cleanUser}) | Coins: ${cleanCoins.toLocaleString()}, Diamonds: ${cleanDiamonds.toLocaleString()}, Lv.${cleanLevel}, VIP ${cleanVip}, Status: ${accountStatus}, Frozen: ${walletFrozen}`
+        `Updated ${cleanName} (@${cleanUser}) | Coins: ${cleanCoins.toLocaleString()}, Diamonds: ${cleanDiamonds.toLocaleString()}, Lv.${cleanLevel}, VIP ${cleanVip}, BlueTick: ${blueTickMode}, Status: ${accountStatus}, Frozen: ${walletFrozen}`
       );
       showToast(`Saved all changes for ${cleanName}`, 'gold');
       onClose();
@@ -458,11 +716,16 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
               </button>
             </div>
 
-            {!privateRecord && (
-              <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
-                Private wallet document is loading or not yet initialized for this user.
+            {loadingPrivate ? (
+              <p className="text-[11px] text-[#C8BEE3] bg-white/[0.04] border border-white/10 rounded-xl px-3 py-2 flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F5C451]" />
+                Loading user&apos;s wallet balance...
               </p>
-            )}
+            ) : !effectivePrivate ? (
+              <p className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2">
+                Private wallet document is not yet initialized — saving coins will automatically initialize it.
+              </p>
+            ) : null}
 
             {/* Gold Coins Controls */}
             <div className="rounded-xl bg-[#0E0A1B] border border-white/8 p-3.5 space-y-2.5">
@@ -476,7 +739,10 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
                   min={0}
                   max={10000000000}
                   value={coins}
-                  onChange={(e) => setCoins(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                  onChange={(e) => {
+                    walletDirtyRef.current = true;
+                    setCoins(Math.max(0, Math.floor(Number(e.target.value) || 0)));
+                  }}
                   className="w-40 min-h-[36px] px-2.5 rounded-lg bg-[#16102A] border border-[#F5C451]/40 text-right font-mono-num text-sm font-bold text-[#F5C451]"
                 />
               </div>
@@ -504,6 +770,16 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
                 >
                   - Deduct
                 </button>
+                {canEditWallet && (
+                  <button
+                    type="button"
+                    disabled={savingWallet || saving}
+                    onClick={() => void handleQuickSaveWallet('coins')}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#F5C451] hover:brightness-110 text-[#140D04] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingWallet ? 'Saving...' : 'Apply Coins'}
+                  </button>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-1.5">
@@ -519,7 +795,10 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
                 ))}
                 <button
                   type="button"
-                  onClick={() => setCoins(0)}
+                  onClick={() => {
+                    walletDirtyRef.current = true;
+                    setCoins(0);
+                  }}
                   className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-[10px] font-bold text-rose-300 cursor-pointer ml-auto"
                 >
                   Reset 0
@@ -539,7 +818,10 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
                   min={0}
                   max={10000000000}
                   value={diamonds}
-                  onChange={(e) => setDiamonds(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                  onChange={(e) => {
+                    walletDirtyRef.current = true;
+                    setDiamonds(Math.max(0, Math.floor(Number(e.target.value) || 0)));
+                  }}
                   className="w-40 min-h-[36px] px-2.5 rounded-lg bg-[#16102A] border border-[#C084FC]/40 text-right font-mono-num text-sm font-bold text-[#E5D4FF]"
                 />
               </div>
@@ -567,6 +849,16 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
                 >
                   - Deduct
                 </button>
+                {canEditWallet && (
+                  <button
+                    type="button"
+                    disabled={savingWallet || saving}
+                    onClick={() => void handleQuickSaveWallet('diamonds')}
+                    className="min-h-[36px] px-3 rounded-lg bg-[#9B5CFF] hover:brightness-110 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {savingWallet ? 'Saving...' : 'Apply'}
+                  </button>
+                )}
               </div>
             </div>
           </section>

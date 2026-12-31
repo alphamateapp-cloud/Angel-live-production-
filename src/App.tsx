@@ -371,7 +371,7 @@ const AngelLiveShell: React.FC = () => {
               initial={{ opacity: 0, y: -16 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -16 }}
-              className={`fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
+              className={`fixed top-6 left-1/2 -translate-x-1/2 z-[120] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
                 toast.tone === 'error'
                   ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
                   : toast.tone === 'gold'
@@ -452,7 +452,7 @@ const AngelLiveShell: React.FC = () => {
               initial={{ opacity: 0, y: -16 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -16 }}
-              className={`fixed top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
+              className={`fixed top-6 left-1/2 -translate-x-1/2 z-[120] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
                 toast.tone === 'error'
                   ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
                   : toast.tone === 'gold'
@@ -902,7 +902,7 @@ const AngelLiveShell: React.FC = () => {
             initial={{ opacity: 0, y: -24, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -24, scale: 0.96 }}
-            className="fixed top-3 left-3 right-3 sm:left-auto sm:right-5 sm:w-[380px] z-[75] rounded-2xl bg-[#19112E]/96 border border-[#F5C451]/45 shadow-[0_14px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl p-3 flex items-center gap-3"
+            className="fixed top-3 left-3 right-3 sm:left-auto sm:right-5 sm:w-[380px] z-[110] rounded-2xl bg-[#19112E]/96 border border-[#F5C451]/45 shadow-[0_14px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl p-3 flex items-center gap-3"
           >
             <button
               type="button"
@@ -943,7 +943,7 @@ const AngelLiveShell: React.FC = () => {
             initial={{ opacity: 0, y: -16 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -16 }}
-            className={`fixed top-16 lg:top-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
+            className={`fixed top-16 lg:top-6 left-1/2 -translate-x-1/2 z-[120] px-4 py-2.5 rounded-2xl text-xs font-semibold shadow-2xl border backdrop-blur-md max-w-[90vw] text-center ${
               toast.tone === 'error'
                 ? 'bg-rose-950/90 border-rose-500/40 text-rose-100'
                 : toast.tone === 'gold'

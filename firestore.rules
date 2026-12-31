@@ -20,7 +20,9 @@ service cloud.firestore {
         && request.auth.token.email is string
         && (
           request.auth.token.email == 'saifkhokhar657@gmail.com'
+          || request.auth.token.email == 'saifkhokhar657+angellive@gmail.com'
           || request.auth.token.email == 'pardaislive@gmail.com'
+          || request.auth.token.email == 'pardaislive+angellive@gmail.com'
         );
     }
 
@@ -125,12 +127,8 @@ service cloud.firestore {
     // ---------------------------------------------------------
     function isValidPublicProfile(data) {
       return data.keys().hasAll([
-          'uid', 'displayName', 'username', 'angelId', 'avatarUrl', 'bio', 'country',
-          'visibility', 'onboardingCompleted', 'termsAccepted',
-          'level', 'xp', 'vipLevel', 'activeFrameId', 'activeTagId',
-          'badges', 'agencyId', 'agencyName', 'cpPartnerId', 'cpPartnerName',
-          'cpPartnerAvatar', 'cpLevel', 'followersCount', 'followingCount',
-          'charmPoints', 'followingIds', 'blockedIds', 'createdAt', 'updatedAt'
+          'uid', 'displayName', 'angelId', 'visibility',
+          'level', 'xp', 'vipLevel', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'username', 'angelId', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
@@ -149,41 +147,40 @@ service cloud.firestore {
         ])
         && isValidId(data.uid)
         && isNonEmptyString(data.displayName, 1, 60)
-        && isNonEmptyString(data.username, 2, 30)
-        && data.username.matches('^[a-zA-Z0-9_.]+$')
+        && (!('username' in data) || isShortString(data.username, 30))
         && isNonEmptyString(data.angelId, 3, 24)
         && data.angelId.matches('^[a-zA-Z0-9_\\-]+$')
-        && isShortString(data.avatarUrl, 32000)
+        && (!('avatarUrl' in data) || isShortString(data.avatarUrl, 32000))
         && (!('coverPhotoUrl' in data) || isShortString(data.coverPhotoUrl, 60000))
-        && isShortString(data.bio, 240)
+        && (!('bio' in data) || isShortString(data.bio, 240))
         && (!('age' in data) || (data.age is number && data.age >= 0 && data.age <= 120))
-        && isShortString(data.country, 48)
+        && (!('country' in data) || isShortString(data.country, 48))
         && data.visibility == 'public'
-        && data.onboardingCompleted is bool
-        && data.termsAccepted is bool
+        && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
+        && (!('termsAccepted' in data) || data.termsAccepted is bool)
         && data.level is number && data.level >= 0 && data.level <= 50
         && data.xp is number && data.xp >= 0
         && data.vipLevel is number && data.vipLevel >= 0 && data.vipLevel <= 12
         && (!('superVipLevel' in data) || (data.superVipLevel is number && data.superVipLevel >= 0 && data.superVipLevel <= 6))
         && (!('blueTick' in data) || data.blueTick is bool)
         && (!('blueTickRevoked' in data) || data.blueTickRevoked is bool)
-        && isShortString(data.activeFrameId, 64)
-        && isShortString(data.activeTagId, 64)
-        && isBoundedStringList(data.badges, 10)
-        && isShortString(data.agencyId, 128)
-        && isShortString(data.agencyName, 80)
-        && isShortString(data.cpPartnerId, 128)
-        && isShortString(data.cpPartnerName, 60)
-        && isShortString(data.cpPartnerAvatar, 500)
-        && data.cpLevel is number && data.cpLevel >= 0 && data.cpLevel <= 99
+        && (!('activeFrameId' in data) || isShortString(data.activeFrameId, 64))
+        && (!('activeTagId' in data) || isShortString(data.activeTagId, 64))
+        && (!('badges' in data) || isBoundedStringList(data.badges, 10))
+        && (!('agencyId' in data) || isShortString(data.agencyId, 128))
+        && (!('agencyName' in data) || isShortString(data.agencyName, 80))
+        && (!('cpPartnerId' in data) || isShortString(data.cpPartnerId, 128))
+        && (!('cpPartnerName' in data) || isShortString(data.cpPartnerName, 60))
+        && (!('cpPartnerAvatar' in data) || isShortString(data.cpPartnerAvatar, 32000))
+        && (!('cpLevel' in data) || (data.cpLevel is number && data.cpLevel >= 0 && data.cpLevel <= 99))
         && (!('cpBondType' in data) || (data.cpBondType == '' || data.cpBondType == 'couple' || data.cpBondType == 'bestie'))
         && (!('cpBondId' in data) || isShortString(data.cpBondId, 128))
         && (!('cpMessagesCount' in data) || (data.cpMessagesCount is number && data.cpMessagesCount >= 0 && data.cpMessagesCount <= 100000000))
-        && data.followersCount is number && data.followersCount >= 0
-        && data.followingCount is number && data.followingCount >= 0
-        && data.charmPoints is number && data.charmPoints >= 0
-        && isBoundedStringList(data.followingIds, 100)
-        && isBoundedStringList(data.blockedIds, 100)
+        && (!('followersCount' in data) || (data.followersCount is number && data.followersCount >= 0))
+        && (!('followingCount' in data) || (data.followingCount is number && data.followingCount >= 0))
+        && (!('charmPoints' in data) || (data.charmPoints is number && data.charmPoints >= 0))
+        && (!('followingIds' in data) || isBoundedStringList(data.followingIds, 100))
+        && (!('blockedIds' in data) || isBoundedStringList(data.blockedIds, 100))
         && (!('accountStatus' in data) || (data.accountStatus == 'active' || data.accountStatus == 'suspended' || data.accountStatus == 'banned' || data.accountStatus == 'deactivated' || data.accountStatus == 'deleted'))
         && (!('statusReason' in data) || isShortString(data.statusReason, 200))
         && (!('suspendedUntil' in data) || isShortString(data.suspendedUntil, 40))
@@ -241,9 +238,7 @@ service cloud.firestore {
 
     function isValidPrivateUser(data) {
       return data.keys().hasAll([
-          'uid', 'email', 'coins', 'diamonds', 'ownedFrames', 'ownedTags',
-          'ownedGifts', 'claimedAchievements', 'likedReelIds', 'savedReelIds',
-          'savedSounds', 'createdAt', 'updatedAt'
+          'uid', 'email', 'coins', 'diamonds', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
           'uid', 'email', 'phoneNumber', 'coins', 'diamonds', 'ownedFrames', 'ownedTags',
@@ -259,13 +254,13 @@ service cloud.firestore {
         && (!('phoneNumber' in data) || isShortString(data.phoneNumber, 24))
         && data.coins is number && data.coins >= 0 && data.coins <= 10000000000
         && data.diamonds is number && data.diamonds >= 0 && data.diamonds <= 10000000000
-        && isBoundedStringList(data.ownedFrames, 50)
-        && isBoundedStringList(data.ownedTags, 50)
-        && isBoundedStringList(data.ownedGifts, 50)
-        && isBoundedStringList(data.claimedAchievements, 50)
-        && isBoundedStringList(data.likedReelIds, 100)
-        && isBoundedStringList(data.savedReelIds, 100)
-        && isBoundedStringList(data.savedSounds, 100)
+        && (!('ownedFrames' in data) || isBoundedStringList(data.ownedFrames, 50))
+        && (!('ownedTags' in data) || isBoundedStringList(data.ownedTags, 50))
+        && (!('ownedGifts' in data) || isBoundedStringList(data.ownedGifts, 50))
+        && (!('claimedAchievements' in data) || isBoundedStringList(data.claimedAchievements, 50))
+        && (!('likedReelIds' in data) || isBoundedStringList(data.likedReelIds, 100))
+        && (!('savedReelIds' in data) || isBoundedStringList(data.savedReelIds, 100))
+        && (!('savedSounds' in data) || isBoundedStringList(data.savedSounds, 100))
         && (!('walletFrozen' in data) || data.walletFrozen is bool)
         && (!('deviceId' in data) || isShortString(data.deviceId, 64))
         && (!('deletionStatus' in data) || (data.deletionStatus == 'none' || data.deletionStatus == 'pending_deletion' || data.deletionStatus == 'permanently_deleted'))
@@ -1178,6 +1173,13 @@ service cloud.firestore {
               'updatedAt'
             ]))
           ||
+          ((hasAdminPerm('users.edit') || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset') || hasAdminPerm('kyc.review'))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'username', 'angelId', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
+              'level', 'xp', 'vipLevel', 'superVipLevel', 'blueTick', 'blueTickRevoked', 'badges', 'agencyId', 'agencyName',
+              'charmPoints', 'kycStatus', 'deviceId', 'updatedAt'
+            ]))
+          ||
           ((hasAdminPerm('users.edit') || hasAdminPerm('users.wallet') || hasAdminPerm('users.ban') || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset') || hasAdminPerm('kyc.review'))
             && !isProtectedStaff(existing())
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1308,7 +1310,9 @@ service cloud.firestore {
         || hasAdminPerm('withdrawals.process')
         || hasAdminPerm('moderators.view')
         || hasAdminPerm('moderators.assign');
-      allow create: if isSignedIn() && isValidId(userId) && isOwner(userId)
+      allow create: if isSignedIn() && isValidId(userId)
+        && (isOwner(userId) || isSuperAdmin() || hasAdminPerm('users.wallet'))
+        && incoming().uid == userId
         && isValidPrivateUser(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;

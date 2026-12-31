@@ -173,6 +173,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     'all' | 'active' | 'suspended' | 'banned' | 'frozen' | 'kyc'
   >('all');
   const [editingUid, setEditingUid] = useState<string | null>(null);
+  const [busyTickUid, setBusyTickUid] = useState<string | null>(null);
 
   // Moderation tab state
   const [modSubTab, setModSubTab] = useState<'reports' | 'reels'>('reports');
@@ -299,7 +300,11 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       hasAdminPerm('users.view') ||
       hasAdminPerm('users.wallet') ||
       hasAdminPerm('users.edit') ||
-      hasAdminPerm('levels.reset')
+      hasAdminPerm('users.ban') ||
+      hasAdminPerm('levels.reset') ||
+      hasAdminPerm('withdrawals.process') ||
+      hasAdminPerm('moderators.view') ||
+      hasAdminPerm('moderators.assign')
     ) {
       unsubs.push(
         onSnapshot(
@@ -936,8 +941,14 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
   };
 
   const handleToggleUserBlueTick = async (u: PublicProfile) => {
-    const currentlyHas = hasEffectiveBlueTick(u);
+    if (!isSuperAdmin && !hasAdminPerm('users.edit')) {
+      showToast('You do not have permission to update Blue Tick status.', 'error');
+      return;
+    }
     const uid = sanitizeId(u.uid);
+    if (busyTickUid === uid) return;
+    const currentlyHas = hasEffectiveBlueTick(u);
+    setBusyTickUid(uid);
     try {
       await updateDoc(doc(db, 'public_profiles', uid), {
         blueTick: !currentlyHas,
@@ -957,34 +968,51 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update Blue Tick', 'error');
+    } finally {
+      setBusyTickUid(null);
     }
   };
 
   const handleGrantBlueTickToAllExisting = async () => {
+    if (!isSuperAdmin && !hasAdminPerm('users.edit')) {
+      showToast('You do not have permission to grant Blue Tick.', 'error');
+      return;
+    }
     const targets = profiles.filter((u) => !hasEffectiveBlueTick(u));
     if (targets.length === 0) {
       showToast('All current IDs already have the Blue Tick!', 'info');
       return;
     }
+    let succeeded = 0;
+    let failed = 0;
     try {
-      const batch = writeBatch(db);
-      targets.slice(0, 450).forEach((u) => {
-        batch.update(doc(db, 'public_profiles', sanitizeId(u.uid)), {
-          blueTick: true,
-          blueTickRevoked: false,
-          updatedAt: serverTimestamp(),
-        });
+      const slice = targets.slice(0, 450);
+      const results = await Promise.allSettled(
+        slice.map((u) =>
+          updateDoc(doc(db, 'public_profiles', sanitizeId(u.uid)), {
+            blueTick: true,
+            blueTickRevoked: false,
+            updatedAt: serverTimestamp(),
+          })
+        )
+      );
+      results.forEach((r) => {
+        if (r.status === 'fulfilled') succeeded += 1;
+        else failed += 1;
       });
-      await batch.commit();
-      await logAdminAction(
-        'BULK_GRANT_BLUE_TICK',
-        'all_users',
-        `Granted Blue Tick to ${Math.min(450, targets.length)} current user IDs`
-      );
-      showToast(
-        `Blue Tick applied to ${Math.min(450, targets.length)} current IDs!`,
-        'gold'
-      );
+      if (succeeded > 0) {
+        await logAdminAction(
+          'BULK_GRANT_BLUE_TICK',
+          'all_users',
+          `Granted Blue Tick to ${succeeded} user IDs${failed > 0 ? ` (${failed} skipped)` : ''}`
+        );
+        showToast(
+          `Blue Tick applied permanently to ${succeeded} IDs${failed > 0 ? ` (${failed} skipped)` : ''}!`,
+          'gold'
+        );
+      } else {
+        showToast('Could not apply Blue Tick to any IDs. Please check admin permissions.', 'error');
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to apply Blue Tick to IDs', 'error');
     }
@@ -1805,15 +1833,20 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                       <div className="flex items-center gap-2 shrink-0 flex-wrap">
                         <button
                           type="button"
+                          disabled={busyTickUid === sanitizeId(u.uid)}
                           onClick={() => void handleToggleUserBlueTick(u)}
-                          className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition ${
+                          className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50 ${
                             hasTick
                               ? 'bg-rose-500/15 hover:bg-rose-500/25 border-rose-500/35 text-rose-200'
                               : 'bg-sky-500/18 hover:bg-sky-500/28 border-sky-400/45 text-sky-200'
                           }`}
                         >
                           <BlueTickBadge size="xs" />
-                          {hasTick ? 'Remove Tick' : 'Add Blue Tick'}
+                          {busyTickUid === sanitizeId(u.uid)
+                            ? 'Saving...'
+                            : hasTick
+                            ? 'Remove Tick'
+                            : 'Add Blue Tick'}
                         </button>
                         <button
                           type="button"

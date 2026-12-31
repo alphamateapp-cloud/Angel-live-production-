@@ -1,4 +1,4 @@
-import { sanitizeId } from '../firebase';
+import { sanitizeId, toDisplayEmail } from '../firebase';
 
 export const SUPER_ADMIN_EMAILS = [
   'saifkhokhar657@gmail.com',
@@ -7,7 +7,7 @@ export const SUPER_ADMIN_EMAILS = [
 
 export function isSuperAdminEmail(email?: string | null): boolean {
   if (!email || typeof email !== 'string') return false;
-  const normalized = email.trim().toLowerCase();
+  const normalized = toDisplayEmail(email);
   return (SUPER_ADMIN_EMAILS as readonly string[]).includes(normalized);
 }
 
