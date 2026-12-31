@@ -199,3 +199,113 @@ export const OfficialModeratorBadge: React.FC<OfficialModeratorBadgeProps> = ({
   );
 };
 
+interface StaffBadgeProps {
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * Prestigious permanent Angel Live Official badge displayed beside Official IDs everywhere.
+ */
+export const AngelOfficialBadge: React.FC<StaffBadgeProps> = ({
+  compact = false,
+  className = '',
+}) => {
+  return (
+    <span
+      title="Angel Live Official"
+      aria-label="Angel Live Official"
+      className={`relative inline-flex items-center shrink-0 rounded-md border border-sky-300/80 bg-gradient-to-r from-[#082F49] via-[#0284C7] to-[#D97706] text-white font-extrabold tracking-wide whitespace-nowrap select-none overflow-hidden shadow-[0_2px_12px_rgba(56,189,248,0.5)] ${
+        compact ? 'h-[18px] px-1.5 text-[9px] gap-1' : 'h-[22px] px-2.5 text-[10px] gap-1'
+      } ${className}`}
+    >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[48%] bg-gradient-to-b from-white/25 to-transparent"
+      />
+      <Sparkles
+        className={
+          compact
+            ? 'w-2.5 h-2.5 text-[#FDE68A] relative z-10 shrink-0'
+            : 'w-3 h-3 text-[#FDE68A] relative z-10 shrink-0'
+        }
+      />
+      <span className="relative z-10 drop-shadow-[0_1px_2px_rgba(0,0,0,0.55)]">
+        {compact ? 'Official' : 'Angel Live Official'}
+      </span>
+    </span>
+  );
+};
+
+/**
+ * Luxury royal metallic Angel Live Admin badge with imperial crown emblem & gold trim.
+ */
+export const AngelAdminBadge: React.FC<StaffBadgeProps> = ({
+  compact = false,
+  className = '',
+}) => {
+  return (
+    <span
+      title="Angel Live Admin"
+      aria-label="Angel Live Admin"
+      className={`relative inline-flex items-center shrink-0 rounded-md border border-[#F5C451]/90 bg-gradient-to-r from-[#3B0764] via-[#7E22CE] via-55% to-[#D97706] text-[#FFFBEB] font-extrabold tracking-wide whitespace-nowrap select-none overflow-hidden shadow-[0_2px_14px_rgba(245,196,81,0.55)] ${
+        compact ? 'h-[18px] px-1.5 text-[9px] gap-1' : 'h-[22px] px-2.5 text-[10px] gap-1'
+      } ${className}`}
+    >
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-[48%] bg-gradient-to-b from-[#FEF3C7]/35 to-transparent"
+      />
+      <Crown
+        className={
+          compact
+            ? 'w-2.5 h-2.5 text-[#FDE047] fill-[#FDE047]/30 relative z-10 shrink-0'
+            : 'w-3 h-3 text-[#FDE047] fill-[#FDE047]/30 relative z-10 shrink-0'
+        }
+      />
+      <span className="relative z-10 drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]">
+        {compact ? 'Admin' : 'Angel Live Admin'}
+      </span>
+    </span>
+  );
+};
+
+interface StaffRoleBadgesProps {
+  isAngelAdmin?: boolean;
+  isAngelOfficial?: boolean;
+  isOfficialModerator?: boolean;
+  compact?: boolean;
+  className?: string;
+}
+
+/**
+ * Renders all permanent staff tags (Angel Live Admin, Angel Live Official, Official Moderator)
+ * cleanly side-by-side wherever a user's name appears.
+ */
+export const StaffRoleBadges: React.FC<StaffRoleBadgesProps> = ({
+  isAngelAdmin,
+  isAngelOfficial,
+  isOfficialModerator,
+  compact = false,
+  className = '',
+}) => {
+  if (!isAngelAdmin && !isAngelOfficial && !isOfficialModerator) return null;
+  return (
+    <span className={`inline-flex items-center gap-1 flex-wrap ${className}`}>
+      {isAngelAdmin && <AngelAdminBadge compact={compact} />}
+      {isAngelOfficial && <AngelOfficialBadge compact={compact} />}
+      {isOfficialModerator && <OfficialModeratorBadge compact={compact} />}
+    </span>
+  );
+};
+
+export function isProtectedStaffProfile(profile?: {
+  isAngelAdmin?: boolean;
+  isAngelOfficial?: boolean;
+  isOfficialModerator?: boolean;
+} | null): boolean {
+  if (!profile) return false;
+  return Boolean(profile.isAngelAdmin || profile.isAngelOfficial || profile.isOfficialModerator);
+}
+
+

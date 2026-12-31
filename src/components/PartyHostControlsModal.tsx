@@ -36,7 +36,7 @@ import {
 } from 'lucide-react';
 import { clampArray, clampString, db, handleFirestoreError, OperationType } from '../firebase';
 import { AngelAvatar } from './AngelAvatar';
-import { VipRibbonBadge } from './VerificationBadges';
+import { isProtectedStaffProfile, VipRibbonBadge } from './VerificationBadges';
 import { getEffectiveSuperVipLevel, getEffectiveVipLevel } from '../data/vipCharmSystem';
 import type {
   LiveRoom,
@@ -342,8 +342,8 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
 
   const handleKickUser = async (user: RoomParticipant) => {
     const targetProf = allUsers.find((u) => u.uid === user.uid);
-    if (targetProf?.isOfficialModerator) {
-      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+    if (isProtectedStaffProfile(targetProf)) {
+      showToast('Angel Live Admins, Officials, and Moderators cannot be kicked or blocked.', 'error');
       return;
     }
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);
@@ -368,8 +368,8 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
 
   const handleBlockUser = async (user: RoomParticipant) => {
     const targetProf = allUsers.find((u) => u.uid === user.uid);
-    if (targetProf?.isOfficialModerator) {
-      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+    if (isProtectedStaffProfile(targetProf)) {
+      showToast('Angel Live Admins, Officials, and Moderators cannot be kicked or blocked.', 'error');
       return;
     }
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);

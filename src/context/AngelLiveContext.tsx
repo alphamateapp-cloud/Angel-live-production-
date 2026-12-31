@@ -85,9 +85,20 @@ import {
 } from '../data/vipCharmSystem';
 import { getOrCreateDeviceId, isSuperAdminEmail } from '../utils/superAdmin';
 import {
+  DEFAULT_MODERATOR_POWERS,
+  DEFAULT_OFFICIAL_POWERS,
   hasAdminPermission,
+  hasModPowerPermission,
   type AdminPermissionKey,
+  type ModPowerKey,
 } from '../data/adminPermissions';
+import { isProtectedStaffProfile } from '../components/VerificationBadges';
+import {
+  getSystemNotificationPermission,
+  playNotificationChime,
+  requestSystemNotificationPermission,
+  sendOutOfAppNotification,
+} from '../utils/deviceNative';
 import {
   findNextFreeSlotIndex,
   loadSavedAccountSlots,
@@ -100,9 +111,13 @@ import {
 import type {
   AdminStoreItemOverride,
   Agency,
+  AppNotification,
+  AppNotificationType,
   AppSettings,
   BannedDevice,
   ChatThread,
+  CoinSellerAgency,
+  CoinSellerTransaction,
   CpRequest,
   GiftEarning,
   KycDocumentType,
@@ -141,6 +156,9 @@ interface AngelLiveContextValue {
   privateUser: PrivateUser;
   allUsers: PublicProfile[];
   agencies: Agency[];
+  coinSellers: CoinSellerAgency[];
+  myHostAgency: Agency | null;
+  myCoinSellerAgency: CoinSellerAgency | null;
   rooms: LiveRoom[];
   reels: Reel[];
   privateReels: Reel[];
@@ -157,13 +175,43 @@ interface AngelLiveContextValue {
   isDelegatedAdmin: boolean;
   hasAdminAccess: boolean;
   adminPermissions: string[];
+  isAngelAdmin: boolean;
+  isAngelOfficial: boolean;
   isOfficialModerator: boolean;
+  modPowers: string[];
   hasAdminPerm: (perm: AdminPermissionKey) => boolean;
+  hasModPower: (power: ModPowerKey) => boolean;
+  hasAnyModPower: boolean;
   moderatorIssueWarning: (targetUid: string, reason: string, roomId?: string) => Promise<boolean>;
-  moderatorLiveBan24h: (targetUid: string, reason: string, activeRoomId?: string) => Promise<boolean>;
+  moderatorLiveBan24h: (
+    targetUid: string,
+    reason: string,
+    activeRoomId?: string,
+    durationHours?: number
+  ) => Promise<boolean>;
   moderatorSuspendUser: (targetUid: string, reason: string, durationHours?: number) => Promise<boolean>;
+  moderatorBlockAccount: (targetUid: string, reason: string) => Promise<boolean>;
+  moderatorBanDevice: (targetUid: string, reason: string) => Promise<boolean>;
   moderatorClearRoomChat: (roomId: string) => Promise<number>;
   moderatorDeleteRoomMessage: (roomId: string, messageId: string) => Promise<boolean>;
+  notifications: AppNotification[];
+  unreadNotificationsCount: number;
+  unreadChatsCount: number;
+  activeBannerNotification: AppNotification | null;
+  dismissBannerNotification: () => void;
+  notifPermission: 'granted' | 'denied' | 'default' | 'unsupported';
+  enableSystemNotifications: () => Promise<boolean>;
+  createAppNotification: (params: {
+    recipientUid: string;
+    type: AppNotificationType;
+    title: string;
+    body: string;
+    targetId?: string;
+    targetRoute?: AppNotification['targetRoute'];
+  }) => Promise<void>;
+  markNotificationRead: (notifId: string) => Promise<void>;
+  markAllNotificationsRead: () => Promise<void>;
+  clearAllNotifications: () => Promise<void>;
   deviceId: string;
   isDeviceBanned: boolean;
   deviceBanReason: string;
@@ -388,6 +436,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [dbUsers, setDbUsers] = useState<PublicProfile[]>([]);
   const [dbAgencies, setDbAgencies] = useState<Agency[]>([]);
+  const [dbCoinSellers, setDbCoinSellers] = useState<CoinSellerAgency[]>([]);
   const [dbRooms, setDbRooms] = useState<LiveRoom[]>([]);
   const [dbReels, setDbReels] = useState<Reel[]>([]);
   const [dbMyReels, setDbMyReels] = useState<Reel[]>([]);
@@ -413,6 +462,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const pendingEmailSignupRef = useRef<PendingSignupInfo | null>(null);
   const claimingEarningsRef = useRef(false);
+  const claimingCoinTransfersRef = useRef(false);
   const effectiveCoinsRef = useRef<number>(0);
   const inFlightGiftCountRef = useRef<number>(0);
   const latestProfileRef = useRef<PublicProfile>(EMPTY_PROFILE);
@@ -443,8 +493,12 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       Boolean(
         !isSuperAdmin &&
           myStaffRole &&
-          (myStaffRole.role === 'admin' || myStaffRole.role === 'admin_moderator') &&
-          Array.isArray(myStaffRole.permissions)
+          Array.isArray(myStaffRole.permissions) &&
+          (myStaffRole.permissions.length > 0 ||
+            myStaffRole.isAngelAdmin === true ||
+            myStaffRole.role === 'admin' ||
+            myStaffRole.role === 'admin_moderator' ||
+            myStaffRole.role === 'admin_official')
       ),
     [isSuperAdmin, myStaffRole]
   );
@@ -453,20 +507,98 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     () => (Array.isArray(myStaffRole?.permissions) ? myStaffRole.permissions : []),
     [myStaffRole]
   );
+  const isAngelAdmin = useMemo(
+    () =>
+      Boolean(
+        isSuperAdmin ||
+          currentUser.isAngelAdmin === true ||
+          myStaffRole?.isAngelAdmin === true ||
+          myStaffRole?.role === 'admin' ||
+          myStaffRole?.role === 'admin_moderator' ||
+          myStaffRole?.role === 'admin_official'
+      ),
+    [isSuperAdmin, currentUser.isAngelAdmin, myStaffRole]
+  );
+  const isAngelOfficial = useMemo(
+    () =>
+      Boolean(
+        currentUser.isAngelOfficial === true ||
+          myStaffRole?.isAngelOfficial === true ||
+          myStaffRole?.role === 'official' ||
+          myStaffRole?.role === 'admin_official' ||
+          myStaffRole?.role === 'official_moderator'
+      ),
+    [currentUser.isAngelOfficial, myStaffRole]
+  );
   const isOfficialModerator = useMemo(
     () =>
       Boolean(
         isSuperAdmin ||
           currentUser.isOfficialModerator === true ||
+          myStaffRole?.isOfficialModerator === true ||
           (myStaffRole &&
-            (myStaffRole.role === 'moderator' || myStaffRole.role === 'admin_moderator'))
+            (myStaffRole.role === 'moderator' ||
+              myStaffRole.role === 'admin_moderator' ||
+              myStaffRole.role === 'official_moderator'))
       ),
     [isSuperAdmin, currentUser.isOfficialModerator, myStaffRole]
   );
+  const modPowers = useMemo(() => {
+    if (isSuperAdmin) return [...DEFAULT_OFFICIAL_POWERS];
+    if (Array.isArray(myStaffRole?.modPowers)) {
+      return myStaffRole.modPowers;
+    }
+    if (
+      myStaffRole?.isAngelOfficial ||
+      myStaffRole?.role === 'official' ||
+      myStaffRole?.role === 'admin_official' ||
+      myStaffRole?.role === 'official_moderator'
+    ) {
+      return [...DEFAULT_OFFICIAL_POWERS];
+    }
+    if (
+      currentUser.isOfficialModerator ||
+      myStaffRole?.isOfficialModerator ||
+      myStaffRole?.role === 'moderator' ||
+      myStaffRole?.role === 'admin_moderator'
+    ) {
+      return [...DEFAULT_MODERATOR_POWERS];
+    }
+    return [];
+  }, [isSuperAdmin, myStaffRole, currentUser.isOfficialModerator]);
   const hasAdminPerm = useCallback(
     (perm: AdminPermissionKey) => hasAdminPermission(isSuperAdmin, adminPermissions, perm),
     [isSuperAdmin, adminPermissions]
   );
+  const hasModPower = useCallback(
+    (power: ModPowerKey) => hasModPowerPermission(isSuperAdmin, modPowers, power),
+    [isSuperAdmin, modPowers]
+  );
+  const hasAnyModPower = isSuperAdmin || modPowers.length > 0;
+
+  // ==================== FULL IN-APP & OUT-OF-APP NOTIFICATIONS STATE ====================
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [activeBannerNotification, setActiveBannerNotification] = useState<AppNotification | null>(
+    null
+  );
+  const [notifPermission, setNotifPermission] = useState<
+    'granted' | 'denied' | 'default' | 'unsupported'
+  >('default');
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const notifsInitializedRef = useRef<boolean>(false);
+  const bannerTimerRef = useRef<number | null>(null);
+
+  const dismissBannerNotification = useCallback(() => {
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current);
+      bannerTimerRef.current = null;
+    }
+    setActiveBannerNotification(null);
+  }, []);
+
+  useEffect(() => {
+    void getSystemNotificationPermission().then((p) => setNotifPermission(p));
+  }, []);
 
   const showToast = useCallback((text: string, tone: 'gold' | 'info' | 'error' = 'gold') => {
     const id = `${Date.now()}_${Math.random()}`;
@@ -475,6 +607,183 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 3200);
   }, []);
+
+  const enableSystemNotifications = useCallback(async (): Promise<boolean> => {
+    const perm = await requestSystemNotificationPermission();
+    setNotifPermission(perm);
+    if (perm === 'granted') {
+      showToast('Device notifications enabled for Angel Live!', 'gold');
+      return true;
+    }
+    if (perm === 'denied') {
+      showToast('Notifications blocked in device settings. Enable them to receive alerts.', 'info');
+    }
+    return false;
+  }, [showToast]);
+
+  // Subscribe to real-time personal notifications from Firestore
+  useEffect(() => {
+    if (!firebaseUser?.uid) {
+      setNotifications([]);
+      seenNotifIdsRef.current.clear();
+      notifsInitializedRef.current = false;
+      return;
+    }
+    const cleanUid = sanitizeId(firebaseUser.uid);
+    const notifQ = query(
+      collection(db, 'notifications'),
+      where('recipientUid', '==', cleanUid),
+      limit(60)
+    );
+    const unsub = onSnapshot(
+      notifQ,
+      (snap) => {
+        const list: AppNotification[] = snap.docs.map((d) => {
+          const data = d.data() as AppNotification;
+          return { ...data, id: data.id || d.id };
+        });
+        list.sort((a, b) => {
+          const ta =
+            a.createdAt && typeof (a.createdAt as { toMillis?: () => number }).toMillis === 'function'
+              ? (a.createdAt as { toMillis: () => number }).toMillis()
+              : Number(a.id.split('_')[1]) || 0;
+          const tb =
+            b.createdAt && typeof (b.createdAt as { toMillis?: () => number }).toMillis === 'function'
+              ? (b.createdAt as { toMillis: () => number }).toMillis()
+              : Number(b.id.split('_')[1]) || 0;
+          return tb - ta;
+        });
+
+        if (!notifsInitializedRef.current) {
+          list.forEach((n) => seenNotifIdsRef.current.add(n.id));
+          notifsInitializedRef.current = true;
+        } else {
+          const brandNew = list.filter((n) => !seenNotifIdsRef.current.has(n.id));
+          brandNew.forEach((n) => seenNotifIdsRef.current.add(n.id));
+          const latestUnread = brandNew.find((n) => !n.read);
+          if (latestUnread) {
+            setActiveBannerNotification(latestUnread);
+            playNotificationChime();
+            if (bannerTimerRef.current !== null) {
+              window.clearTimeout(bannerTimerRef.current);
+            }
+            bannerTimerRef.current = window.setTimeout(() => {
+              setActiveBannerNotification((prev) =>
+                prev?.id === latestUnread.id ? null : prev
+              );
+            }, 6000);
+            void sendOutOfAppNotification({
+              title: latestUnread.title,
+              body: latestUnread.body,
+              channel: latestUnread.type === 'chat' ? 'chat' : 'default',
+              tag: latestUnread.id,
+            });
+          }
+        }
+        setNotifications(list);
+      },
+      () => {
+        // Non-blocking fallback if rules are still propagating
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser?.uid]);
+
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const unreadChatsCount = useMemo(() => {
+    if (!currentUser.uid) return 0;
+    return dbChats.filter(
+      (c) =>
+        Boolean(c.lastSenderId) &&
+        c.lastSenderId !== currentUser.uid &&
+        !(Array.isArray(c.seenBy) && c.seenBy.includes(currentUser.uid))
+    ).length;
+  }, [dbChats, currentUser.uid]);
+
+  const createAppNotification = useCallback(
+    async (params: {
+      recipientUid: string;
+      type: AppNotificationType;
+      title: string;
+      body: string;
+      targetId?: string;
+      targetRoute?: AppNotification['targetRoute'];
+    }) => {
+      if (!firebaseUser?.uid) return;
+      const recipientUid = sanitizeId(params.recipientUid);
+      if (!recipientUid || recipientUid === currentUser.uid) return;
+      const notifId = sanitizeId(
+        `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      );
+      try {
+        await setDoc(doc(db, 'notifications', notifId), {
+          id: notifId,
+          recipientUid,
+          senderUid: currentUser.uid,
+          senderName: clampString(currentUser.displayName || 'Angel Live', 60),
+          senderAvatar: toCompactAvatarUrl(currentUser.avatarUrl),
+          type: params.type,
+          title: clampString(params.title, 100),
+          body: clampString(params.body, 220),
+          targetId: clampString(params.targetId || '', 128),
+          targetRoute: params.targetRoute || 'home',
+          read: false,
+          createdAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-blocking notification write
+      }
+    },
+    [firebaseUser?.uid, currentUser.uid, currentUser.displayName, currentUser.avatarUrl]
+  );
+
+  const markNotificationRead = useCallback(async (notifId: string) => {
+    const cleanId = sanitizeId(notifId);
+    if (!cleanId) return;
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === cleanId ? { ...n, read: true } : n))
+    );
+    try {
+      await updateDoc(doc(db, 'notifications', cleanId), { read: true });
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const markAllNotificationsRead = useCallback(async () => {
+    const unread = notifications.filter((n) => !n.read);
+    if (unread.length === 0) return;
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+    try {
+      const batch = writeBatch(db);
+      unread.slice(0, 100).forEach((n) => {
+        batch.update(doc(db, 'notifications', n.id), { read: true });
+      });
+      await batch.commit();
+    } catch {
+      // ignore
+    }
+  }, [notifications]);
+
+  const clearAllNotifications = useCallback(async () => {
+    if (notifications.length === 0) return;
+    const toDelete = [...notifications];
+    setNotifications([]);
+    try {
+      const batch = writeBatch(db);
+      toDelete.slice(0, 100).forEach((n) => {
+        batch.delete(doc(db, 'notifications', n.id));
+      });
+      await batch.commit();
+      showToast('All notifications cleared', 'info');
+    } catch {
+      // ignore
+    }
+  }, [notifications, showToast]);
 
   // Subscribe to staff_roles/{uid} for delegated Admin & Official Moderator powers
   useEffect(() => {
@@ -837,7 +1146,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [authReady, firebaseUser, profileLoaded]);
 
   useEffect(() => {
-    const handleOnline = () => {
+    const handleReconnect = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void reconnectFirestore().then(() => {
         if (connectionError && auth.currentUser) {
           setConnectionError(null);
@@ -845,8 +1155,17 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       });
     };
-    window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        handleReconnect();
+      }
+    };
+    window.addEventListener('online', handleReconnect);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('online', handleReconnect);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [connectionError]);
 
   // Subscribe strictly to real Firestore collections once authenticated
@@ -1069,6 +1388,58 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     );
 
+    const unsubCoinSellers = onSnapshot(
+      query(collection(db, 'coin_sellers'), where('visibility', '==', 'public'), limit(80)),
+      (snap) => {
+        const list = snap.docs.map((d) => d.data() as CoinSellerAgency);
+        list.sort((a, b) => (b.totalDistributed || 0) - (a.totalDistributed || 0));
+        setDbCoinSellers(list);
+      },
+      () => {
+        // Ignore if collection is not yet populated
+      }
+    );
+
+    // Auto-settle unclaimed incoming Coin Seller transfers directly into recipient's private wallet
+    const unsubIncomingCoinTx = onSnapshot(
+      query(collection(db, 'coin_transactions'), where('recipientUid', '==', uid), limit(50)),
+      (snap) => {
+        const txs = snap.docs.map((d) => d.data() as CoinSellerTransaction);
+        const unclaimed = txs.filter(
+          (tx) => tx.type === 'transfer' && !tx.claimed && tx.amount > 0
+        );
+        if (unclaimed.length > 0 && !claimingCoinTransfersRef.current) {
+          claimingCoinTransfersRef.current = true;
+          const totalCoins = unclaimed.reduce((sum, tx) => sum + tx.amount, 0);
+          const batch = writeBatch(db);
+          unclaimed.forEach((tx) => {
+            batch.update(doc(db, 'coin_transactions', tx.id), { claimed: true });
+          });
+          batch.update(doc(db, 'users', uid), {
+            coins: increment(totalCoins),
+            updatedAt: serverTimestamp(),
+          });
+          batch
+            .commit()
+            .then(() => {
+              showToast(
+                `+${totalCoins.toLocaleString()} Coins received from Verified Coin Seller!`,
+                'gold'
+              );
+            })
+            .catch(() => {
+              // Retry naturally on next snapshot if offline
+            })
+            .finally(() => {
+              claimingCoinTransfersRef.current = false;
+            });
+        }
+      },
+      () => {
+        // Ignore if none exist
+      }
+    );
+
     return () => {
       unsubPub();
       unsubPriv();
@@ -1086,6 +1457,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       unsubMyKyc();
       unsubIncomingCp();
       unsubOutgoingCp();
+      unsubCoinSellers();
+      unsubIncomingCoinTx();
     };
   }, [authReady, firebaseUser?.uid, profileLoaded, deviceId]);
 
@@ -1820,6 +2193,16 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const targetUser = allUsers.find((u) => u.uid === targetUid);
       const isMutual = Boolean(targetUser?.followingIds?.includes(currentUser.uid));
       showToast(isMutual ? 'You are now Friends!' : 'Following user', isMutual ? 'gold' : 'info');
+      void createAppNotification({
+        recipientUid: targetUid,
+        type: 'follow',
+        title: isMutual ? 'New Friend Connection' : 'New Follower',
+        body: isMutual
+          ? `${currentUser.displayName} followed you back — you are now Friends!`
+          : `${currentUser.displayName} started following you on Angel Live.`,
+        targetId: currentUser.uid,
+        targetRoute: 'profile',
+      });
     }
   };
 
@@ -1828,8 +2211,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const isBlocked = currentUser.blockedIds.includes(targetUid);
     if (!isBlocked) {
       const targetUser = allUsers.find((u) => u.uid === targetUid);
-      if (targetUser?.isOfficialModerator) {
-        showToast('Official Moderators cannot be blocked.', 'error');
+      if (isProtectedStaffProfile(targetUser)) {
+        showToast('Angel Live Admins, Officials, and Moderators cannot be blocked.', 'error');
         return;
       }
     }
@@ -1957,6 +2340,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       visibility: 'public',
       membersCount: 1,
       monthlyCharm: 0,
+      status: 'active',
+      statusReason: '',
+      whatsappNumber: '',
     };
 
     try {
@@ -2149,7 +2535,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const logAdminAction = async (action: string, targetId: string, details: string) => {
-    if ((!hasAdminAccess && !isOfficialModerator) || !firebaseUser?.email) return;
+    if ((!hasAdminAccess && !hasAnyModPower) || !firebaseUser?.email) return;
     const logId = sanitizeId(`log_${Date.now()}_${Math.floor(Math.random() * 999)}`);
     try {
       await setDoc(doc(db, 'admin_audit_logs', logId), {
@@ -2170,8 +2556,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     reason: string,
     roomId?: string
   ): Promise<boolean> => {
-    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
-      showToast('Moderator permission required.', 'error');
+    if (!hasModPower('mod.warn_user') && !hasAdminPerm('users.ban')) {
+      showToast('You do not have permission to issue official warnings.', 'error');
       return false;
     }
     const cleanUid = sanitizeId(targetUid);
@@ -2180,8 +2566,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
     const target = allUsers.find((u) => u.uid === cleanUid);
-    if (target?.isOfficialModerator && !isSuperAdmin) {
-      showToast('Official Moderators are protected from warnings.', 'error');
+    if (isProtectedStaffProfile(target) && !isSuperAdmin) {
+      showToast('Angel Live Admins, Officials, and Moderators are protected.', 'error');
       return false;
     }
     const cleanReason =
@@ -2202,9 +2588,11 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           id: msgId,
           roomId: cleanRoomId,
           senderId: currentUser.uid,
-          senderName: clampString(currentUser.displayName || 'Official Moderator', 60),
+          senderName: clampString(currentUser.displayName || 'Angel Live Staff', 60),
           senderVip: 0,
-          senderIsModerator: true,
+          senderIsModerator: Boolean(isOfficialModerator),
+          senderIsOfficial: Boolean(isAngelOfficial),
+          senderIsAdmin: Boolean(isAngelAdmin),
           text: clampString(
             `[OFFICIAL WARNING] @${target?.displayName || 'User'}: ${cleanReason}`,
             240
@@ -2214,6 +2602,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           createdAt: serverTimestamp(),
         }).catch(() => {});
       }
+      void createAppNotification({
+        recipientUid: cleanUid,
+        type: 'warning',
+        title: `Official Warning (#${nextCount})`,
+        body: cleanReason,
+        targetId: roomId || '',
+        targetRoute: 'profile',
+      });
       await logAdminAction(
         'mod_warning',
         cleanUid,
@@ -2230,10 +2626,11 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const moderatorLiveBan24h = async (
     targetUid: string,
     reason: string,
-    activeRoomId?: string
+    activeRoomId?: string,
+    durationHours = 24
   ): Promise<boolean> => {
-    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
-      showToast('Moderator permission required.', 'error');
+    if (!hasModPower('mod.live_ban') && !hasAdminPerm('users.ban')) {
+      showToast('You do not have permission to issue Live Bans.', 'error');
       return false;
     }
     const cleanUid = sanitizeId(targetUid);
@@ -2242,20 +2639,20 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
     const target = allUsers.find((u) => u.uid === cleanUid);
-    if (target?.isOfficialModerator && !isSuperAdmin) {
-      showToast('Official Moderators are protected from live bans.', 'error');
+    if (isProtectedStaffProfile(target) && !isSuperAdmin) {
+      showToast('Angel Live Admins, Officials, and Moderators are protected.', 'error');
       return false;
     }
+    const hours = Math.max(1, Math.min(24 * 30, Math.floor(Number(durationHours) || 24)));
     const cleanReason =
-      clampString(reason, 220) || '24-hour Live/Party streaming ban issued by Official Moderator.';
-    const banUntilIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      clampString(reason, 220) || `${hours}-hour Live/Party streaming ban issued by Angel Live Staff.`;
+    const banUntilIso = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
     try {
       await updateDoc(doc(db, 'public_profiles', cleanUid), {
         liveBanUntil: banUntilIso,
         liveBanReason: cleanReason,
         updatedAt: serverTimestamp(),
       });
-      // End any live/party room hosted by this user immediately
       const targetRooms = dbRooms.filter(
         (r) =>
           r.status === 'live' &&
@@ -2268,13 +2665,20 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           updatedAt: serverTimestamp(),
         }).catch(() => {});
       }
+      void createAppNotification({
+        recipientUid: cleanUid,
+        type: 'warning',
+        title: `${hours}h Live / Party Ban`,
+        body: cleanReason,
+        targetRoute: 'profile',
+      });
       await logAdminAction(
-        'mod_live_ban_24h',
+        'mod_live_ban',
         cleanUid,
-        `24h Live Ban on ${target?.displayName || cleanUid}: ${cleanReason}`
+        `${hours}h Live Ban on ${target?.displayName || cleanUid}: ${cleanReason}`
       );
       showToast(
-        `${target?.displayName || 'User'} banned from Live & Party for 24 hours.`,
+        `${target?.displayName || 'User'} banned from Live & Party for ${hours} hours.`,
         'gold'
       );
       return true;
@@ -2289,8 +2693,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     reason: string,
     durationHours = 72
   ): Promise<boolean> => {
-    if (!isOfficialModerator && !hasAdminPerm('users.ban')) {
-      showToast('Moderator permission required.', 'error');
+    if (!hasModPower('mod.suspend_user') && !hasAdminPerm('users.ban')) {
+      showToast('You do not have permission to suspend accounts.', 'error');
       return false;
     }
     const cleanUid = sanitizeId(targetUid);
@@ -2299,12 +2703,12 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return false;
     }
     const target = allUsers.find((u) => u.uid === cleanUid);
-    if (target?.isOfficialModerator && !isSuperAdmin) {
-      showToast('Official Moderators are protected from suspension.', 'error');
+    if (isProtectedStaffProfile(target) && !isSuperAdmin) {
+      showToast('Angel Live Admins, Officials, and Moderators are protected.', 'error');
       return false;
     }
     const cleanReason =
-      clampString(reason, 220) || 'Account suspended by Official Moderator for policy violation.';
+      clampString(reason, 220) || 'Account suspended by Angel Live Staff for policy violation.';
     const hours = Math.max(1, Math.min(24 * 365, Math.floor(durationHours || 72)));
     const untilIso = new Date(Date.now() + hours * 60 * 60 * 1000).toISOString();
     try {
@@ -2314,7 +2718,122 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         suspendedUntil: untilIso.slice(0, 16).replace('T', ' ') + ' UTC',
         updatedAt: serverTimestamp(),
       });
-      // Close any active room hosted by the suspended user
+      const hostedRooms = dbRooms.filter((r) => r.status === 'live' && r.hostId === cleanUid);
+      for (const r of hostedRooms) {
+        realtimeSocket.sendPartyForceClose(r.id);
+        await updateDoc(doc(db, 'rooms', sanitizeId(r.id)), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      void createAppNotification({
+        recipientUid: cleanUid,
+        type: 'warning',
+        title: `Account Suspended (${hours}h)`,
+        body: cleanReason,
+        targetRoute: 'profile',
+      });
+      await logAdminAction(
+        'mod_suspend_user',
+        cleanUid,
+        `Suspended ${target?.displayName || cleanUid} for ${hours}h: ${cleanReason}`
+      );
+      showToast(`${target?.displayName || 'User'} suspended for ${hours} hours.`, 'gold');
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      return false;
+    }
+  };
+
+  const moderatorBlockAccount = async (targetUid: string, reason: string): Promise<boolean> => {
+    if (!hasModPower('mod.block_user') && !hasAdminPerm('users.ban')) {
+      showToast('You do not have permission to permanently block accounts.', 'error');
+      return false;
+    }
+    const cleanUid = sanitizeId(targetUid);
+    if (!cleanUid || cleanUid === currentUser.uid) {
+      showToast('Cannot permanently ban your own account.', 'error');
+      return false;
+    }
+    const target = allUsers.find((u) => u.uid === cleanUid);
+    if (isProtectedStaffProfile(target) && !isSuperAdmin) {
+      showToast('Angel Live Admins, Officials, and Moderators are protected.', 'error');
+      return false;
+    }
+    const cleanReason =
+      clampString(reason, 220) || 'Account permanently banned by Angel Live Staff.';
+    try {
+      await updateDoc(doc(db, 'public_profiles', cleanUid), {
+        accountStatus: 'banned',
+        statusReason: cleanReason,
+        updatedAt: serverTimestamp(),
+      });
+      const hostedRooms = dbRooms.filter((r) => r.status === 'live' && r.hostId === cleanUid);
+      for (const r of hostedRooms) {
+        realtimeSocket.sendPartyForceClose(r.id);
+        await updateDoc(doc(db, 'rooms', sanitizeId(r.id)), {
+          status: 'ended',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
+      void createAppNotification({
+        recipientUid: cleanUid,
+        type: 'warning',
+        title: 'Account Permanently Banned',
+        body: cleanReason,
+        targetRoute: 'profile',
+      });
+      await logAdminAction(
+        'mod_block_account',
+        cleanUid,
+        `Permanently banned ${target?.displayName || cleanUid}: ${cleanReason}`
+      );
+      showToast(`${target?.displayName || 'User'} permanently blocked.`, 'gold');
+      return true;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      return false;
+    }
+  };
+
+  const moderatorBanDevice = async (targetUid: string, reason: string): Promise<boolean> => {
+    if (!hasModPower('mod.device_ban') && !hasAdminPerm('devices.manage')) {
+      showToast('You do not have permission to issue Hardware Device Bans.', 'error');
+      return false;
+    }
+    const cleanUid = sanitizeId(targetUid);
+    if (!cleanUid || cleanUid === currentUser.uid) {
+      showToast('Cannot ban your own device.', 'error');
+      return false;
+    }
+    const target = allUsers.find((u) => u.uid === cleanUid);
+    if (isProtectedStaffProfile(target) && !isSuperAdmin) {
+      showToast('Angel Live Admins, Officials, and Moderators are protected.', 'error');
+      return false;
+    }
+    const targetDevId = clampString((target?.deviceId || '').replace(/[^a-zA-Z0-9_-]/g, ''), 64);
+    if (targetDevId.length < 4) {
+      showToast('This user has no recorded Device ID yet. Use Permanent Account Ban instead.', 'error');
+      return false;
+    }
+    const cleanReason =
+      clampString(reason, 200) || 'Hardware Device Banned by Angel Live Staff.';
+    try {
+      await setDoc(doc(db, 'banned_devices', targetDevId), {
+        id: targetDevId,
+        deviceId: targetDevId,
+        targetUid: cleanUid,
+        targetName: clampString(target?.displayName || 'Angel User', 60),
+        reason: cleanReason,
+        bannedBy: clampString(firebaseUser?.email || currentUser.displayName || 'Staff', 160),
+        createdAt: serverTimestamp(),
+      });
+      await updateDoc(doc(db, 'public_profiles', cleanUid), {
+        accountStatus: 'banned',
+        statusReason: cleanReason,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
       const hostedRooms = dbRooms.filter((r) => r.status === 'live' && r.hostId === cleanUid);
       for (const r of hostedRooms) {
         realtimeSocket.sendPartyForceClose(r.id);
@@ -2324,21 +2843,21 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }).catch(() => {});
       }
       await logAdminAction(
-        'mod_suspend_user',
-        cleanUid,
-        `Suspended ${target?.displayName || cleanUid} for ${hours}h: ${cleanReason}`
+        'mod_device_ban',
+        targetDevId,
+        `Device banned ${target?.displayName || cleanUid} (${targetDevId}): ${cleanReason}`
       );
-      showToast(`${target?.displayName || 'User'} suspended immediately.`, 'gold');
+      showToast(`Device & account banned for ${target?.displayName || 'user'}.`, 'gold');
       return true;
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${cleanUid}`);
+      handleFirestoreError(error, OperationType.CREATE, `banned_devices/${targetDevId}`);
       return false;
     }
   };
 
   const moderatorClearRoomChat = async (roomId: string): Promise<number> => {
-    if (!isOfficialModerator && !hasAdminPerm('rooms.end')) {
-      showToast('Moderator permission required.', 'error');
+    if (!hasModPower('mod.clear_chat') && !hasAdminPerm('rooms.end')) {
+      showToast('You do not have permission to clear room comments.', 'error');
       return 0;
     }
     const cleanRoomId = sanitizeId(roomId);
@@ -2370,8 +2889,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     roomId: string,
     messageId: string
   ): Promise<boolean> => {
-    if (!isOfficialModerator && !hasAdminPerm('rooms.end')) {
-      showToast('Moderator permission required.', 'error');
+    if (!hasModPower('mod.clear_chat') && !hasAdminPerm('rooms.end')) {
+      showToast('You do not have permission to delete room comments.', 'error');
       return false;
     }
     const cleanRoomId = sanitizeId(roomId);
@@ -2431,6 +2950,16 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         `${bondType === 'bestie' ? 'Friends' : 'Couple'} CP request sent to ${target.displayName}!`,
         'gold'
       );
+      void createAppNotification({
+        recipientUid: target.uid,
+        type: 'cp',
+        title: bondType === 'bestie' ? 'Friends CP Request' : 'Couple CP Request',
+        body: `${currentUser.displayName} sent you a ${
+          bondType === 'bestie' ? 'Friends' : 'Couple'
+        } CP Partner request!`,
+        targetId: currentUser.uid,
+        targetRoute: 'profile',
+      });
       return true;
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, `cp_requests/${reqId}`);
@@ -2487,6 +3016,16 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           : `Couple CP Bond formed with ${partnerName}!`,
         'gold'
       );
+      void createAppNotification({
+        recipientUid: partnerUid,
+        type: 'cp',
+        title: 'CP Bond Accepted!',
+        body: `${myName} accepted your ${
+          request.bondType === 'bestie' ? 'Friends' : 'Couple'
+        } CP Bond!`,
+        targetId: myUid,
+        targetRoute: 'profile',
+      });
       return true;
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `cp_requests/${request.id}`);
@@ -3090,6 +3629,26 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
       cleanupExtraServerDuplicates(id);
 
+      // Notify followers that this host went Live / opened a Party Room
+      const myFollowers = allUsers
+        .filter((u) => u.uid !== currentUser.uid && (u.followingIds || []).includes(currentUser.uid))
+        .slice(0, 25);
+      myFollowers.forEach((f) => {
+        void createAppNotification({
+          recipientUid: f.uid,
+          type: 'live',
+          title:
+            params.type === 'party'
+              ? `${safeHostName} opened a Party Room!`
+              : params.type === 'pk'
+              ? `${safeHostName} started a 1v1 PK Battle!`
+              : `${safeHostName} is LIVE now!`,
+          body: nextTitle,
+          targetId: id,
+          targetRoute: 'room',
+        });
+      });
+
       showToast(
         params.type === 'pk'
           ? '1v1 PK Battle Arena is LIVE'
@@ -3417,6 +3976,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           claimed: false,
           createdAt: serverTimestamp(),
         });
+        void createAppNotification({
+          recipientUid: earningRecipientUid,
+          type: 'gift',
+          title: `Received ${gift.name}${comboSuffix}!`,
+          body: `${currentUser.displayName} sent you ${gift.name}${comboSuffix} (+${hostShareDiamonds.toLocaleString()} Diamonds) in ${room.title}.`,
+          targetId: room.id,
+          targetRoute: 'room',
+        });
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `rooms/${room.id}`);
@@ -3669,6 +4236,18 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         likesCount: Math.max(0, reel.likesCount + delta),
         updatedAt: serverTimestamp(),
       });
+      if (!already && reel.authorId && reel.authorId !== currentUser.uid) {
+        void createAppNotification({
+          recipientUid: reel.authorId,
+          type: 'reel_like',
+          title: 'New Like on Your Video',
+          body: `${currentUser.displayName} liked your reel${
+            reel.caption ? `: "${clampString(reel.caption, 60)}"` : '.'
+          }`,
+          targetId: reel.id,
+          targetRoute: 'reel',
+        });
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `reels/${reel.id}`);
     }
@@ -3854,6 +4433,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           claimed: false,
           createdAt: serverTimestamp(),
         });
+        void createAppNotification({
+          recipientUid: reel.authorId,
+          type: 'gift',
+          title: `Reel Gift: ${gift.name}!`,
+          body: `${currentUser.displayName} sent ${gift.name} (+${hostShareDiamonds.toLocaleString()} Diamonds) on your video!`,
+          targetId: reel.id,
+          targetRoute: 'reel',
+        });
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `reels/${reel.id}`);
@@ -3898,6 +4485,23 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const sorted = [currentUser.uid, target.uid].sort();
     const id = sanitizeId(`dm_${sorted[0].slice(0, 16)}_${sorted[1].slice(0, 16)}`);
+
+    // Check if the direct chat thread already exists on Firestore before attempting create
+    try {
+      const existingSnap = await getDoc(doc(db, 'chats', id));
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data() as ChatThread;
+        if (
+          Array.isArray(existingData.participantIds) &&
+          existingData.participantIds.includes(currentUser.uid)
+        ) {
+          return { ...existingData, id: existingData.id || id };
+        }
+      }
+    } catch {
+      // Proceed to create if existence check was unavailable
+    }
+
     const newChat: ChatThread = {
       id,
       type: 'direct',
@@ -3909,6 +4513,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       adminIds: [currentUser.uid],
       kickedIds: [],
       lastMessageText: 'Started a direct conversation',
+      lastSenderId: currentUser.uid,
+      seenBy: [currentUser.uid],
     };
 
     try {
@@ -3963,11 +4569,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         mentions: [],
         edited: false,
         deleted: false,
+        seenBy: [currentUser.uid],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       await updateDoc(doc(db, 'chats', chat.id), {
         lastMessageText: clampString(`Shared profile: ${sharedProfile.displayName}`, 200),
+        lastSenderId: currentUser.uid,
+        seenBy: [currentUser.uid],
         lastMessageAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -4073,6 +4682,16 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     showToast('Chat history cleared', 'info');
   };
 
+  const myHostAgency = useMemo(
+    () => dbAgencies.find((a) => a.ownerId === currentUser.uid) || null,
+    [dbAgencies, currentUser.uid]
+  );
+
+  const myCoinSellerAgency = useMemo(
+    () => dbCoinSellers.find((s) => s.ownerUid === currentUser.uid) || null,
+    [dbCoinSellers, currentUser.uid]
+  );
+
   return (
     <AngelLiveContext.Provider
       value={{
@@ -4083,6 +4702,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         privateUser,
         allUsers,
         agencies: dbAgencies,
+        coinSellers: dbCoinSellers,
+        myHostAgency,
+        myCoinSellerAgency,
         rooms: activeLiveRooms,
         reels: dbReels,
         privateReels,
@@ -4099,13 +4721,31 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         isDelegatedAdmin,
         hasAdminAccess,
         adminPermissions,
+        isAngelAdmin,
+        isAngelOfficial,
         isOfficialModerator,
+        modPowers,
         hasAdminPerm,
+        hasModPower,
+        hasAnyModPower,
         moderatorIssueWarning,
         moderatorLiveBan24h,
         moderatorSuspendUser,
+        moderatorBlockAccount,
+        moderatorBanDevice,
         moderatorClearRoomChat,
         moderatorDeleteRoomMessage,
+        notifications,
+        unreadNotificationsCount,
+        unreadChatsCount,
+        activeBannerNotification,
+        dismissBannerNotification,
+        notifPermission,
+        enableSystemNotifications,
+        createAppNotification,
+        markNotificationRead,
+        markAllNotificationsRead,
+        clearAllNotifications,
         deviceId,
         isDeviceBanned,
         deviceBanReason,

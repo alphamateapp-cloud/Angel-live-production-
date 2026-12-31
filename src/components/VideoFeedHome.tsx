@@ -45,7 +45,7 @@ import { AngelAvatar } from './AngelAvatar';
 import { GiftBurstOverlay, GiftTrayModal } from './GiftEffects';
 import { SoundDetailsModal } from './SoundDetailsModal';
 import { UserSearchModal } from './UserSearchModal';
-import { KycVerifiedBadge, VipRibbonBadge } from './VerificationBadges';
+import { KycVerifiedBadge, StaffRoleBadges, VipRibbonBadge } from './VerificationBadges';
 import {
   getEffectiveSuperVipLevel,
   getEffectiveVipLevel,
@@ -318,8 +318,26 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
         )}
       </div>
 
-      {/* Right-Side Vertical Action Panel (6 Core Actions + Rotating Music Disc) */}
-      <div className="absolute right-3 bottom-5 z-20 flex flex-col items-center gap-3">
+      {/* Right-Side Vertical Action Panel (Creator DP + 6 Core Actions + Rotating Music Disc) */}
+      <div className="absolute right-3 bottom-5 z-20 flex flex-col items-center gap-2.5">
+        {/* Creator Avatar (DP) directly above Like button */}
+        <button
+          type="button"
+          onClick={onVisitAuthor}
+          aria-label={`Visit ${authorProfile.displayName}'s profile`}
+          className="mb-1.5 relative flex flex-col items-center cursor-pointer active:scale-95 transition-transform"
+        >
+          <div className="rounded-full p-[2px] bg-gradient-to-tr from-[#F5C451] via-white/80 to-[#9B5CFF] shadow-[0_6px_18px_rgba(0,0,0,0.65)]">
+            <AngelAvatar
+              src={authorProfile.avatarUrl || reel.authorAvatar}
+              name={authorProfile.displayName}
+              size="sm"
+              frameId={authorProfile.activeFrameId}
+              showBlueTick={hasEffectiveBlueTick(authorProfile)}
+            />
+          </div>
+        </button>
+
         {/* 1. Like */}
         <button
           type="button"
@@ -450,34 +468,25 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
         </button>
       </div>
 
-      {/* Bottom-Left Video Information Section (DP, Username, Follow, Description, Hashtags, Sound) */}
+      {/* Bottom-Left Video Information Section (Display Name, @username, Follow, Description, Hashtags, Sound) */}
       <div className="absolute left-4 right-20 bottom-5 z-20 space-y-2">
-        {/* Creator Row: DP + @username + Follow/Following/Friends button */}
-        <div className="flex items-center gap-2.5 min-w-0">
-          <button
-            type="button"
-            onClick={onVisitAuthor}
-            aria-label={`Visit ${authorProfile.displayName}'s profile`}
-            className="shrink-0 cursor-pointer"
-          >
-            <AngelAvatar
-              src={authorProfile.avatarUrl || reel.authorAvatar}
-              name={authorProfile.displayName}
-              size="sm"
-              frameId={authorProfile.activeFrameId}
-              showBlueTick={hasEffectiveBlueTick(authorProfile)}
-            />
-          </button>
-
+        {/* Creator Row: Display Name (top) + Staff/KYC/VIP Badges + Follow button, @username directly underneath */}
+        <div className="flex items-start gap-2.5 min-w-0">
           <button
             type="button"
             onClick={onVisitAuthor}
             className="min-w-0 text-left cursor-pointer group"
           >
             <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-sm font-bold text-white group-hover:text-[#F5C451] transition-colors truncate drop-shadow">
-                @{authorProfile.username}
+              <span className="text-[15px] font-bold text-white group-hover:text-[#F5C451] transition-colors truncate max-w-[190px] drop-shadow-[0_2px_6px_rgba(0,0,0,0.8)]">
+                {authorProfile.displayName}
               </span>
+              <StaffRoleBadges
+                isAngelAdmin={authorProfile.isAngelAdmin}
+                isAngelOfficial={authorProfile.isAngelOfficial}
+                isOfficialModerator={authorProfile.isOfficialModerator}
+                compact
+              />
               {isKycVerified(authorProfile) && (
                 <KycVerifiedBadge compact />
               )}
@@ -487,8 +496,9 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
                 size="xs"
               />
             </div>
-            <p className="text-[11px] text-[#D7CEF0] truncate drop-shadow">
-              {authorProfile.displayName} · Lv.{authorProfile.level}
+            <p className="text-xs font-medium text-[#E2D9F8]/95 truncate drop-shadow-[0_1px_4px_rgba(0,0,0,0.8)] mt-0.5">
+              @{authorProfile.username}
+              <span className="text-[#C8BEE3]/80 font-normal"> · Lv.{authorProfile.level}</span>
             </p>
           </button>
 
@@ -496,7 +506,7 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
             <button
               type="button"
               onClick={onToggleFollow}
-              className={`min-h-[34px] px-3 rounded-xl text-xs font-bold flex items-center gap-1 shrink-0 transition-all cursor-pointer whitespace-nowrap ${
+              className={`min-h-[32px] px-3 rounded-xl text-xs font-bold flex items-center gap-1 shrink-0 transition-all cursor-pointer whitespace-nowrap mt-0.5 ${
                 followStatus === 'friends'
                   ? 'bg-[#9B5CFF]/35 border border-[#F5C451]/60 text-[#F5C451] backdrop-blur-md'
                   : followStatus === 'following'
@@ -597,6 +607,7 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
     reportReel,
     sendGiftToReel,
     incrementReelShare,
+    createAppNotification,
     showToast,
   } = useAngelLive();
 
@@ -922,6 +933,16 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
           commentsCount: increment(1),
           updatedAt: serverTimestamp(),
         });
+        if (commentsReel.authorId && commentsReel.authorId !== currentUser.uid) {
+          void createAppNotification({
+            recipientUid: commentsReel.authorId,
+            type: 'reel_comment',
+            title: 'New Comment on Your Video',
+            body: `${currentUser.displayName}: ${text}`,
+            targetId: commentsReel.id,
+            targetRoute: 'reel',
+          });
+        }
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `reels/${commentsReel.id}/comments/${cid}`);
       }
@@ -967,11 +988,14 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
         mentions: [],
         edited: false,
         deleted: false,
+        seenBy: [currentUser.uid],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
       await updateDoc(doc(db, 'chats', chatId), {
         lastMessageText: `Shared a video by ${reel.authorName}`,
+        lastSenderId: currentUser.uid,
+        seenBy: [currentUser.uid],
         lastMessageAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });

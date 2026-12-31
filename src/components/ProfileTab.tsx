@@ -19,6 +19,7 @@ import {
   Plus,
   Settings,
   Share2,
+  Shield,
   Sparkles,
   Trash2,
   Video,
@@ -32,9 +33,11 @@ import { CharmSystemModal } from './CharmSystemModal';
 import { CpBondModal } from './CpBondModal';
 import { EditProfileModal } from './EditProfileModal';
 import { ShareProfileModal } from './ShareProfileModal';
-import { KycVerifiedBadge, OfficialModeratorBadge, VipRibbonBadge } from './VerificationBadges';
+import { KycVerifiedBadge, StaffRoleBadges, VipRibbonBadge } from './VerificationBadges';
 import { VipSystemModal } from './VipSystemModal';
 import { WalletModal } from './WalletModal';
+import { HostAgencyPortalModal } from './HostAgencyPortalModal';
+import { CoinSellerPortalModal } from './CoinSellerPortalModal';
 import { LevelBadge } from './LevelBadge';
 import { LevelDetailsModal } from './LevelDetailsModal';
 import { getLevelProgress } from '../data/levelSystem';
@@ -115,6 +118,7 @@ interface ProfileTabProps {
   onMessageUser: (profile: PublicProfile) => void;
   onOpenNotifications?: () => void;
   onOpenSettings?: () => void;
+  onOpenSuperAdmin?: () => void;
 }
 
 /** Custom crisp High-Five emblem for Friends CP Bond */
@@ -145,19 +149,23 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onMessageUser,
   onOpenNotifications,
   onOpenSettings,
+  onOpenSuperAdmin,
 }) => {
   const {
     currentUser,
     privateUser,
     allUsers,
-    agencies,
+    myHostAgency,
+    myCoinSellerAgency,
+    coinSellers,
+    isSuperAdmin,
+    hasAdminAccess,
     reels,
     privateReels,
     incomingCpRequests,
     sessionMediaMap,
     getFollowStatus,
     toggleFollow,
-    joinAgency,
     updateMyProfile,
     equipVipOrSvipFrame,
     toggleReelVisibility,
@@ -173,6 +181,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   const [videoTab, setVideoTab] = useState<'uploaded' | 'saved' | 'liked' | 'private'>('uploaded');
   const [cpModalOpen, setCpModalOpen] = useState(false);
   const [agencyModalOpen, setAgencyModalOpen] = useState(false);
+  const [coinSellerModalOpen, setCoinSellerModalOpen] = useState(false);
   const [walletOpen, setWalletOpen] = useState(false);
   const [walletInitialTab, setWalletInitialTab] = useState<'gifting' | 'earning'>('gifting');
   const [levelModalOpen, setLevelModalOpen] = useState(false);
@@ -559,13 +568,19 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                 </div>
               </div>
 
-              {/* Left-aligned Badges (Official Moderator + KYC Verified + VIP/SVIP Ribbon) & Handle/ID */}
-              {(profile.isOfficialModerator ||
+              {/* Left-aligned Badges (Angel Admin + Angel Official + Official Moderator + KYC + VIP/SVIP Ribbon) */}
+              {(profile.isAngelAdmin ||
+                profile.isAngelOfficial ||
+                profile.isOfficialModerator ||
                 profileKycVerified ||
                 effectiveVipLevel > 0 ||
                 effectiveSuperVipLevel > 0) && (
                 <div className="mt-2 pl-1 flex items-center flex-wrap gap-1.5">
-                  {profile.isOfficialModerator && <OfficialModeratorBadge />}
+                  <StaffRoleBadges
+                    isAngelAdmin={profile.isAngelAdmin}
+                    isAngelOfficial={profile.isAngelOfficial}
+                    isOfficialModerator={profile.isOfficialModerator}
+                  />
                   {profileKycVerified && <KycVerifiedBadge />}
                   {effectiveSuperVipLevel > 0 && (
                     <button
@@ -861,16 +876,61 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
             </div>
           )}
 
-          {/* Agency System Row */}
+          {/* Admin / Official / Moderator Console Row (Profile Only) */}
+          {isOwnProfile && hasAdminAccess && onOpenSuperAdmin && (
+            <div className="py-3.5 px-1 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-gradient-to-br from-rose-500/25 via-[#D99B26]/25 to-[#F5C451]/25 border border-[#F5C451]/40 flex items-center justify-center shrink-0">
+                  <Shield className="w-4 h-4 text-[#F5C451]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-sm font-bold text-[#F5C451]">
+                      {isSuperAdmin
+                        ? 'Super Admin Console'
+                        : currentUser.isAngelAdmin
+                        ? 'Angel Live Admin Console'
+                        : currentUser.isAngelOfficial
+                        ? 'Angel Live Official Console'
+                        : 'Moderator Console'}
+                    </p>
+                  </div>
+                  <p className="text-xs text-[#9B8FC0] truncate">
+                    Manage assigned controls, moderation &amp; platform tools
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenSuperAdmin}
+                className="min-h-[36px] px-3.5 rounded-xl bg-gradient-to-r from-rose-600/35 via-[#D99B26]/35 to-[#F5C451]/30 hover:brightness-115 border border-[#F5C451]/55 text-xs font-extrabold text-[#F5C451] cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Open Admin
+              </button>
+            </div>
+          )}
+
+          {/* Host Agency Portal Row */}
           <div className="py-3.5 px-1 flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <span className="w-9 h-9 rounded-xl bg-[#9B5CFF]/15 flex items-center justify-center shrink-0">
                 <Building2 className="w-4 h-4 text-[#C084FC]" />
               </span>
               <div className="min-w-0">
-                <p className="text-sm font-semibold text-white">Agency System</p>
+                <div className="flex items-center gap-1.5">
+                  <p className="text-sm font-semibold text-white">Host Agency Portal</p>
+                  {isOwnProfile && myHostAgency && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#F5C451]/20 text-[#F5C451] text-[9px] font-extrabold uppercase">
+                      Owner
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-[#9B8FC0] truncate">
-                  {profile.agencyName || 'Independent Host · 60% Diamond Share'}
+                  {isOwnProfile && myHostAgency
+                    ? `${myHostAgency.name} · Requests, Targets, Hosts & Reports`
+                    : profile.agencyName
+                    ? `${profile.agencyName} · View Targets & WhatsApp`
+                    : 'Join a Host Agency or Apply to Open One'}
                 </p>
               </div>
             </div>
@@ -880,10 +940,49 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                 onClick={() => setAgencyModalOpen(true)}
                 className="min-h-[36px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-semibold text-[#E5D4FF] cursor-pointer whitespace-nowrap shrink-0"
               >
-                {profile.agencyName ? 'Switch' : 'Browse'}
+                {myHostAgency ? 'Owner Portal' : profile.agencyName ? 'Open Portal' : 'Explore'}
               </button>
             )}
           </div>
+
+          {/* Coin Seller Portal Row (Own Profile) */}
+          {isOwnProfile && (
+            <div className="py-3.5 px-1 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-[#F5C451]/15 flex items-center justify-center shrink-0">
+                  <Coins className="w-4 h-4 text-[#F5C451]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <p className="text-sm font-semibold text-white">Coin Seller Portal</p>
+                    {myCoinSellerAgency && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${
+                          myCoinSellerAgency.activated
+                            ? 'bg-emerald-500/20 text-emerald-300'
+                            : 'bg-amber-500/20 text-amber-300'
+                        }`}
+                      >
+                        {myCoinSellerAgency.activated ? '1M Active' : 'Pending 1M'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-[#9B8FC0] truncate">
+                    {myCoinSellerAgency
+                      ? `${myCoinSellerAgency.agencyName} · Stock: ${(myCoinSellerAgency.coinBalance || 0).toLocaleString()} Coins`
+                      : `${coinSellers.filter((s) => s.status === 'active' && s.activated).length} Verified Coin Sellers · Buy or Apply`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCoinSellerModalOpen(true)}
+                className="min-h-[36px] px-3 rounded-xl bg-[#F5C451]/15 hover:bg-[#F5C451]/25 border border-[#F5C451]/35 text-xs font-semibold text-[#F5C451] cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {myCoinSellerAgency ? 'Seller Portal' : 'Open Portal'}
+              </button>
+            </div>
+          )}
 
           {/* CP Partner Bond Row */}
           <div className="py-3.5 px-1 flex items-center justify-between gap-3">
@@ -1170,54 +1269,22 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
         onMessagePartner={onMessageUser}
       />
 
-      {/* Switch / Join Agency Modal */}
-      {agencyModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setAgencyModalOpen(false)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-md max-h-[80vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#151024] border border-white/10 overflow-hidden"
-          >
-            <div className="p-4 border-b border-white/8 flex items-center justify-between">
-              <h3 className="font-display text-base font-bold text-white">Select Talent Agency</h3>
-              <button
-                type="button"
-                onClick={() => setAgencyModalOpen(false)}
-                className="min-h-[38px] min-w-[38px] rounded-xl bg-white/5 flex items-center justify-center text-[#B8AED1] cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto divide-y divide-white/6">
-              {agencies.map((ag) => (
-                <button
-                  key={ag.id}
-                  type="button"
-                  onClick={async () => {
-                    await joinAgency(ag);
-                    setAgencyModalOpen(false);
-                  }}
-                  className="w-full px-4 py-3.5 flex items-center justify-between gap-3 hover:bg-white/[0.04] text-left cursor-pointer"
-                >
-                  <div>
-                    <p className="text-sm font-bold text-white">{ag.name}</p>
-                    <p className="text-xs text-[#9B8FC0]">
-                      {ag.membersCount} hosts · Leader: {ag.ownerName}
-                    </p>
-                  </div>
-                  <Plus className="w-4 h-4 text-[#F5C451]" />
-                </button>
-              ))}
-              {agencies.length === 0 && (
-                <div className="p-8 text-center text-xs text-[#9B8FC0]">
-                  No agencies available yet.
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+      {/* Host Agency Portal Modal (Owner Dashboard + Host Targets & Directory) */}
+      {isOwnProfile && (
+        <HostAgencyPortalModal
+          open={agencyModalOpen}
+          onClose={() => setAgencyModalOpen(false)}
+          onMessageUser={onMessageUser}
+        />
+      )}
+
+      {/* Coin Seller Portal Modal (1M Activation, Secure PIN, Send Coins & Verified Sellers) */}
+      {isOwnProfile && (
+        <CoinSellerPortalModal
+          open={coinSellerModalOpen}
+          onClose={() => setCoinSellerModalOpen(false)}
+          onMessageUser={onMessageUser}
+        />
       )}
 
       {/* Edit Profile Modal (Own Profile) */}

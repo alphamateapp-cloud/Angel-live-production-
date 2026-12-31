@@ -15,6 +15,7 @@ import { useAngelLive } from '../context/AngelLiveContext';
 import { STORE_ACHIEVEMENTS } from '../data/angelCatalog';
 import { AngelAvatar } from './AngelAvatar';
 import { GiftBurstOverlay, GiftThumbnail } from './GiftEffects';
+import { CoinSellerPortalModal } from './CoinSellerPortalModal';
 import type { StoreGiftItem } from '../types/angel';
 
 type StoreSection = 'frames' | 'gifts' | 'tags' | 'achievements';
@@ -23,6 +24,7 @@ export const StoreTab: React.FC = () => {
   const {
     currentUser,
     privateUser,
+    myCoinSellerAgency,
     reels,
     storeFrames,
     storeGifts,
@@ -34,6 +36,7 @@ export const StoreTab: React.FC = () => {
   } = useAngelLive();
 
   const [section, setSection] = useState<StoreSection>('frames');
+  const [coinSellerOpen, setCoinSellerOpen] = useState(false);
   const [previewGift, setPreviewGift] = useState<{
     gift: StoreGiftItem;
     senderName: string;
@@ -128,10 +131,20 @@ export const StoreTab: React.FC = () => {
           </div>
         </div>
 
-        <p className="text-xs text-[#9B8FC0] pt-2 border-t border-white/8">
-          All balances are synced directly to your Firebase Wallet. Preview animations anytime and
-          unlock VIP frames, gifts, and tags as you earn coins.
-        </p>
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-white/8">
+          <p className="text-xs text-[#9B8FC0]">
+            All balances are synced directly to your Firebase Wallet. Top up safely through
+            Verified Coin Sellers or unlock VIP frames, gifts, and tags.
+          </p>
+          <button
+            type="button"
+            onClick={() => setCoinSellerOpen(true)}
+            className="min-h-[38px] px-4 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <Coins className="w-3.5 h-3.5" />
+            {myCoinSellerAgency ? 'Open Coin Seller Portal' : 'Buy Coins / Coin Sellers'}
+          </button>
+        </div>
       </section>
 
       {/* Store Section Tabs */}
@@ -392,6 +405,11 @@ export const StoreTab: React.FC = () => {
           })}
         </div>
       )}
+
+      <CoinSellerPortalModal
+        open={coinSellerOpen}
+        onClose={() => setCoinSellerOpen(false)}
+      />
     </div>
   );
 };

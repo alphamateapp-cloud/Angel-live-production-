@@ -41,6 +41,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Smartphone,
   Square,
   SwitchCamera,
   Swords,
@@ -82,10 +83,12 @@ import { PartyMusicModal, type PartyMusicTrack } from './PartyMusicModal';
 import { PartyCoverModal } from './PartyCoverModal';
 import { PartyHostControlsModal, type HostControlsTab } from './PartyHostControlsModal';
 import { CoHostInviteModal } from './CoHostInviteModal';
+import { useScreenWakeLock } from '../utils/deviceNative';
 import {
   BlueTickBadge,
+  isProtectedStaffProfile,
   KycVerifiedBadge,
-  OfficialModeratorBadge,
+  StaffRoleBadges,
   VipRibbonBadge,
 } from './VerificationBadges';
 import {
@@ -203,11 +206,18 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     privateUser,
     firebaseUser,
     isSuperAdmin,
+    isAngelAdmin,
+    isAngelOfficial,
     isOfficialModerator,
+    hasModPower,
+    hasAnyModPower,
     moderatorIssueWarning,
     moderatorLiveBan24h,
     moderatorSuspendUser,
+    moderatorBlockAccount,
+    moderatorBanDevice,
     moderatorClearRoomChat,
+    createAppNotification,
     appSettings,
     storeGifts,
     sessionCoverMap,
@@ -224,6 +234,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     startDirectChat,
     showToast,
   } = useAngelLive();
+
+  // Keep screen permanently awake for BOTH Host and Viewers while inside any Live or Party room
+  useScreenWakeLock(true);
+
+  const isStaffImmune = isSuperAdmin || isAngelAdmin || isAngelOfficial || isOfficialModerator;
+  const staffButtonLabel = isAngelAdmin ? 'ADMIN' : isAngelOfficial ? 'OFFICIAL' : 'MOD';
 
   const liveRoomMatch = rooms.find((r) => r.id === initialRoom.id);
   const room = liveRoomMatch || initialRoom;
@@ -258,10 +274,15 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const [cardBusy, setCardBusy] = useState(false);
   const [modPanelOpen, setModPanelOpen] = useState(false);
   const [modActionReason, setModActionReason] = useState('');
-  const [modSuspendHours, setModSuspendHours] = useState<24 | 72 | 168>(72);
+  const [modLiveBanHours, setModLiveBanHours] = useState<number>(24);
+  const [modSuspendHours, setModSuspendHours] = useState<number>(72);
   const [modBusy, setModBusy] = useState(false);
-  const [cardModAction, setCardModAction] = useState<'warn' | 'liveban' | 'suspend' | null>(null);
+  const [cardModAction, setCardModAction] = useState<
+    'warn' | 'liveban' | 'suspend' | 'block' | 'deviceban' | null
+  >(null);
   const [cardModReason, setCardModReason] = useState('');
+  const [cardLiveBanHours, setCardLiveBanHours] = useState<number>(24);
+  const [cardSuspendHours, setCardSuspendHours] = useState<number>(72);
 
   // Solo Live Co-Host 1v1 & 5-Minute PK Real-Time State
   const [coHostModalOpen, setCoHostModalOpen] = useState(false);
@@ -603,9 +624,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, []);
 
-  // Enforce Host Kick / Block in real time (Official Moderators & Super Admins are strictly immune)
+  // Enforce Host Kick / Block in real time (Angel Admins, Officials, Moderators & Super Admins are strictly immune)
   useEffect(() => {
-    if (isHost || isSuperAdmin || isOfficialModerator || ejectedRef.current) return;
+    if (isHost || isStaffImmune || ejectedRef.current) return;
     const blocked = Array.isArray(room.blockedUids) && room.blockedUids.includes(currentUser.uid);
     const kicked = Array.isArray(room.kickedUids) && room.kickedUids.includes(currentUser.uid);
     if (blocked || kicked) {
@@ -626,8 +647,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     room.kickedUids,
     currentUser.uid,
     isHost,
-    isSuperAdmin,
-    isOfficialModerator,
+    isStaffImmune,
     room.id,
   ]);
 
@@ -1894,7 +1914,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: currentUser.level || 1,
       senderAvatar: avatarForMsg,
       senderBlueTick: hasEffectiveBlueTick(currentUser),
-      senderIsModerator: currentUser.isOfficialModerator === true,
+      senderIsModerator: Boolean(currentUser.isOfficialModerator || isOfficialModerator && !isSuperAdmin),
+      senderIsOfficial: Boolean(currentUser.isAngelOfficial || isAngelOfficial),
+      senderIsAdmin: Boolean(currentUser.isAngelAdmin || isAngelAdmin),
       entryType: '',
       edited: false,
       text: clean,
@@ -2428,6 +2450,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         seatInvites: nextInvites,
         updatedAt: serverTimestamp(),
       });
+      void createAppNotification({
+        recipientUid: target.uid,
+        type: 'seat_invite',
+        title: 'Party Seat Invite!',
+        body: `${currentUser.displayName} invited you to take a seat in "${room.title}".`,
+        targetId: room.id,
+        targetRoute: 'room',
+      });
       showToast(`Invited ${target.displayName} to take a seat!`, 'gold');
       setSelectedRoomUserUid(null);
     } catch (error) {
@@ -2465,8 +2495,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     mode: 'kick' | 'block'
   ) => {
     if (!isHost || target.isTargetHost) return;
-    if (target.profile.isOfficialModerator) {
-      showToast('Official Moderators cannot be kicked or blocked.', 'error');
+    if (isProtectedStaffProfile(target.profile)) {
+      showToast('Angel Live Admins, Officials, and Moderators cannot be kicked or blocked.', 'error');
       return;
     }
     setCardBusy(true);
@@ -2776,7 +2806,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   <p className="text-[11px] font-bold text-white truncate max-w-[78px] sm:max-w-[140px]">
                     {room.hostName}
                   </p>
-                  {hostProfile?.isOfficialModerator && <OfficialModeratorBadge compact />}
+                  <StaffRoleBadges
+                    isAngelAdmin={hostProfile?.isAngelAdmin}
+                    isAngelOfficial={hostProfile?.isAngelOfficial}
+                    isOfficialModerator={hostProfile?.isOfficialModerator}
+                    compact
+                  />
                   {isKycVerified(hostProfile) && <KycVerifiedBadge compact />}
                 </div>
                 <p className="text-[9px] text-[#E4DCF5] font-mono-num flex items-center gap-1">
@@ -2826,21 +2861,27 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             )}
           </div>
 
-          {/* Right: Official Moderator Shield + Solo Hearts / Party Contributors + X Exit */}
+          {/* Right: Staff Shield + Solo Hearts / Party Contributors + X Exit */}
           <div className="flex items-center gap-1.5 shrink-0">
-            {isOfficialModerator && (
+            {hasAnyModPower && (
               <button
                 type="button"
                 onClick={() => {
                   setModActionReason('');
                   setModPanelOpen(true);
                 }}
-                title="Official Moderator Room Controls"
-                aria-label="Open Official Moderator Controls"
-                className="h-8 sm:h-9 px-2.5 rounded-xl bg-gradient-to-r from-emerald-700/90 to-amber-700/85 hover:brightness-110 border border-emerald-400/70 text-[#ECFDF5] flex items-center gap-1 text-[10px] font-extrabold shadow-[0_0_14px_rgba(16,185,129,0.4)] cursor-pointer shrink-0"
+                title="Angel Live Staff Controls"
+                aria-label="Open Staff Moderation Controls"
+                className={`h-8 sm:h-9 px-2.5 rounded-xl hover:brightness-110 border flex items-center gap-1 text-[10px] font-extrabold cursor-pointer shrink-0 ${
+                  isAngelAdmin
+                    ? 'bg-gradient-to-r from-[#4C1D95]/95 to-[#B45309]/90 border-[#F5C451]/80 text-[#FFFBEB] shadow-[0_0_14px_rgba(245,196,81,0.45)]'
+                    : isAngelOfficial
+                    ? 'bg-gradient-to-r from-[#0369A1]/95 to-[#B45309]/85 border-sky-300/80 text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
+                    : 'bg-gradient-to-r from-emerald-700/90 to-amber-700/85 border-emerald-400/70 text-[#ECFDF5] shadow-[0_0_14px_rgba(16,185,129,0.4)]'
+                }`}
               >
                 <ShieldCheck className="w-3.5 h-3.5 text-[#FDE68A]" />
-                <span>MOD</span>
+                <span>{staffButtonLabel}</span>
               </button>
             )}
 
@@ -3690,12 +3731,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               const canEdit = isMine && isRegularComment;
               const canDelete =
                 m.senderId !== 'system' &&
-                (isMine || isHost || isSuperAdmin || isOfficialModerator);
-              const isSenderMod = Boolean(
-                m.senderIsModerator || userProfileById.get(m.senderId)?.isOfficialModerator
-              );
+                (isMine || isHost || isSuperAdmin || hasModPower('mod.clear_chat'));
+              const senderProf = userProfileById.get(m.senderId);
+              const isSenderAdmin = Boolean(m.senderIsAdmin || senderProf?.isAngelAdmin);
+              const isSenderOfficial = Boolean(m.senderIsOfficial || senderProf?.isAngelOfficial);
+              const isSenderMod = Boolean(m.senderIsModerator || senderProf?.isOfficialModerator);
 
-              // Regular Comment Row: DP + Name + Level + VIP/SVIP on top, comment text below
+              // Regular Comment Row: DP + Name + Staff Tags + Level + VIP/SVIP on top, comment text below
               const isEditingThis = editingMsgId === m.id;
               return (
                 <div
@@ -3725,7 +3767,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                     </button>
 
                     <div className="min-w-0 flex-1">
-                      {/* Header line: Name + Mod Badge + Level + VIP/SVIP + Edit/Delete */}
+                      {/* Header line: Name + Staff Badges + Level + VIP/SVIP + Edit/Delete */}
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-1 flex-wrap min-w-0">
                           <button
@@ -3739,7 +3781,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                             {m.senderName}
                             {m.senderBlueTick && <BlueTickBadge size="xs" />}
                           </button>
-                          {isSenderMod && <OfficialModeratorBadge compact />}
+                          <StaffRoleBadges
+                            isAngelAdmin={isSenderAdmin}
+                            isAngelOfficial={isSenderOfficial}
+                            isOfficialModerator={isSenderMod}
+                            compact
+                          />
                           {m.senderId !== 'system' && (
                             <span className="px-1 py-[0.5px] rounded bg-[#9B5CFF]/35 text-[#F1E8FF] text-[8px] font-bold font-mono-num">
                               Lv.{level}
@@ -4310,9 +4357,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           <p className="text-xs font-bold text-white truncate max-w-[140px]">
                             {p.displayName}
                           </p>
-                          {userProfileById.get(p.uid)?.isOfficialModerator && (
-                            <OfficialModeratorBadge compact />
-                          )}
+                          <StaffRoleBadges
+                            isAngelAdmin={userProfileById.get(p.uid)?.isAngelAdmin}
+                            isAngelOfficial={userProfileById.get(p.uid)?.isAngelOfficial}
+                            isOfficialModerator={userProfileById.get(p.uid)?.isOfficialModerator}
+                            compact
+                          />
                           <span className="px-1.5 py-[0.5px] rounded bg-[#9B5CFF]/35 text-[#F1E8FF] text-[9px] font-bold font-mono-num">
                             Lv.{p.level}
                           </span>
@@ -4374,9 +4424,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                     <h3 className="font-display text-base font-extrabold text-white truncate">
                       {selectedRoomUser.displayName}
                     </h3>
-                    {selectedRoomUser.profile.isOfficialModerator && (
-                      <OfficialModeratorBadge compact />
-                    )}
+                    <StaffRoleBadges
+                      isAngelAdmin={selectedRoomUser.profile.isAngelAdmin}
+                      isAngelOfficial={selectedRoomUser.profile.isAngelOfficial}
+                      isOfficialModerator={selectedRoomUser.profile.isOfficialModerator}
+                      compact
+                    />
                     {isKycVerified(selectedRoomUser.profile) && <KycVerifiedBadge compact />}
                   </div>
                   <p className="text-[11px] text-[#A99DC9] truncate">
@@ -4545,10 +4598,10 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                     </button>
                   ) : null}
 
-                  {selectedRoomUser.profile.isOfficialModerator ? (
+                  {isProtectedStaffProfile(selectedRoomUser.profile) ? (
                     <div className="col-span-2 rounded-xl bg-emerald-500/12 border border-emerald-400/40 px-3 py-2 text-[11px] text-emerald-200 font-bold flex items-center justify-center gap-1.5">
                       <ShieldCheck className="w-3.5 h-3.5 text-emerald-300" />
-                      Official Moderator — Protected from Kick &amp; Block
+                      Angel Live Staff — Protected from Kick &amp; Block
                     </div>
                   ) : (
                     <>
@@ -4577,62 +4630,136 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               </div>
             )}
 
-            {/* Official Moderator On-the-Spot Actions (Warn, 24h Live Ban, Suspend) */}
-            {isOfficialModerator &&
+            {/* Granular Staff On-the-Spot Actions (Admin / Official / Moderator — filtered by Super Admin checkboxes) */}
+            {hasAnyModPower &&
               !selectedRoomUser.isSelf &&
-              (!selectedRoomUser.profile.isOfficialModerator || isSuperAdmin) && (
-                <div className="pt-3 border-t border-emerald-400/25 space-y-2.5">
-                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+              (!isProtectedStaffProfile(selectedRoomUser.profile) || isSuperAdmin) && (
+                <div className="pt-3 border-t border-sky-400/25 space-y-2.5">
+                  <p className="text-[10px] font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5" />
-                    Official Moderator Actions
+                    Angel Live Staff Actions
                   </p>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCardModAction((prev) => (prev === 'warn' ? null : 'warn'))
-                      }
-                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-                        cardModAction === 'warn'
-                          ? 'bg-amber-500 text-[#140D04] border-amber-400'
-                          : 'bg-amber-500/18 border-amber-400/40 text-amber-200'
-                      }`}
-                    >
-                      <AlertTriangle className="w-3 h-3" />
-                      Warn
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCardModAction((prev) => (prev === 'liveban' ? null : 'liveban'))
-                      }
-                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-                        cardModAction === 'liveban'
-                          ? 'bg-rose-500 text-white border-rose-400'
-                          : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
-                      }`}
-                    >
-                      <VideoOff className="w-3 h-3" />
-                      24h Ban
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCardModAction((prev) => (prev === 'suspend' ? null : 'suspend'))
-                      }
-                      className={`min-h-[38px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
-                        cardModAction === 'suspend'
-                          ? 'bg-red-600 text-white border-red-400'
-                          : 'bg-red-600/25 border-red-500/50 text-red-100'
-                      }`}
-                    >
-                      <Ban className="w-3 h-3" />
-                      Suspend
-                    </button>
+                  <div className="flex flex-wrap gap-1.5">
+                    {hasModPower('mod.warn_user') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCardModAction((prev) => (prev === 'warn' ? null : 'warn'))
+                        }
+                        className={`flex-1 min-w-[78px] min-h-[36px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          cardModAction === 'warn'
+                            ? 'bg-amber-500 text-[#140D04] border-amber-400'
+                            : 'bg-amber-500/18 border-amber-400/40 text-amber-200'
+                        }`}
+                      >
+                        <AlertTriangle className="w-3 h-3" />
+                        Warn
+                      </button>
+                    )}
+                    {hasModPower('mod.live_ban') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCardModAction((prev) => (prev === 'liveban' ? null : 'liveban'))
+                        }
+                        className={`flex-1 min-w-[84px] min-h-[36px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          cardModAction === 'liveban'
+                            ? 'bg-rose-500 text-white border-rose-400'
+                            : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
+                        }`}
+                      >
+                        <VideoOff className="w-3 h-3" />
+                        Live Ban
+                      </button>
+                    )}
+                    {hasModPower('mod.suspend_user') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCardModAction((prev) => (prev === 'suspend' ? null : 'suspend'))
+                        }
+                        className={`flex-1 min-w-[84px] min-h-[36px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          cardModAction === 'suspend'
+                            ? 'bg-red-600 text-white border-red-400'
+                            : 'bg-red-600/25 border-red-500/50 text-red-100'
+                        }`}
+                      >
+                        <Ban className="w-3 h-3" />
+                        Suspend
+                      </button>
+                    )}
+                    {hasModPower('mod.block_user') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCardModAction((prev) => (prev === 'block' ? null : 'block'))
+                        }
+                        className={`flex-1 min-w-[88px] min-h-[36px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          cardModAction === 'block'
+                            ? 'bg-rose-700 text-white border-rose-400'
+                            : 'bg-rose-700/25 border-rose-500/55 text-rose-200'
+                        }`}
+                      >
+                        <ShieldAlert className="w-3 h-3" />
+                        Block ID
+                      </button>
+                    )}
+                    {hasModPower('mod.device_ban') && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCardModAction((prev) => (prev === 'deviceban' ? null : 'deviceban'))
+                        }
+                        className={`flex-1 min-w-[92px] min-h-[36px] px-2 rounded-xl border text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          cardModAction === 'deviceban'
+                            ? 'bg-purple-700 text-white border-purple-400'
+                            : 'bg-purple-700/25 border-purple-400/50 text-purple-200'
+                        }`}
+                      >
+                        <Smartphone className="w-3 h-3" />
+                        Device Ban
+                      </button>
+                    )}
                   </div>
 
                   {cardModAction && (
                     <div className="rounded-xl bg-[#0D0919] border border-white/12 p-2.5 space-y-2">
+                      {cardModAction === 'liveban' && (
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] text-[#C8BEE3] font-semibold shrink-0">
+                            Duration:
+                          </span>
+                          <select
+                            value={cardLiveBanHours}
+                            onChange={(e) => setCardLiveBanHours(Number(e.target.value))}
+                            className="flex-1 min-h-[34px] px-2 rounded-lg bg-[#151026] border border-white/14 text-xs font-bold text-white"
+                          >
+                            <option value={6}>6 Hours</option>
+                            <option value={12}>12 Hours</option>
+                            <option value={24}>24 Hours (1 Day)</option>
+                            <option value={48}>48 Hours (2 Days)</option>
+                            <option value={72}>72 Hours (3 Days)</option>
+                            <option value={168}>7 Days</option>
+                          </select>
+                        </div>
+                      )}
+                      {cardModAction === 'suspend' && (
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] text-[#C8BEE3] font-semibold shrink-0">
+                            Duration:
+                          </span>
+                          <select
+                            value={cardSuspendHours}
+                            onChange={(e) => setCardSuspendHours(Number(e.target.value))}
+                            className="flex-1 min-h-[34px] px-2 rounded-lg bg-[#151026] border border-white/14 text-xs font-bold text-white"
+                          >
+                            <option value={24}>24 Hours</option>
+                            <option value={72}>3 Days</option>
+                            <option value={168}>7 Days</option>
+                            <option value={720}>30 Days</option>
+                          </select>
+                        </div>
+                      )}
                       <input
                         type="text"
                         maxLength={200}
@@ -4642,8 +4769,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           cardModAction === 'warn'
                             ? 'Warning reason...'
                             : cardModAction === 'liveban'
-                            ? '24h Live Ban reason...'
-                            : 'Suspension reason...'
+                            ? `${cardLiveBanHours}h Live Ban reason...`
+                            : cardModAction === 'suspend'
+                            ? 'Suspension reason...'
+                            : cardModAction === 'block'
+                            ? 'Permanent account block reason...'
+                            : 'Hardware device ban reason...'
                         }
                         className="w-full min-h-[36px] px-3 rounded-lg bg-[#151026] border border-white/12 text-xs text-white placeholder:text-[#7E72A3]"
                       />
@@ -4664,20 +4795,26 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                               ok = await moderatorLiveBan24h(
                                 selectedRoomUser.uid,
                                 cardModReason,
-                                room.id
+                                room.id,
+                                cardLiveBanHours
                               );
-                              if (ok && selectedRoomUser.isTargetHost) {
-                                onClose();
-                              }
+                              if (ok && selectedRoomUser.isTargetHost) onClose();
                             } else if (cardModAction === 'suspend') {
                               ok = await moderatorSuspendUser(
                                 selectedRoomUser.uid,
                                 cardModReason,
-                                72
+                                cardSuspendHours
                               );
-                              if (ok && selectedRoomUser.isTargetHost) {
-                                onClose();
-                              }
+                              if (ok && selectedRoomUser.isTargetHost) onClose();
+                            } else if (cardModAction === 'block') {
+                              ok = await moderatorBlockAccount(
+                                selectedRoomUser.uid,
+                                cardModReason
+                              );
+                              if (ok && selectedRoomUser.isTargetHost) onClose();
+                            } else if (cardModAction === 'deviceban') {
+                              ok = await moderatorBanDevice(selectedRoomUser.uid, cardModReason);
+                              if (ok && selectedRoomUser.isTargetHost) onClose();
                             }
                             if (ok) {
                               setCardModAction(null);
@@ -4688,15 +4825,19 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                             setCardBusy(false);
                           }
                         }}
-                        className="w-full min-h-[36px] rounded-lg bg-gradient-to-r from-emerald-600 to-amber-500 text-[#0B0814] text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                        className="w-full min-h-[36px] rounded-lg bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-xs font-extrabold cursor-pointer disabled:opacity-50"
                       >
                         {cardBusy
                           ? 'Applying...'
                           : cardModAction === 'warn'
                           ? 'Send Official Warning Now'
                           : cardModAction === 'liveban'
-                          ? 'Confirm 24-Hour Live Ban'
-                          : 'Suspend User On the Spot'}
+                          ? `Confirm ${cardLiveBanHours}h Live Ban`
+                          : cardModAction === 'suspend'
+                          ? `Suspend ID (${cardSuspendHours}h)`
+                          : cardModAction === 'block'
+                          ? 'Permanently Block Account'
+                          : 'Issue Hardware Device Ban'}
                       </button>
                     </div>
                   )}
@@ -4706,26 +4847,30 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         </div>
       )}
 
-      {/* Official Moderator Room Control Sheet (Available in BOTH Solo Live & Party Rooms) */}
-      {isOfficialModerator && modPanelOpen && (
+      {/* Angel Live Staff Room Control Sheet (Admin / Official / Moderator — strictly permission-scoped) */}
+      {hasAnyModPower && modPanelOpen && (
         <div
           className="fixed inset-0 z-[76] flex items-end sm:items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4"
           onClick={() => setModPanelOpen(false)}
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-3xl bg-[#130E24] border border-emerald-400/50 p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-md max-h-[88vh] overflow-y-auto rounded-3xl bg-[#130E24] border border-[#F5C451]/45 p-5 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <span className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 flex items-center justify-center shrink-0">
+                <span className="w-9 h-9 rounded-xl bg-[#F5C451]/18 border border-[#F5C451]/50 text-[#F5C451] flex items-center justify-center shrink-0">
                   <ShieldCheck className="w-5 h-5" />
                 </span>
                 <div className="min-w-0">
                   <h3 className="font-display text-sm font-extrabold text-white truncate">
-                    Official Moderator Panel
+                    {isAngelAdmin
+                      ? 'Angel Live Admin Panel'
+                      : isAngelOfficial
+                      ? 'Angel Live Official Panel'
+                      : 'Official Moderator Panel'}
                   </h3>
-                  <p className="text-[11px] text-emerald-300 truncate">
+                  <p className="text-[11px] text-sky-300 truncate">
                     Room: {room.title} · Host: {room.hostName}
                   </p>
                 </div>
@@ -4742,7 +4887,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             {/* Reason Input + Quick Presets */}
             <div className="space-y-2">
               <label className="text-[11px] font-semibold text-[#C8BEE3] block">
-                Moderation Reason (for Warning, 24h Live Ban, or Suspend)
+                Action Reason (Warning, Live Ban, Suspend, Block, or Device Ban)
               </label>
               <input
                 type="text"
@@ -4769,61 +4914,67 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </div>
 
             {/* Room Actions */}
-            <div className="space-y-2">
-              <button
-                type="button"
-                disabled={modBusy}
-                onClick={async () => {
-                  setModBusy(true);
-                  try {
-                    const cleared = await moderatorClearRoomChat(room.id);
-                    if (cleared >= 0) setMessages([]);
-                  } finally {
-                    setModBusy(false);
-                  }
-                }}
-                className="w-full min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/15 border border-white/12 text-white text-xs font-bold flex items-center justify-between cursor-pointer disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <Trash2 className="w-4 h-4 text-[#F5C451]" />
-                  Clear All Room Comment History
-                </span>
-                <span className="text-[10px] text-[#9B8FC0]">Instant</span>
-              </button>
+            {(hasModPower('mod.clear_chat') || hasModPower('mod.end_room')) && (
+              <div className="space-y-2">
+                {hasModPower('mod.clear_chat') && (
+                  <button
+                    type="button"
+                    disabled={modBusy}
+                    onClick={async () => {
+                      setModBusy(true);
+                      try {
+                        const cleared = await moderatorClearRoomChat(room.id);
+                        if (cleared >= 0) setMessages([]);
+                      } finally {
+                        setModBusy(false);
+                      }
+                    }}
+                    className="w-full min-h-[42px] px-4 rounded-xl bg-white/8 hover:bg-white/15 border border-white/12 text-white text-xs font-bold flex items-center justify-between cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Trash2 className="w-4 h-4 text-[#F5C451]" />
+                      Clear All Room Comment History
+                    </span>
+                    <span className="text-[10px] text-[#9B8FC0]">Instant</span>
+                  </button>
+                )}
 
-              <button
-                type="button"
-                disabled={modBusy}
-                onClick={async () => {
-                  setModBusy(true);
-                  try {
-                    realtimeSocket.sendPartyForceClose(room.id);
-                    await endLiveRoom(room.id, false);
-                    setModPanelOpen(false);
-                    onClose();
-                  } finally {
-                    setModBusy(false);
-                  }
-                }}
-                className="w-full min-h-[42px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-100 text-xs font-extrabold flex items-center justify-between cursor-pointer disabled:opacity-50"
-              >
-                <span className="flex items-center gap-2">
-                  <Square className="w-4 h-4 text-rose-300" />
-                  Force End {room.type === 'party' ? 'Party Room' : 'Live Broadcast'} Now
-                </span>
-                <span className="text-[10px] text-rose-200">Close</span>
-              </button>
-            </div>
+                {hasModPower('mod.end_room') && (
+                  <button
+                    type="button"
+                    disabled={modBusy}
+                    onClick={async () => {
+                      setModBusy(true);
+                      try {
+                        realtimeSocket.sendPartyForceClose(room.id);
+                        await endLiveRoom(room.id, false);
+                        setModPanelOpen(false);
+                        onClose();
+                      } finally {
+                        setModBusy(false);
+                      }
+                    }}
+                    className="w-full min-h-[42px] px-4 rounded-xl bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/50 text-rose-100 text-xs font-extrabold flex items-center justify-between cursor-pointer disabled:opacity-50"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Square className="w-4 h-4 text-rose-300" />
+                      Drop / Force End {room.type === 'party' ? 'Party Room' : 'Broadcast'} Now
+                    </span>
+                    <span className="text-[10px] text-rose-200">Close</span>
+                  </button>
+                )}
+              </div>
+            )}
 
-            {/* Host Discipline Actions (Hidden if target Host is self or protected Official Mod) */}
+            {/* Host Discipline Actions (Hidden if target Host is self or protected staff) */}
             {room.hostId !== currentUser.uid &&
-              (!hostProfile?.isOfficialModerator || isSuperAdmin) && (
+              (!isProtectedStaffProfile(hostProfile) || isSuperAdmin) && (
                 <div className="pt-3 border-t border-white/10 space-y-2.5">
                   <p className="text-[10px] font-bold uppercase tracking-wider text-[#F5C451]">
                     Actions Against Host ({room.hostName})
                   </p>
 
-                  <div className="grid grid-cols-2 gap-2">
+                  {hasModPower('mod.warn_user') && (
                     <button
                       type="button"
                       disabled={modBusy}
@@ -4840,81 +4991,151 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           setModBusy(false);
                         }
                       }}
-                      className="min-h-[42px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-400/45 text-amber-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      className="w-full min-h-[40px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-400/45 text-amber-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                     >
                       <AlertTriangle className="w-4 h-4" />
-                      Warn Host
+                      Send Official Warning to Host
                     </button>
+                  )}
 
-                    <button
-                      type="button"
-                      disabled={modBusy}
-                      onClick={async () => {
-                        setModBusy(true);
-                        try {
-                          const ok = await moderatorLiveBan24h(
-                            room.hostId,
-                            modActionReason,
-                            room.id
-                          );
-                          if (ok) {
-                            setModPanelOpen(false);
-                            onClose();
+                  {hasModPower('mod.live_ban') && (
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={modLiveBanHours}
+                        onChange={(e) => setModLiveBanHours(Number(e.target.value))}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-[#0B0814] border border-white/15 text-xs font-bold text-white"
+                      >
+                        <option value={6}>6 Hours</option>
+                        <option value={12}>12 Hours</option>
+                        <option value={24}>24 Hours</option>
+                        <option value={48}>48 Hours</option>
+                        <option value={72}>3 Days</option>
+                        <option value={168}>7 Days</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={modBusy}
+                        onClick={async () => {
+                          setModBusy(true);
+                          try {
+                            const ok = await moderatorLiveBan24h(
+                              room.hostId,
+                              modActionReason,
+                              room.id,
+                              modLiveBanHours
+                            );
+                            if (ok) {
+                              setModPanelOpen(false);
+                              onClose();
+                            }
+                          } finally {
+                            setModBusy(false);
                           }
-                        } finally {
-                          setModBusy(false);
-                        }
-                      }}
-                      className="min-h-[42px] px-3 rounded-xl bg-rose-600/30 hover:bg-rose-600/45 border border-rose-500/55 text-rose-100 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <VideoOff className="w-4 h-4" />
-                      24h Live Ban
-                    </button>
-                  </div>
+                        }}
+                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-rose-600/30 hover:bg-rose-600/45 border border-rose-500/55 text-rose-100 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <VideoOff className="w-4 h-4" />
+                        Live Ban ({modLiveBanHours}h)
+                      </button>
+                    </div>
+                  )}
 
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={modSuspendHours}
-                      onChange={(e) =>
-                        setModSuspendHours(Number(e.target.value) as 24 | 72 | 168)
-                      }
-                      className="min-h-[42px] px-2.5 rounded-xl bg-[#0B0814] border border-white/15 text-xs font-bold text-white"
-                    >
-                      <option value={24}>24 Hours</option>
-                      <option value={72}>3 Days</option>
-                      <option value={168}>7 Days</option>
-                    </select>
-                    <button
-                      type="button"
-                      disabled={modBusy}
-                      onClick={async () => {
-                        setModBusy(true);
-                        try {
-                          const ok = await moderatorSuspendUser(
-                            room.hostId,
-                            modActionReason,
-                            modSuspendHours
-                          );
-                          if (ok) {
-                            setModPanelOpen(false);
-                            onClose();
+                  {hasModPower('mod.suspend_user') && (
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={modSuspendHours}
+                        onChange={(e) => setModSuspendHours(Number(e.target.value))}
+                        className="min-h-[42px] px-2.5 rounded-xl bg-[#0B0814] border border-white/15 text-xs font-bold text-white"
+                      >
+                        <option value={24}>24 Hours</option>
+                        <option value={72}>3 Days</option>
+                        <option value={168}>7 Days</option>
+                        <option value={720}>30 Days</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={modBusy}
+                        onClick={async () => {
+                          setModBusy(true);
+                          try {
+                            const ok = await moderatorSuspendUser(
+                              room.hostId,
+                              modActionReason,
+                              modSuspendHours
+                            );
+                            if (ok) {
+                              setModPanelOpen(false);
+                              onClose();
+                            }
+                          } finally {
+                            setModBusy(false);
                           }
-                        } finally {
-                          setModBusy(false);
-                        }
-                      }}
-                      className="flex-1 min-h-[42px] px-3 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:brightness-110 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <Ban className="w-4 h-4" />
-                      Suspend Host Immediately
-                    </button>
-                  </div>
+                        }}
+                        className="flex-1 min-h-[42px] px-3 rounded-xl bg-gradient-to-r from-red-600 to-rose-600 hover:brightness-110 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Ban className="w-4 h-4" />
+                        Suspend Host ID
+                      </button>
+                    </div>
+                  )}
+
+                  {(hasModPower('mod.block_user') || hasModPower('mod.device_ban')) && (
+                    <div className="grid grid-cols-2 gap-2">
+                      {hasModPower('mod.block_user') && (
+                        <button
+                          type="button"
+                          disabled={modBusy}
+                          onClick={async () => {
+                            setModBusy(true);
+                            try {
+                              const ok = await moderatorBlockAccount(
+                                room.hostId,
+                                modActionReason
+                              );
+                              if (ok) {
+                                setModPanelOpen(false);
+                                onClose();
+                              }
+                            } finally {
+                              setModBusy(false);
+                            }
+                          }}
+                          className="min-h-[40px] px-2.5 rounded-xl bg-rose-800/45 hover:bg-rose-800/65 border border-rose-500/60 text-rose-100 text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <ShieldAlert className="w-3.5 h-3.5" />
+                          Block Account
+                        </button>
+                      )}
+                      {hasModPower('mod.device_ban') && (
+                        <button
+                          type="button"
+                          disabled={modBusy}
+                          onClick={async () => {
+                            setModBusy(true);
+                            try {
+                              const ok = await moderatorBanDevice(room.hostId, modActionReason);
+                              if (ok) {
+                                setModPanelOpen(false);
+                                onClose();
+                              }
+                            } finally {
+                              setModBusy(false);
+                            }
+                          }}
+                          className="min-h-[40px] px-2.5 rounded-xl bg-purple-800/45 hover:bg-purple-800/65 border border-purple-400/60 text-purple-100 text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          <Smartphone className="w-3.5 h-3.5" />
+                          Device Ban
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
             <p className="text-[10px] text-[#9B8FC0] text-center">
-              Tip: Tap any viewer, seated guest, or commenter to Warn, 24h Live Ban, or Suspend
-              them directly.
+              Tip: Tap any viewer, seated guest, or commenter to apply your assigned staff powers
+              directly.
             </p>
           </div>
         </div>

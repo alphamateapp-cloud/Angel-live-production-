@@ -46,6 +46,8 @@ export interface PublicProfile {
   kycStatus?: 'unverified' | 'pending' | 'verified' | 'rejected';
   deviceId?: string;
   isOfficialModerator?: boolean;
+  isAngelOfficial?: boolean;
+  isAngelAdmin?: boolean;
   liveBanUntil?: string;
   liveBanReason?: string;
   warningsCount?: number;
@@ -55,7 +57,13 @@ export interface PublicProfile {
   updatedAt?: unknown;
 }
 
-export type StaffRoleType = 'admin' | 'moderator' | 'admin_moderator';
+export type StaffRoleType =
+  | 'admin'
+  | 'official'
+  | 'moderator'
+  | 'admin_moderator'
+  | 'official_moderator'
+  | 'admin_official';
 
 export interface StaffRoleRecord {
   uid: string;
@@ -65,6 +73,10 @@ export interface StaffRoleRecord {
   avatarUrl?: string;
   role: StaffRoleType;
   permissions: string[];
+  modPowers?: string[];
+  isAngelAdmin?: boolean;
+  isAngelOfficial?: boolean;
+  isOfficialModerator?: boolean;
   assignedBy: string;
   assignedByEmail: string;
   note?: string;
@@ -112,6 +124,8 @@ export interface CpRequest {
   updatedAt?: unknown;
 }
 
+export type PortalAccountStatus = 'active' | 'frozen' | 'suspended';
+
 export interface Agency {
   id: string;
   name: string;
@@ -122,8 +136,107 @@ export interface Agency {
   visibility: 'public';
   membersCount: number;
   monthlyCharm: number;
+  status?: PortalAccountStatus;
+  statusReason?: string;
+  whatsappNumber?: string;
+  agencyCode?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export interface AgencyApplication {
+  id: string;
+  type: 'host_agency' | 'coin_seller';
+  applicantUid: string;
+  applicantName: string;
+  applicantAngelId: string;
+  applicantAvatar: string;
+  agencyName: string;
+  tagline: string;
+  whatsappNumber: string;
+  experienceNote: string;
+  status: 'pending' | 'approved' | 'rejected';
+  adminNote: string;
+  reviewedBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface HostJoinRequest {
+  id: string;
+  agencyId: string;
+  agencyName: string;
+  agencyOwnerId: string;
+  hostUid: string;
+  hostName: string;
+  hostAngelId: string;
+  hostAvatar: string;
+  hostLevel: number;
+  whatsappNumber: string;
+  note: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface HostTarget {
+  id: string;
+  agencyId: string;
+  agencyName: string;
+  agencyOwnerId: string;
+  hostUid: string;
+  hostName: string;
+  hostAngelId: string;
+  periodLabel: string;
+  targetDiamonds: number;
+  targetLiveHours: number;
+  achievedDiamonds: number;
+  achievedLiveHours: number;
+  baselineCharm: number;
+  note: string;
+  status: 'active' | 'completed' | 'missed';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CoinSellerAgency {
+  id: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerAngelId: string;
+  ownerAvatar: string;
+  agencyName: string;
+  whatsappNumber: string;
+  status: PortalAccountStatus;
+  statusReason: string;
+  coinBalance: number;
+  totalAllocated: number;
+  totalDistributed: number;
+  activationRequiredCoins: number;
+  activated: boolean;
+  activatedAt?: string;
+  pinHash: string;
+  pinSet: boolean;
+  visibility: 'public';
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface CoinSellerTransaction {
+  id: string;
+  type: 'allocation' | 'deduction' | 'transfer';
+  sellerId: string;
+  sellerOwnerUid: string;
+  sellerName: string;
+  recipientUid: string;
+  recipientName: string;
+  recipientAngelId: string;
+  amount: number;
+  balanceAfter: number;
+  note: string;
+  claimed: boolean;
+  performedBy: string;
+  createdAt?: unknown;
 }
 
 export interface RoomSeat {
@@ -194,6 +307,8 @@ export interface RoomMessage {
   senderAvatar?: string;
   senderBlueTick?: boolean;
   senderIsModerator?: boolean;
+  senderIsOfficial?: boolean;
+  senderIsAdmin?: boolean;
   entryType?: '' | 'normal' | 'vip' | 'svip' | 'left';
   edited?: boolean;
   text: string;
@@ -280,6 +395,8 @@ export interface ChatThread {
   adminIds: string[];
   kickedIds: string[];
   lastMessageText: string;
+  lastSenderId?: string;
+  seenBy?: string[];
   lastMessageAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -300,10 +417,43 @@ export interface ChatMessage {
   replyToSender: string;
   replyToText: string;
   mentions: string[];
+  seenBy?: string[];
   edited: boolean;
   deleted: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type AppNotificationType =
+  | 'chat'
+  | 'follow'
+  | 'like'
+  | 'reel_like'
+  | 'comment'
+  | 'reel_comment'
+  | 'gift'
+  | 'live'
+  | 'live_start'
+  | 'seat_invite'
+  | 'cp'
+  | 'cp_request'
+  | 'moderation'
+  | 'warning'
+  | 'system';
+
+export interface AppNotification {
+  id: string;
+  recipientUid: string;
+  senderUid: string;
+  senderName: string;
+  senderAvatar: string;
+  type: AppNotificationType;
+  title: string;
+  body: string;
+  targetId: string;
+  targetRoute: 'chat' | 'room' | 'reel' | 'profile' | 'home' | 'system';
+  read: boolean;
+  createdAt?: unknown;
 }
 
 export interface StoreFrameItem {

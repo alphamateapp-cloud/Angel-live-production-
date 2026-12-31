@@ -21,6 +21,7 @@ public class MainActivity extends BridgeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         // Capacitor 7 requires custom native plugins to be registered BEFORE super.onCreate
         registerPlugin(AngelNativeGoogleAuthPlugin.class);
+        registerPlugin(AngelNativeDevicePlugin.class);
         super.onCreate(savedInstanceState);
 
         configureSystemBarsAndInsets();

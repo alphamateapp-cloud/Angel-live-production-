@@ -2,17 +2,92 @@ export type AdminSectionId =
   | 'overview'
   | 'users'
   | 'admin_access'
+  | 'officials'
   | 'moderators'
   | 'rooms'
   | 'rtc'
   | 'levels'
   | 'store'
   | 'agencies'
+  | 'coin_sellers'
   | 'withdrawals'
   | 'kyc'
   | 'moderation'
   | 'devices'
   | 'settings';
+
+export type ModPowerKey =
+  | 'mod.end_room'
+  | 'mod.live_ban'
+  | 'mod.suspend_user'
+  | 'mod.warn_user'
+  | 'mod.clear_chat'
+  | 'mod.block_user'
+  | 'mod.device_ban';
+
+export interface ModPowerDefinition {
+  key: ModPowerKey;
+  label: string;
+  description: string;
+}
+
+export const MOD_POWER_DEFINITIONS: ModPowerDefinition[] = [
+  {
+    key: 'mod.end_room',
+    label: 'Drop / Force End Broadcast',
+    description: 'Immediately end any Solo Live, 1v1 PK, or Party room on the spot.',
+  },
+  {
+    key: 'mod.live_ban',
+    label: 'Live Ban (Custom Hours)',
+    description: 'Ban any user from starting Live or Party broadcasts for chosen hours (6h–168h).',
+  },
+  {
+    key: 'mod.suspend_user',
+    label: 'Suspend User ID (Custom Duration)',
+    description: 'Temporarily suspend a user account immediately with custom duration.',
+  },
+  {
+    key: 'mod.warn_user',
+    label: 'Issue Official Warning',
+    description: 'Send an official warning notice in live chat and record it on the user profile.',
+  },
+  {
+    key: 'mod.clear_chat',
+    label: 'Clear & Delete Room Comments',
+    description: 'Wipe live room comment history or delete individual inappropriate comments.',
+  },
+  {
+    key: 'mod.block_user',
+    label: 'Permanently Block / Ban Account',
+    description: 'Permanently ban a violating account ID from accessing Angel Live.',
+  },
+  {
+    key: 'mod.device_ban',
+    label: 'Hardware Device Ban',
+    description: 'Ban the violating user’s device ID so they cannot create new accounts on that phone.',
+  },
+];
+
+export const ALL_MOD_POWER_KEYS: ModPowerKey[] = MOD_POWER_DEFINITIONS.map((p) => p.key);
+
+export const DEFAULT_MODERATOR_POWERS: ModPowerKey[] = [
+  'mod.end_room',
+  'mod.live_ban',
+  'mod.suspend_user',
+  'mod.warn_user',
+  'mod.clear_chat',
+];
+
+export const DEFAULT_OFFICIAL_POWERS: ModPowerKey[] = [
+  'mod.end_room',
+  'mod.live_ban',
+  'mod.suspend_user',
+  'mod.warn_user',
+  'mod.clear_chat',
+  'mod.block_user',
+  'mod.device_ban',
+];
 
 export type AdminPermissionKey =
   | 'users.view'
@@ -31,6 +106,10 @@ export type AdminPermissionKey =
   | 'store.manage'
   | 'agencies.view'
   | 'agencies.manage'
+  | 'agencies.applications'
+  | 'coin_sellers.view'
+  | 'coin_sellers.manage'
+  | 'coin_sellers.allocate'
   | 'withdrawals.view'
   | 'withdrawals.process'
   | 'kyc.view'
@@ -100,9 +179,18 @@ export const ADMIN_SECTION_DEFINITIONS: AdminSectionDefinition[] = [
   },
   {
     id: 'admin_access',
-    label: 'Admin Access Control',
-    shortLabel: 'Admin Access',
-    description: 'Assign Sub-Admins by ID and configure exact section & sub-option permissions.',
+    label: 'Angel Live Admins',
+    shortLabel: 'Angel Admins',
+    description: 'Assign Angel Live Admin badge, granular Admin Console sections, and field powers.',
+    group: 'core',
+    superAdminOnly: true,
+    permissions: [],
+  },
+  {
+    id: 'officials',
+    label: 'Angel Live Officials',
+    shortLabel: 'Angel Officials',
+    description: 'Assign Angel Live Official tag and configure exact Live/Party & Admin powers per Official.',
     group: 'core',
     superAdminOnly: true,
     permissions: [],
@@ -111,7 +199,7 @@ export const ADMIN_SECTION_DEFINITIONS: AdminSectionDefinition[] = [
     id: 'moderators',
     label: 'Official Moderators',
     shortLabel: 'Moderators',
-    description: 'Assign Official Moderators with live/party moderation powers and permanent badge.',
+    description: 'Assign Official Moderators with customizable live/party moderation powers and permanent badge.',
     group: 'security',
     permissions: [
       {
@@ -204,20 +292,49 @@ export const ADMIN_SECTION_DEFINITIONS: AdminSectionDefinition[] = [
   },
   {
     id: 'agencies',
-    label: 'Agencies Management',
-    shortLabel: 'Agencies',
-    description: 'Create and oversee host agencies, owners, and monthly charm standings.',
+    label: 'Host Agencies & Applications',
+    shortLabel: 'Host Agencies',
+    description: 'Manage all Host Agencies, applications, freeze/suspend status, host rosters, and performance reports.',
     group: 'operations',
     permissions: [
       {
         key: 'agencies.view',
-        label: 'View Agencies',
-        description: 'Browse all registered Angel Live agencies and host rosters.',
+        label: 'View Host Agencies & Reports',
+        description: 'Browse all registered Host Agencies, host rosters, and performance analytics.',
       },
       {
         key: 'agencies.manage',
-        label: 'Create, Edit & Delete Agencies',
-        description: 'Create new agencies, update taglines, or remove inactive agencies.',
+        label: 'Create, Edit, Freeze & Suspend Agencies',
+        description: 'Create or edit Host Agencies, update WhatsApp, and freeze/suspend/activate them.',
+      },
+      {
+        key: 'agencies.applications',
+        label: 'Approve & Reject Agency Applications',
+        description: 'Review incoming Host Agency & Coin Seller Agency applications and approve/reject them.',
+      },
+    ],
+  },
+  {
+    id: 'coin_sellers',
+    label: 'Coin Seller Agencies & Allocation',
+    shortLabel: 'Coin Sellers',
+    description: 'Manage Coin Seller Agencies, 1M Coin Activation, coin stock allocation, freeze/suspend, and audit logs.',
+    group: 'finance',
+    permissions: [
+      {
+        key: 'coin_sellers.view',
+        label: 'View Coin Seller Agencies & Ledgers',
+        description: 'Inspect Coin Seller balances, activation status, transaction history, and reports.',
+      },
+      {
+        key: 'coin_sellers.manage',
+        label: 'Create, Freeze, Suspend & Reset PIN',
+        description: 'Create Coin Seller accounts, freeze/suspend/activate sellers, and reset seller PINs.',
+      },
+      {
+        key: 'coin_sellers.allocate',
+        label: 'Allocate Coins & 1M Activation',
+        description: 'Allocate or deduct stock coins for Coin Sellers and trigger 1,000,000 Coin Activation.',
       },
     ],
   },
@@ -358,3 +475,14 @@ export function getAccessibleAdminSections(
     canAccessAdminSection(isSuperAdmin, permissions, s.id)
   );
 }
+
+export function hasModPowerPermission(
+  isSuperAdmin: boolean,
+  modPowers: readonly string[] | undefined,
+  power: ModPowerKey
+): boolean {
+  if (isSuperAdmin) return true;
+  if (!modPowers || modPowers.length === 0) return false;
+  return modPowers.includes(power);
+}
+

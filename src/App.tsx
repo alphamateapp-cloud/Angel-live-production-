@@ -10,11 +10,11 @@ import {
   Plus,
   Radio,
   Settings,
-  Shield,
   ShoppingBag,
   User as UserIcon,
   Users,
   Wrench,
+  X,
 } from 'lucide-react';
 import { AngelLiveProvider, useAngelLive } from './context/AngelLiveContext';
 import { ANGEL_LOGO_URL } from './data/angelCatalog';
@@ -47,8 +47,8 @@ import {
 import { consumeSkipSplashFlag } from './utils/multiAccount';
 import { registerNativeBackHandler } from './utils/capacitorNative';
 import { getEffectiveSuperVipLevel, getEffectiveVipLevel, hasEffectiveBlueTick } from './data/vipCharmSystem';
-import { OfficialModeratorBadge } from './components/VerificationBadges';
-import type { AppTab, LiveRoom, PublicProfile, Reel } from './types/angel';
+import { StaffRoleBadges } from './components/VerificationBadges';
+import type { AppNotification, AppTab, LiveRoom, PublicProfile, Reel } from './types/angel';
 
 type BottomNavKey = 'home' | 'party' | 'live' | 'create' | 'store' | 'chat' | 'profile';
 
@@ -87,6 +87,11 @@ const AngelLiveShell: React.FC = () => {
     toast,
     showToast,
     startDirectChat,
+    unreadNotificationsCount,
+    unreadChatsCount,
+    activeBannerNotification,
+    dismissBannerNotification,
+    markNotificationRead,
   } = useAngelLive();
 
   const [publicPolicyId, setPublicPolicyId] = useState<LegalPolicyId | null>(() => {
@@ -254,6 +259,55 @@ const AngelLiveShell: React.FC = () => {
     setViewedProfile(null);
     setTargetChatId(thread.id);
     setActiveTab('chat');
+  };
+
+  const handleOpenChatById = (chatId: string) => {
+    setViewedProfile(null);
+    setActiveRoom(null);
+    if (chatId) {
+      setTargetChatId(chatId);
+    }
+    setActiveTab('chat');
+  };
+
+  const handleOpenReelById = (reelId: string) => {
+    setViewedProfile(null);
+    setActiveRoom(null);
+    if (reelId) {
+      setTargetReelId(reelId);
+    }
+    setActiveTab('home');
+  };
+
+  const handleOpenBannerNotification = (notif: AppNotification) => {
+    void markNotificationRead(notif.id);
+    dismissBannerNotification();
+
+    if (notif.targetRoute === 'chat') {
+      handleOpenChatById(notif.targetId);
+      return;
+    }
+    if (notif.targetRoute === 'room') {
+      const targetRoom = rooms.find((r) => r.id === notif.targetId && r.status === 'live');
+      if (targetRoom) {
+        setActiveRoom(targetRoom);
+      } else {
+        showToast('This live room has already ended', 'info');
+      }
+      return;
+    }
+    if (notif.targetRoute === 'reel' && notif.targetId) {
+      handleOpenReelById(notif.targetId);
+      return;
+    }
+    if (notif.targetRoute === 'profile') {
+      const profile = allUsers.find((u) => u.uid === (notif.targetId || notif.senderUid));
+      if (profile) {
+        handleVisitProfile(profile);
+        return;
+      }
+    }
+    setNotificationsOpen(true);
   };
 
   const handleNavClick = (id: BottomNavKey) => {
@@ -487,34 +541,34 @@ const AngelLiveShell: React.FC = () => {
                   }`}
                 >
                   <Icon className="w-5 h-5 shrink-0" />
-                  <span>{isCreate ? 'Create Video (+)' : label}</span>
+                  <span className="flex-1 text-left">{isCreate ? 'Create Video (+)' : label}</span>
+                  {id === 'chat' && unreadChatsCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-sky-500 text-white text-[10px] font-extrabold font-mono-num">
+                      {unreadChatsCount > 99 ? '99+' : unreadChatsCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
         </div>
 
-        {/* Bottom Quick Actions (Admin Console for Super Admin & Assigned Sub-Admins, Install App, Bell & Settings) */}
+        {/* Bottom Quick Actions (Install App, Bell & Settings) */}
         <div className="pt-4 border-t border-white/8 space-y-2.5">
-          {hasAdminAccess && (
-            <button
-              type="button"
-              onClick={() => setSuperAdminOpen(true)}
-              className="w-full min-h-[42px] px-3.5 rounded-xl bg-gradient-to-r from-rose-600/30 via-[#D99B26]/30 to-[#F5C451]/25 hover:brightness-115 border border-[#F5C451]/55 text-xs font-extrabold text-[#F5C451] flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(245,196,81,0.18)] cursor-pointer"
-            >
-              <Shield className="w-4 h-4" />
-              {isSuperAdmin ? 'Super Admin Console' : 'Admin Console'}
-            </button>
-          )}
           <PWAInstallButton variant="sidebar" />
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => setNotificationsOpen(true)}
-              className="min-h-[40px] px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-xs font-semibold text-[#D7CEF0] flex items-center justify-center gap-1.5 cursor-pointer"
+              className="relative min-h-[40px] px-3 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-xs font-semibold text-[#D7CEF0] flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <Bell className="w-4 h-4 text-[#F5C451]" />
               Alerts
+              {unreadNotificationsCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-rose-500 text-white text-[10px] font-extrabold font-mono-num leading-none">
+                  {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                </span>
+              )}
             </button>
             <button
               type="button"
@@ -547,7 +601,12 @@ const AngelLiveShell: React.FC = () => {
                 <p className="text-xs font-bold text-white truncate">
                   {currentUser.displayName || 'Angel User'}
                 </p>
-                {currentUser.isOfficialModerator && <OfficialModeratorBadge compact />}
+                <StaffRoleBadges
+                  isAngelAdmin={currentUser.isAngelAdmin}
+                  isAngelOfficial={currentUser.isAngelOfficial}
+                  isOfficialModerator={currentUser.isOfficialModerator}
+                  compact
+                />
               </div>
               <p className="text-[11px] font-mono-num text-[#F5C451] truncate">
                 {privateUser.coins.toLocaleString()} Coins ·{' '}
@@ -594,25 +653,18 @@ const AngelLiveShell: React.FC = () => {
             </button>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {hasAdminAccess && (
-                <button
-                  type="button"
-                  onClick={() => setSuperAdminOpen(true)}
-                  aria-label="Open Admin Console"
-                  className="min-h-[42px] px-2.5 rounded-xl bg-gradient-to-r from-rose-600/30 to-[#F5C451]/25 border border-[#F5C451]/50 flex items-center gap-1 text-[#F5C451] text-[11px] font-extrabold cursor-pointer"
-                >
-                  <Shield className="w-4 h-4" />
-                  <span>Admin</span>
-                </button>
-              )}
-
               <button
                 type="button"
                 onClick={() => setNotificationsOpen(true)}
                 aria-label="Notifications"
-                className="min-h-[42px] min-w-[42px] rounded-xl bg-white/[0.05] hover:bg-white/[0.1] flex items-center justify-center text-[#E8E1FA] transition-colors cursor-pointer"
+                className="relative min-h-[42px] min-w-[42px] rounded-xl bg-white/[0.05] hover:bg-white/[0.1] flex items-center justify-center text-[#E8E1FA] transition-colors cursor-pointer"
               >
                 <Bell className="w-5 h-5" />
+                {unreadNotificationsCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-extrabold font-mono-num flex items-center justify-center shadow-lg">
+                    {unreadNotificationsCount > 99 ? '99+' : unreadNotificationsCount}
+                  </span>
+                )}
               </button>
 
               <button
@@ -633,19 +685,6 @@ const AngelLiveShell: React.FC = () => {
             <Megaphone className="w-3.5 h-3.5 text-[#F5C451] shrink-0" />
             <p className="truncate font-semibold">{appSettings.announcementBanner}</p>
           </div>
-        )}
-
-        {/* Quick Mobile Admin Launcher on Immersive Home Tab (Authorized Admins ONLY) */}
-        {hasAdminAccess && isImmersiveHome && (
-          <button
-            type="button"
-            onClick={() => setSuperAdminOpen(true)}
-            aria-label="Open Admin Console"
-            className="lg:hidden fixed top-4 right-4 z-40 min-h-[38px] px-3 rounded-xl bg-[#150E26]/90 backdrop-blur-md border border-[#F5C451]/55 text-[#F5C451] text-[11px] font-extrabold flex items-center gap-1.5 shadow-xl cursor-pointer"
-          >
-            <Shield className="w-3.5 h-3.5" />
-            Admin
-          </button>
         )}
 
         {/* Active Tab Viewport */}
@@ -708,6 +747,7 @@ const AngelLiveShell: React.FC = () => {
                 onMessageUser={(p) => void handleMessageUser(p)}
                 onOpenNotifications={() => setNotificationsOpen(true)}
                 onOpenSettings={() => setSettingsOpen(true)}
+                onOpenSuperAdmin={hasAdminAccess ? () => setSuperAdminOpen(true) : undefined}
               />
             )}
           </main>
@@ -735,11 +775,18 @@ const AngelLiveShell: React.FC = () => {
                   <Plus className="w-5 h-5 stroke-[2.7]" />
                 </span>
               ) : (
-                <Icon
-                  className={`w-5 h-5 transition-colors ${
-                    active ? 'text-[#F5C451]' : 'text-[#9B8FC0]'
-                  }`}
-                />
+                <span className="relative flex items-center justify-center">
+                  <Icon
+                    className={`w-5 h-5 transition-colors ${
+                      active ? 'text-[#F5C451]' : 'text-[#9B8FC0]'
+                    }`}
+                  />
+                  {id === 'chat' && unreadChatsCount > 0 && (
+                    <span className="absolute -top-1.5 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-sky-500 text-white text-[9px] font-extrabold font-mono-num flex items-center justify-center shadow">
+                      {unreadChatsCount > 9 ? '9+' : unreadChatsCount}
+                    </span>
+                  )}
+                </span>
               )}
               {!isCreate && (
                 <span
@@ -776,6 +823,8 @@ const AngelLiveShell: React.FC = () => {
         onClose={() => setNotificationsOpen(false)}
         onOpenRoom={(room) => setActiveRoom(room)}
         onVisitProfile={handleVisitProfile}
+        onOpenChat={handleOpenChatById}
+        onOpenReel={handleOpenReelById}
       />
 
       {/* Global Account Settings Modal (Top Bar Settings Gear Icon) */}
@@ -844,6 +893,47 @@ const AngelLiveShell: React.FC = () => {
       {/* Offline Connectivity Indicator & In-App Install Banner */}
       <OfflineIndicator />
       {!activeRoom && <PWAInstallBanner />}
+
+      {/* Floating Interactive In-App Notification Banner (Chats, Gifts, Likes, Follows, Live, Moderation) */}
+      <AnimatePresence>
+        {activeBannerNotification && (
+          <motion.div
+            key={activeBannerNotification.id}
+            initial={{ opacity: 0, y: -24, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -24, scale: 0.96 }}
+            className="fixed top-3 left-3 right-3 sm:left-auto sm:right-5 sm:w-[380px] z-[75] rounded-2xl bg-[#19112E]/96 border border-[#F5C451]/45 shadow-[0_14px_40px_rgba(0,0,0,0.75)] backdrop-blur-xl p-3 flex items-center gap-3"
+          >
+            <button
+              type="button"
+              onClick={() => handleOpenBannerNotification(activeBannerNotification)}
+              className="flex items-center gap-3 flex-1 min-w-0 text-left cursor-pointer"
+            >
+              <AngelAvatar
+                src={activeBannerNotification.senderAvatar}
+                name={activeBannerNotification.senderName || 'Angel Live'}
+                size="sm"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-extrabold text-[#F5C451] truncate">
+                  {activeBannerNotification.title}
+                </p>
+                <p className="text-[11px] text-white/95 line-clamp-2 leading-snug">
+                  {activeBannerNotification.body}
+                </p>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={dismissBannerNotification}
+              aria-label="Dismiss notification"
+              className="min-h-[32px] min-w-[32px] rounded-lg bg-white/8 hover:bg-white/15 flex items-center justify-center text-[#C8BEE3] shrink-0 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Toast Notification */}
       <AnimatePresence>

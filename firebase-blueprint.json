@@ -43,9 +43,11 @@
         "accountStatus": { "type": "string", "enum": ["active", "suspended", "banned", "deactivated", "deleted"] },
         "deletionScheduledFor": { "type": "string", "maxLength": 40 },
         "isOfficialModerator": { "type": "boolean", "description": "Permanent Official Moderator status & tag granted by Admin" },
-        "liveBanUntil": { "type": "string", "maxLength": 40, "description": "ISO timestamp until which user cannot start Live or Party rooms (24h Live Ban)" },
+        "isAngelOfficial": { "type": "boolean", "description": "Permanent Angel Live Official badge & status granted by Super Admin" },
+        "isAngelAdmin": { "type": "boolean", "description": "Permanent Angel Live Admin luxury badge & status granted by Super Admin" },
+        "liveBanUntil": { "type": "string", "maxLength": 40, "description": "ISO timestamp until which user cannot start Live or Party rooms (customizable hours Live Ban)" },
         "liveBanReason": { "type": "string", "maxLength": 220 },
-        "warningsCount": { "type": "number", "description": "Official Moderator warnings count (0-999)" },
+        "warningsCount": { "type": "number", "description": "Official Staff warnings count (0-999)" },
         "lastWarningReason": { "type": "string", "maxLength": 220 },
         "lastWarningAt": { "type": "string", "maxLength": 40 },
         "createdAt": { "type": "string", "format": "date-time" },
@@ -63,8 +65,12 @@
         "angelId": { "type": "string", "maxLength": 40 },
         "email": { "type": "string", "maxLength": 160 },
         "avatarUrl": { "type": "string", "maxLength": 500 },
-        "role": { "type": "string", "enum": ["admin", "moderator", "admin_moderator"] },
-        "permissions": { "type": "array", "description": "Up to 40 granular Admin permission keys granted to this Sub-Admin" },
+        "role": { "type": "string", "enum": ["admin", "official", "moderator", "admin_moderator", "admin_official", "official_moderator", "admin_official_moderator"] },
+        "permissions": { "type": "array", "description": "Up to 40 granular Admin permission keys granted to this staff member" },
+        "modPowers": { "type": "array", "description": "Up to 20 granular Live & Party room moderation power keys granted to this staff member" },
+        "isAngelAdmin": { "type": "boolean" },
+        "isAngelOfficial": { "type": "boolean" },
+        "isOfficialModerator": { "type": "boolean" },
         "assignedBy": { "type": "string", "maxLength": 128 },
         "assignedByEmail": { "type": "string", "maxLength": 160 },
         "note": { "type": "string", "maxLength": 160 },
@@ -135,10 +141,134 @@
         "visibility": { "type": "string", "enum": ["public"] },
         "membersCount": { "type": "number" },
         "monthlyCharm": { "type": "number" },
+        "status": { "type": "string", "enum": ["active", "frozen", "suspended"] },
+        "statusReason": { "type": "string", "maxLength": 200 },
+        "whatsappNumber": { "type": "string", "maxLength": 24 },
+        "agencyCode": { "type": "string", "maxLength": 32 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "name", "ownerId", "visibility", "membersCount", "monthlyCharm", "createdAt", "updatedAt"]
+    },
+    "AgencyApplication": {
+      "title": "AgencyApplication",
+      "description": "User application to open an Official Host Agency or Verified Coin Seller Agency reviewed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["host_agency", "coin_seller"] },
+        "applicantUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "applicantName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "applicantAngelId": { "type": "string", "maxLength": 24 },
+        "applicantAvatar": { "type": "string", "maxLength": 500 },
+        "agencyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "tagline": { "type": "string", "maxLength": 160 },
+        "whatsappNumber": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "experienceNote": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "maxLength": 200 },
+        "reviewedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "applicantUid", "applicantName", "applicantAngelId", "applicantAvatar", "agencyName", "tagline", "whatsappNumber", "experienceNote", "status", "adminNote", "reviewedBy", "createdAt", "updatedAt"]
+    },
+    "HostJoinRequest": {
+      "title": "HostJoinRequest",
+      "description": "Request from a creator/host to join an official Host Agency, reviewed by the Agency Owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agencyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agencyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "agencyOwnerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "hostAngelId": { "type": "string", "maxLength": 24 },
+        "hostAvatar": { "type": "string", "maxLength": 500 },
+        "hostLevel": { "type": "number" },
+        "whatsappNumber": { "type": "string", "maxLength": 24 },
+        "note": { "type": "string", "maxLength": 220 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "agencyId", "agencyName", "agencyOwnerId", "hostUid", "hostName", "hostAngelId", "hostAvatar", "hostLevel", "whatsappNumber", "note", "status", "createdAt", "updatedAt"]
+    },
+    "HostTarget": {
+      "title": "HostTarget",
+      "description": "Diamond and live-hour performance target assigned by a Host Agency Owner to an agency host.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agencyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agencyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "agencyOwnerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "hostName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "hostAngelId": { "type": "string", "maxLength": 24 },
+        "periodLabel": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "targetDiamonds": { "type": "number" },
+        "targetLiveHours": { "type": "number" },
+        "achievedDiamonds": { "type": "number" },
+        "achievedLiveHours": { "type": "number" },
+        "baselineCharm": { "type": "number" },
+        "note": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["active", "completed", "missed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "agencyId", "agencyName", "agencyOwnerId", "hostUid", "hostName", "hostAngelId", "periodLabel", "targetDiamonds", "targetLiveHours", "achievedDiamonds", "achievedLiveHours", "baselineCharm", "note", "status", "createdAt", "updatedAt"]
+    },
+    "CoinSellerAgency": {
+      "title": "CoinSellerAgency",
+      "description": "Authorized Coin Seller reseller portal with 1,000,000 Coin Activation, SHA-256 Secure PIN, stock balance, and buyer WhatsApp contact.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "ownerAngelId": { "type": "string", "maxLength": 24 },
+        "ownerAvatar": { "type": "string", "maxLength": 500 },
+        "agencyName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "whatsappNumber": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["active", "frozen", "suspended"] },
+        "statusReason": { "type": "string", "maxLength": 200 },
+        "coinBalance": { "type": "number" },
+        "totalAllocated": { "type": "number" },
+        "totalDistributed": { "type": "number" },
+        "activationRequiredCoins": { "type": "number" },
+        "activated": { "type": "boolean" },
+        "activatedAt": { "type": "string", "maxLength": 40 },
+        "pinHash": { "type": "string", "maxLength": 128 },
+        "pinSet": { "type": "boolean" },
+        "visibility": { "type": "string", "enum": ["public"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "ownerName", "ownerAngelId", "ownerAvatar", "agencyName", "whatsappNumber", "status", "statusReason", "coinBalance", "totalAllocated", "totalDistributed", "activationRequiredCoins", "activated", "pinHash", "pinSet", "visibility", "createdAt", "updatedAt"]
+    },
+    "CoinSellerTransaction": {
+      "title": "CoinSellerTransaction",
+      "description": "Immutable Coin Seller stock allocation, deduction, and user transfer ledger.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["allocation", "deduction", "transfer"] },
+        "sellerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerOwnerUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sellerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "recipientAngelId": { "type": "string", "maxLength": 24 },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "note": { "type": "string", "maxLength": 180 },
+        "claimed": { "type": "boolean" },
+        "performedBy": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "type", "sellerId", "sellerOwnerUid", "sellerName", "recipientUid", "recipientName", "recipientAngelId", "amount", "balanceAfter", "note", "claimed", "performedBy", "createdAt"]
     },
     "LiveRoom": {
       "title": "LiveRoom",
@@ -192,6 +322,8 @@
         "senderAvatar": { "type": "string", "maxLength": 500 },
         "senderBlueTick": { "type": "boolean" },
         "senderIsModerator": { "type": "boolean" },
+        "senderIsOfficial": { "type": "boolean" },
+        "senderIsAdmin": { "type": "boolean" },
         "entryType": { "type": "string", "enum": ["", "normal", "vip", "svip", "left"] },
         "edited": { "type": "boolean" },
         "text": { "type": "string", "minLength": 1, "maxLength": 300 },
@@ -341,6 +473,8 @@
         "adminIds": { "type": "array", "description": "Up to 10 group admin UIDs" },
         "kickedIds": { "type": "array", "description": "Up to 50 kicked UIDs" },
         "lastMessageText": { "type": "string", "maxLength": 200 },
+        "lastSenderId": { "type": "string", "maxLength": 128 },
+        "seenBy": { "type": "array", "description": "Up to 25 UIDs who have seen the latest message" },
         "lastMessageAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -368,6 +502,7 @@
         "mentions": { "type": "array", "description": "Up to 10 mentioned usernames" },
         "edited": { "type": "boolean" },
         "deleted": { "type": "boolean" },
+        "seenBy": { "type": "array", "description": "Up to 25 UIDs who have seen this message" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -549,6 +684,26 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "adminEmail", "action", "targetId", "details", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Real-time personal in-app and device alert for chats, gifts, follows, reel engagement, live rooms, and official moderation notices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "senderAvatar": { "type": "string", "maxLength": 500 },
+        "type": { "type": "string", "enum": ["chat", "follow", "like", "reel_like", "comment", "reel_comment", "gift", "live", "live_start", "seat_invite", "cp", "cp_request", "moderation", "warning", "system"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 220 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetRoute": { "type": "string", "enum": ["chat", "room", "reel", "profile", "home", "system"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientUid", "senderUid", "senderName", "senderAvatar", "type", "title", "body", "targetId", "targetRoute", "read", "createdAt"]
     }
   },
   "firestore": {
@@ -610,7 +765,27 @@
     },
     "/agencies/{agencyId}": {
       "schema": { "$ref": "#/entities/Agency" },
-      "description": "Publicly discoverable talent agencies."
+      "description": "Publicly discoverable Host Agencies with WhatsApp contact and freeze/suspend status."
+    },
+    "/agency_applications/{applicationId}": {
+      "schema": { "$ref": "#/entities/AgencyApplication" },
+      "description": "Incoming Host Agency and Coin Seller Agency applications reviewed by Super Admin."
+    },
+    "/host_join_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/HostJoinRequest" },
+      "description": "Host requests to join an Official Host Agency reviewed by the Agency Owner."
+    },
+    "/host_targets/{targetId}": {
+      "schema": { "$ref": "#/entities/HostTarget" },
+      "description": "Monthly and weekly diamond/live-hour targets assigned to hosts by their Agency Owner."
+    },
+    "/coin_sellers/{sellerId}": {
+      "schema": { "$ref": "#/entities/CoinSellerAgency" },
+      "description": "Verified Coin Seller Agencies with 1M Coin Activation, Secure PIN hash, and coin stock balance."
+    },
+    "/coin_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/CoinSellerTransaction" },
+      "description": "Coin Seller allocation, deduction, and auto-settled user transfer ledger."
     },
     "/rooms/{roomId}": {
       "schema": { "$ref": "#/entities/LiveRoom" },
@@ -655,6 +830,10 @@
     "/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Messages inside a chat thread, gated by parent participant membership."
+    },
+    "/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Real-time personal notifications for chats, gifts, social interactions, live rooms, and moderation alerts."
     }
   }
 }

@@ -34,7 +34,13 @@ service cloud.firestore {
 
     function isDelegatedAdmin() {
       return hasStaffRecord()
-        && (myStaffData().role == 'admin' || myStaffData().role == 'admin_moderator');
+        && (
+          myStaffData().role == 'admin'
+          || myStaffData().role == 'admin_moderator'
+          || myStaffData().role == 'admin_official'
+          || myStaffData().role == 'admin_official_moderator'
+          || (myStaffData().permissions is list && myStaffData().permissions.size() > 0)
+        );
     }
 
     function isAnyAdmin() {
@@ -43,12 +49,47 @@ service cloud.firestore {
 
     function hasAdminPerm(perm) {
       return isSuperAdmin()
-        || (isDelegatedAdmin() && myStaffData().permissions.hasAny([perm]));
+        || (isDelegatedAdmin() && myStaffData().permissions is list && myStaffData().permissions.hasAny([perm]));
+    }
+
+    function isStaffMember() {
+      return isSuperAdmin() || hasStaffRecord();
     }
 
     function isOfficialModerator() {
       return isSuperAdmin()
-        || (hasStaffRecord() && (myStaffData().role == 'moderator' || myStaffData().role == 'admin_moderator'));
+        || (hasStaffRecord() && (
+          myStaffData().role == 'moderator'
+          || myStaffData().role == 'admin_moderator'
+          || myStaffData().role == 'official'
+          || myStaffData().role == 'admin_official'
+          || myStaffData().role == 'official_moderator'
+          || myStaffData().role == 'admin_official_moderator'
+          || ('isOfficialModerator' in myStaffData() && myStaffData().isOfficialModerator == true)
+          || ('isAngelOfficial' in myStaffData() && myStaffData().isAngelOfficial == true)
+          || ('isAngelAdmin' in myStaffData() && myStaffData().isAngelAdmin == true)
+        ));
+    }
+
+    function hasModPower(power) {
+      return isSuperAdmin()
+        || (hasStaffRecord() && (
+          ('modPowers' in myStaffData() && myStaffData().modPowers is list && myStaffData().modPowers.hasAny([power]))
+          || (!('modPowers' in myStaffData()) && (
+            myStaffData().role == 'moderator'
+            || myStaffData().role == 'admin_moderator'
+            || myStaffData().role == 'official'
+            || myStaffData().role == 'admin_official'
+            || myStaffData().role == 'official_moderator'
+            || myStaffData().role == 'admin_official_moderator'
+          ))
+        ));
+    }
+
+    function isProtectedStaff(data) {
+      return ('isAngelAdmin' in data && data.isAngelAdmin == true)
+        || ('isAngelOfficial' in data && data.isAngelOfficial == true)
+        || ('isOfficialModerator' in data && data.isOfficialModerator == true);
     }
 
     function isOwner(uid) {
@@ -101,7 +142,8 @@ service cloud.firestore {
           'charmPoints', 'followingIds', 'blockedIds',
           'accountStatus', 'statusReason', 'suspendedUntil', 'deletionScheduledFor',
           'walletFrozen', 'kycStatus', 'deviceId',
-          'isOfficialModerator', 'liveBanUntil', 'liveBanReason',
+          'isOfficialModerator', 'isAngelOfficial', 'isAngelAdmin',
+          'liveBanUntil', 'liveBanReason',
           'warningsCount', 'lastWarningReason', 'lastWarningAt',
           'createdAt', 'updatedAt'
         ])
@@ -150,6 +192,8 @@ service cloud.firestore {
         && (!('kycStatus' in data) || (data.kycStatus == 'unverified' || data.kycStatus == 'pending' || data.kycStatus == 'verified' || data.kycStatus == 'rejected'))
         && (!('deviceId' in data) || isShortString(data.deviceId, 64))
         && (!('isOfficialModerator' in data) || data.isOfficialModerator is bool)
+        && (!('isAngelOfficial' in data) || data.isAngelOfficial is bool)
+        && (!('isAngelAdmin' in data) || data.isAngelAdmin is bool)
         && (!('liveBanUntil' in data) || isShortString(data.liveBanUntil, 40))
         && (!('liveBanReason' in data) || isShortString(data.liveBanReason, 220))
         && (!('warningsCount' in data) || (data.warningsCount is number && data.warningsCount >= 0 && data.warningsCount <= 999))
@@ -166,6 +210,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'uid', 'displayName', 'angelId', 'email', 'avatarUrl', 'role', 'permissions',
+          'modPowers', 'isAngelAdmin', 'isAngelOfficial', 'isOfficialModerator',
           'assignedBy', 'assignedByEmail', 'note', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -173,8 +218,20 @@ service cloud.firestore {
         && isShortString(data.angelId, 40)
         && isShortString(data.email, 160)
         && (!('avatarUrl' in data) || isShortString(data.avatarUrl, 500))
-        && (data.role == 'admin' || data.role == 'moderator' || data.role == 'admin_moderator')
+        && (
+          data.role == 'admin'
+          || data.role == 'official'
+          || data.role == 'moderator'
+          || data.role == 'admin_moderator'
+          || data.role == 'admin_official'
+          || data.role == 'official_moderator'
+          || data.role == 'admin_official_moderator'
+        )
         && isBoundedStringList(data.permissions, 40)
+        && (!('modPowers' in data) || isBoundedStringList(data.modPowers, 20))
+        && (!('isAngelAdmin' in data) || data.isAngelAdmin is bool)
+        && (!('isAngelOfficial' in data) || data.isAngelOfficial is bool)
+        && (!('isOfficialModerator' in data) || data.isOfficialModerator is bool)
         && isShortString(data.assignedBy, 128)
         && isShortString(data.assignedByEmail, 160)
         && (!('note' in data) || isShortString(data.note, 160))
@@ -479,7 +536,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'name', 'tagline', 'ownerId', 'ownerName', 'bannerUrl',
-          'visibility', 'membersCount', 'monthlyCharm', 'createdAt', 'updatedAt'
+          'visibility', 'membersCount', 'monthlyCharm',
+          'status', 'statusReason', 'whatsappNumber', 'agencyCode',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isNonEmptyString(data.name, 2, 80)
@@ -490,8 +549,163 @@ service cloud.firestore {
         && data.visibility == 'public'
         && data.membersCount is number && data.membersCount >= 1
         && data.monthlyCharm is number && data.monthlyCharm >= 0
+        && (!('status' in data) || (data.status == 'active' || data.status == 'frozen' || data.status == 'suspended'))
+        && (!('statusReason' in data) || isShortString(data.statusReason, 200))
+        && (!('whatsappNumber' in data) || isShortString(data.whatsappNumber, 24))
+        && (!('agencyCode' in data) || isShortString(data.agencyCode, 32))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAgencyApplication(data) {
+      return data.keys().hasAll([
+          'id', 'type', 'applicantUid', 'applicantName', 'applicantAngelId', 'applicantAvatar',
+          'agencyName', 'tagline', 'whatsappNumber', 'experienceNote',
+          'status', 'adminNote', 'reviewedBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'type', 'applicantUid', 'applicantName', 'applicantAngelId', 'applicantAvatar',
+          'agencyName', 'tagline', 'whatsappNumber', 'experienceNote',
+          'status', 'adminNote', 'reviewedBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && (data.type == 'host_agency' || data.type == 'coin_seller')
+        && isValidId(data.applicantUid)
+        && isNonEmptyString(data.applicantName, 1, 60)
+        && isShortString(data.applicantAngelId, 24)
+        && isShortString(data.applicantAvatar, 500)
+        && isNonEmptyString(data.agencyName, 2, 80)
+        && isShortString(data.tagline, 160)
+        && isNonEmptyString(data.whatsappNumber, 4, 24)
+        && isShortString(data.experienceNote, 300)
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'rejected')
+        && isShortString(data.adminNote, 200)
+        && isShortString(data.reviewedBy, 160)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHostJoinRequest(data) {
+      return data.keys().hasAll([
+          'id', 'agencyId', 'agencyName', 'agencyOwnerId',
+          'hostUid', 'hostName', 'hostAngelId', 'hostAvatar', 'hostLevel',
+          'whatsappNumber', 'note', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'agencyId', 'agencyName', 'agencyOwnerId',
+          'hostUid', 'hostName', 'hostAngelId', 'hostAvatar', 'hostLevel',
+          'whatsappNumber', 'note', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.agencyId)
+        && isNonEmptyString(data.agencyName, 2, 80)
+        && isValidId(data.agencyOwnerId)
+        && isValidId(data.hostUid)
+        && isNonEmptyString(data.hostName, 1, 60)
+        && isShortString(data.hostAngelId, 24)
+        && isShortString(data.hostAvatar, 500)
+        && data.hostLevel is number && data.hostLevel >= 0 && data.hostLevel <= 50
+        && isShortString(data.whatsappNumber, 24)
+        && isShortString(data.note, 220)
+        && (data.status == 'pending' || data.status == 'approved' || data.status == 'rejected')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHostTarget(data) {
+      return data.keys().hasAll([
+          'id', 'agencyId', 'agencyName', 'agencyOwnerId',
+          'hostUid', 'hostName', 'hostAngelId', 'periodLabel',
+          'targetDiamonds', 'targetLiveHours', 'achievedDiamonds', 'achievedLiveHours',
+          'baselineCharm', 'note', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'agencyId', 'agencyName', 'agencyOwnerId',
+          'hostUid', 'hostName', 'hostAngelId', 'periodLabel',
+          'targetDiamonds', 'targetLiveHours', 'achievedDiamonds', 'achievedLiveHours',
+          'baselineCharm', 'note', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.agencyId)
+        && isNonEmptyString(data.agencyName, 2, 80)
+        && isValidId(data.agencyOwnerId)
+        && isValidId(data.hostUid)
+        && isNonEmptyString(data.hostName, 1, 60)
+        && isShortString(data.hostAngelId, 24)
+        && isNonEmptyString(data.periodLabel, 1, 60)
+        && data.targetDiamonds is number && data.targetDiamonds >= 0 && data.targetDiamonds <= 1000000000
+        && data.targetLiveHours is number && data.targetLiveHours >= 0 && data.targetLiveHours <= 1000
+        && data.achievedDiamonds is number && data.achievedDiamonds >= 0 && data.achievedDiamonds <= 1000000000
+        && data.achievedLiveHours is number && data.achievedLiveHours >= 0 && data.achievedLiveHours <= 1000
+        && data.baselineCharm is number && data.baselineCharm >= 0 && data.baselineCharm <= 10000000000
+        && isShortString(data.note, 200)
+        && (data.status == 'active' || data.status == 'completed' || data.status == 'missed')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoinSellerAgency(data) {
+      return data.keys().hasAll([
+          'id', 'ownerUid', 'ownerName', 'ownerAngelId', 'ownerAvatar',
+          'agencyName', 'whatsappNumber', 'status', 'statusReason',
+          'coinBalance', 'totalAllocated', 'totalDistributed',
+          'activationRequiredCoins', 'activated', 'pinHash', 'pinSet',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerUid', 'ownerName', 'ownerAngelId', 'ownerAvatar',
+          'agencyName', 'whatsappNumber', 'status', 'statusReason',
+          'coinBalance', 'totalAllocated', 'totalDistributed',
+          'activationRequiredCoins', 'activated', 'activatedAt', 'pinHash', 'pinSet',
+          'visibility', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.ownerUid)
+        && isNonEmptyString(data.ownerName, 1, 60)
+        && isShortString(data.ownerAngelId, 24)
+        && isShortString(data.ownerAvatar, 500)
+        && isNonEmptyString(data.agencyName, 2, 80)
+        && isShortString(data.whatsappNumber, 24)
+        && (data.status == 'active' || data.status == 'frozen' || data.status == 'suspended')
+        && isShortString(data.statusReason, 200)
+        && data.coinBalance is number && data.coinBalance >= 0 && data.coinBalance <= 10000000000
+        && data.totalAllocated is number && data.totalAllocated >= 0 && data.totalAllocated <= 100000000000
+        && data.totalDistributed is number && data.totalDistributed >= 0 && data.totalDistributed <= 100000000000
+        && data.activationRequiredCoins is number && data.activationRequiredCoins == 1000000
+        && data.activated is bool
+        && (!('activatedAt' in data) || isShortString(data.activatedAt, 40))
+        && isShortString(data.pinHash, 128)
+        && data.pinSet is bool
+        && data.visibility == 'public'
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoinSellerTransaction(data) {
+      return data.keys().hasAll([
+          'id', 'type', 'sellerId', 'sellerOwnerUid', 'sellerName',
+          'recipientUid', 'recipientName', 'recipientAngelId',
+          'amount', 'balanceAfter', 'note', 'claimed', 'performedBy', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'type', 'sellerId', 'sellerOwnerUid', 'sellerName',
+          'recipientUid', 'recipientName', 'recipientAngelId',
+          'amount', 'balanceAfter', 'note', 'claimed', 'performedBy', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && (data.type == 'allocation' || data.type == 'deduction' || data.type == 'transfer')
+        && isValidId(data.sellerId)
+        && isValidId(data.sellerOwnerUid)
+        && isNonEmptyString(data.sellerName, 1, 80)
+        && isValidId(data.recipientUid)
+        && isNonEmptyString(data.recipientName, 1, 60)
+        && isShortString(data.recipientAngelId, 24)
+        && data.amount is number && data.amount > 0 && data.amount <= 1000000000
+        && data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 10000000000
+        && isShortString(data.note, 180)
+        && data.claimed is bool
+        && isNonEmptyString(data.performedBy, 1, 80)
+        && data.createdAt is timestamp;
     }
 
     function isValidLiveRoom(data) {
@@ -548,7 +762,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'roomId', 'senderId', 'senderName', 'senderVip',
-          'senderSuperVip', 'senderLevel', 'senderAvatar', 'senderBlueTick', 'senderIsModerator',
+          'senderSuperVip', 'senderLevel', 'senderAvatar', 'senderBlueTick',
+          'senderIsModerator', 'senderIsOfficial', 'senderIsAdmin',
           'entryType', 'edited',
           'text', 'giftId', 'giftName', 'createdAt'
         ])
@@ -563,6 +778,8 @@ service cloud.firestore {
         && (!('senderAvatar' in data) || isShortString(data.senderAvatar, 500))
         && (!('senderBlueTick' in data) || data.senderBlueTick is bool)
         && (!('senderIsModerator' in data) || data.senderIsModerator is bool)
+        && (!('senderIsOfficial' in data) || data.senderIsOfficial is bool)
+        && (!('senderIsAdmin' in data) || data.senderIsAdmin is bool)
         && (!('entryType' in data) || (data.entryType == '' || data.entryType == 'normal' || data.entryType == 'vip' || data.entryType == 'svip' || data.entryType == 'left'))
         && (!('edited' in data) || data.edited is bool)
         && isNonEmptyString(data.text, 1, 300)
@@ -739,6 +956,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'type', 'title', 'avatarUrl', 'creatorId', 'participantIds',
           'participantNames', 'adminIds', 'kickedIds', 'lastMessageText',
+          'lastSenderId', 'seenBy',
           'lastMessageAt', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -752,6 +970,8 @@ service cloud.firestore {
         && isBoundedStringList(data.adminIds, 10)
         && isBoundedStringList(data.kickedIds, 50)
         && isShortString(data.lastMessageText, 200)
+        && (!('lastSenderId' in data) || isShortString(data.lastSenderId, 128))
+        && (!('seenBy' in data) || isBoundedStringList(data.seenBy, 25))
         && data.lastMessageAt is timestamp
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -768,6 +988,7 @@ service cloud.firestore {
           'id', 'chatId', 'senderId', 'senderName', 'senderAvatar', 'type',
           'text', 'mediaUrl', 'voiceDuration', 'linkUrl', 'replyToId',
           'replyToSender', 'replyToText', 'mentions', 'edited', 'deleted',
+          'seenBy',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -786,15 +1007,62 @@ service cloud.firestore {
         && isBoundedStringList(data.mentions, 10)
         && data.edited is bool
         && data.deleted is bool
+        && (!('seenBy' in data) || isBoundedStringList(data.seenBy, 25))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidAppNotification(data) {
+      return data.keys().hasAll([
+          'id', 'recipientUid', 'senderUid', 'senderName', 'senderAvatar',
+          'type', 'title', 'body', 'targetId', 'targetRoute', 'read', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'recipientUid', 'senderUid', 'senderName', 'senderAvatar',
+          'type', 'title', 'body', 'targetId', 'targetRoute', 'read', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.recipientUid)
+        && isValidId(data.senderUid)
+        && isNonEmptyString(data.senderName, 1, 60)
+        && isShortString(data.senderAvatar, 500)
+        && (
+          data.type == 'chat'
+          || data.type == 'follow'
+          || data.type == 'like'
+          || data.type == 'reel_like'
+          || data.type == 'comment'
+          || data.type == 'reel_comment'
+          || data.type == 'gift'
+          || data.type == 'live'
+          || data.type == 'live_start'
+          || data.type == 'seat_invite'
+          || data.type == 'cp'
+          || data.type == 'cp_request'
+          || data.type == 'moderation'
+          || data.type == 'warning'
+          || data.type == 'system'
+        )
+        && isNonEmptyString(data.title, 1, 100)
+        && isNonEmptyString(data.body, 1, 220)
+        && isShortString(data.targetId, 128)
+        && (
+          data.targetRoute == 'chat'
+          || data.targetRoute == 'room'
+          || data.targetRoute == 'reel'
+          || data.targetRoute == 'profile'
+          || data.targetRoute == 'home'
+          || data.targetRoute == 'system'
+        )
+        && data.read is bool
+        && data.createdAt is timestamp;
     }
 
     // ---------------------------------------------------------
     // Collection Rules
     // ---------------------------------------------------------
 
-    // Delegated Sub-Admin & Official Moderator Staff Roles
+    // Delegated Sub-Admin, Angel Live Official & Official Moderator Staff Roles
     match /staff_roles/{staffUid} {
       allow get: if isSignedIn() && isValidId(staffUid) && (isOwner(staffUid) || isAnyAdmin());
       allow list: if isSignedIn() && isAnyAdmin();
@@ -805,7 +1073,11 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isSuperAdmin()
-          || (hasAdminPerm('moderators.assign') && incoming().role == 'moderator' && incoming().permissions.size() == 0)
+          || (hasAdminPerm('moderators.assign')
+            && incoming().role == 'moderator'
+            && incoming().permissions.size() == 0
+            && (!('isAngelAdmin' in incoming()) || incoming().isAngelAdmin == false)
+            && (!('isAngelOfficial' in incoming()) || incoming().isAngelOfficial == false))
         );
       allow update: if isSignedIn() && isValidId(staffUid)
         && isValidStaffRole(incoming())
@@ -814,6 +1086,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'displayName', 'angelId', 'email', 'avatarUrl', 'role', 'permissions',
+          'modPowers', 'isAngelAdmin', 'isAngelOfficial', 'isOfficialModerator',
           'assignedBy', 'assignedByEmail', 'note', 'updatedAt'
         ])
         && (
@@ -821,7 +1094,9 @@ service cloud.firestore {
           || (hasAdminPerm('moderators.assign')
             && existing().role == 'moderator'
             && incoming().role == 'moderator'
-            && incoming().permissions.size() == 0)
+            && incoming().permissions.size() == 0
+            && (!('isAngelAdmin' in incoming()) || incoming().isAngelAdmin == false)
+            && (!('isAngelOfficial' in incoming()) || incoming().isAngelOfficial == false))
         );
       allow delete: if isSignedIn() && isValidId(staffUid)
         && (
@@ -832,12 +1107,14 @@ service cloud.firestore {
 
     // Public social profiles (Zero PII)
     match /public_profiles/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAnyAdmin() || isOfficialModerator() || existing().visibility == 'public');
-      allow list: if isSignedIn() && (isAnyAdmin() || isOfficialModerator() || existing().visibility == 'public');
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAnyAdmin() || isStaffMember() || existing().visibility == 'public');
+      allow list: if isSignedIn() && (isAnyAdmin() || isStaffMember() || existing().visibility == 'public');
       allow create: if isSignedIn() && isValidId(userId) && isOwner(userId)
         && incoming().uid == userId
         && isValidPublicProfile(incoming())
         && (!('isOfficialModerator' in incoming()) || incoming().isOfficialModerator == false)
+        && (!('isAngelOfficial' in incoming()) || incoming().isAngelOfficial == false)
+        && (!('isAngelAdmin' in incoming()) || incoming().isAngelAdmin == false)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(userId)
@@ -895,12 +1172,14 @@ service cloud.firestore {
               'level', 'xp', 'vipLevel', 'superVipLevel', 'blueTick', 'blueTickRevoked', 'badges', 'agencyId', 'agencyName',
               'charmPoints', 'accountStatus', 'statusReason', 'suspendedUntil', 'deletionScheduledFor',
               'walletFrozen', 'kycStatus', 'deviceId',
-              'isOfficialModerator', 'liveBanUntil', 'liveBanReason',
+              'isOfficialModerator', 'isAngelOfficial', 'isAngelAdmin',
+              'liveBanUntil', 'liveBanReason',
               'warningsCount', 'lastWarningReason', 'lastWarningAt',
               'updatedAt'
             ]))
           ||
           ((hasAdminPerm('users.edit') || hasAdminPerm('users.wallet') || hasAdminPerm('users.ban') || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset') || hasAdminPerm('kyc.review'))
+            && !isProtectedStaff(existing())
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'username', 'angelId', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
               'level', 'xp', 'vipLevel', 'superVipLevel', 'blueTick', 'blueTickRevoked', 'badges', 'agencyId', 'agencyName',
@@ -916,13 +1195,46 @@ service cloud.firestore {
               'warningsCount', 'lastWarningReason', 'lastWarningAt', 'updatedAt'
             ]))
           ||
-          (isOfficialModerator()
-            && (!('isOfficialModerator' in existing()) || existing().isOfficialModerator != true)
+          (hasModPower('mod.warn_user')
+            && !isProtectedStaff(existing())
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'accountStatus', 'statusReason', 'suspendedUntil',
-              'liveBanUntil', 'liveBanReason', 'warningsCount', 'lastWarningReason', 'lastWarningAt',
-              'updatedAt'
+              'warningsCount', 'lastWarningReason', 'lastWarningAt', 'updatedAt'
             ]))
+          ||
+          (hasModPower('mod.live_ban')
+            && !isProtectedStaff(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'liveBanUntil', 'liveBanReason', 'updatedAt'
+            ]))
+          ||
+          ((hasModPower('mod.suspend_user') || hasModPower('mod.block_user'))
+            && !isProtectedStaff(existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountStatus', 'statusReason', 'suspendedUntil', 'updatedAt'
+            ])
+            && (
+              (hasModPower('mod.suspend_user') && incoming().accountStatus == 'suspended')
+              || (hasModPower('mod.block_user') && incoming().accountStatus == 'banned')
+              || incoming().accountStatus == 'active'
+            ))
+          ||
+          (incoming().angelId == existing().angelId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['agencyId', 'agencyName', 'updatedAt'])
+            && (
+              hasAdminPerm('agencies.manage')
+              || hasAdminPerm('agencies.applications')
+              || (incoming().agencyId != ''
+                && isValidId(incoming().agencyId)
+                && exists(/databases/$(database)/documents/agencies/$(incoming().agencyId))
+                && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.ownerId == request.auth.uid
+                && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.get('status', 'active') == 'active')
+              || (incoming().agencyId == ''
+                && incoming().agencyName == ''
+                && existing().agencyId != ''
+                && isValidId(existing().agencyId)
+                && exists(/databases/$(database)/documents/agencies/$(existing().agencyId))
+                && get(/databases/$(database)/documents/agencies/$(existing().agencyId)).data.ownerId == request.auth.uid)
+            ))
         );
       allow delete: if false;
     }
@@ -1088,11 +1400,11 @@ service cloud.firestore {
     match /banned_devices/{deviceId} {
       allow get: if isSignedIn() && isValidId(deviceId);
       allow list: if hasAdminPerm('devices.view') || hasAdminPerm('devices.manage') || hasAdminPerm('users.ban');
-      allow create: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId)
+      allow create: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban') || hasModPower('mod.device_ban')) && isValidId(deviceId)
         && isValidBannedDevice(incoming())
         && incoming().id == deviceId
         && incoming().createdAt == request.time;
-      allow update: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId)
+      allow update: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban') || hasModPower('mod.device_ban')) && isValidId(deviceId)
         && isValidBannedDevice(incoming())
         && incoming().id == existing().id;
       allow delete: if (hasAdminPerm('devices.manage') || hasAdminPerm('users.ban')) && isValidId(deviceId);
@@ -1192,14 +1504,14 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(earningId) && (isSuperAdmin() || hasAdminPerm('levels.reset'));
     }
 
-    // Official Talent Agencies
+    // Official Host Agencies
     match /agencies/{agencyId} {
       allow get: if isSignedIn() && isValidId(agencyId) && (existing().visibility == 'public' || isAnyAdmin());
       allow list: if isSignedIn() && (existing().visibility == 'public' || isAnyAdmin());
       allow create: if isSignedIn() && isValidId(agencyId)
         && isValidAgency(incoming())
         && incoming().id == agencyId
-        && (incoming().ownerId == request.auth.uid || hasAdminPerm('agencies.manage'))
+        && (incoming().ownerId == request.auth.uid || hasAdminPerm('agencies.manage') || hasAdminPerm('agencies.applications'))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(agencyId)
@@ -1208,11 +1520,261 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (existing().ownerId == request.auth.uid || hasAdminPerm('agencies.manage') || hasAdminPerm('levels.reset'))
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'name', 'tagline', 'bannerUrl', 'membersCount', 'monthlyCharm', 'updatedAt'
-        ]);
+        && (
+          (existing().ownerId == request.auth.uid
+            && existing().get('status', 'active') == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'tagline', 'bannerUrl', 'membersCount', 'monthlyCharm', 'whatsappNumber', 'updatedAt'
+            ]))
+          ||
+          ((hasAdminPerm('agencies.manage') || hasAdminPerm('levels.reset'))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'tagline', 'bannerUrl', 'membersCount', 'monthlyCharm',
+              'status', 'statusReason', 'whatsappNumber', 'agencyCode', 'updatedAt'
+            ]))
+        );
       allow delete: if hasAdminPerm('agencies.manage') && isValidId(agencyId);
+    }
+
+    // Host Agency & Coin Seller Agency Applications
+    match /agency_applications/{applicationId} {
+      allow get: if isSignedIn() && isValidId(applicationId)
+        && (
+          existing().applicantUid == request.auth.uid
+          || hasAdminPerm('agencies.applications')
+          || hasAdminPerm('agencies.manage')
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+        );
+      allow list: if isSignedIn()
+        && (
+          existing().applicantUid == request.auth.uid
+          || hasAdminPerm('agencies.applications')
+          || hasAdminPerm('agencies.manage')
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+        );
+      allow create: if isSignedIn() && isValidId(applicationId)
+        && isValidAgencyApplication(incoming())
+        && incoming().id == applicationId
+        && incoming().applicantUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().adminNote == ''
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(applicationId)
+        && isValidAgencyApplication(incoming())
+        && (hasAdminPerm('agencies.applications') || hasAdminPerm('agencies.manage') || hasAdminPerm('coin_sellers.manage'))
+        && existing().status == 'pending'
+        && incoming().id == existing().id
+        && incoming().applicantUid == existing().applicantUid
+        && incoming().type == existing().type
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'reviewedBy', 'updatedAt']);
+      allow delete: if isSuperAdmin() && isValidId(applicationId);
+    }
+
+    // Host Join Requests to Official Host Agencies
+    match /host_join_requests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId)
+        && (
+          existing().hostUid == request.auth.uid
+          || existing().agencyOwnerId == request.auth.uid
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('agencies.manage')
+        );
+      allow list: if isSignedIn()
+        && (
+          existing().hostUid == request.auth.uid
+          || existing().agencyOwnerId == request.auth.uid
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('agencies.manage')
+        );
+      allow create: if isSignedIn() && isValidId(requestId)
+        && isValidHostJoinRequest(incoming())
+        && incoming().id == requestId
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/agencies/$(incoming().agencyId))
+        && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.ownerId == incoming().agencyOwnerId
+        && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.get('status', 'active') == 'active';
+      allow update: if isSignedIn() && isValidId(requestId)
+        && isValidHostJoinRequest(incoming())
+        && existing().status == 'pending'
+        && incoming().id == existing().id
+        && incoming().agencyId == existing().agencyId
+        && incoming().agencyOwnerId == existing().agencyOwnerId
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().agencyOwnerId == request.auth.uid || hasAdminPerm('agencies.manage'))
+        && (incoming().status == 'approved' || incoming().status == 'rejected')
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if isSuperAdmin() && isValidId(requestId);
+    }
+
+    // Host Agency Target Assignments
+    match /host_targets/{targetId} {
+      allow get: if isSignedIn() && isValidId(targetId)
+        && (
+          existing().hostUid == request.auth.uid
+          || existing().agencyOwnerId == request.auth.uid
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('agencies.manage')
+        );
+      allow list: if isSignedIn()
+        && (
+          existing().hostUid == request.auth.uid
+          || existing().agencyOwnerId == request.auth.uid
+          || hasAdminPerm('agencies.view')
+          || hasAdminPerm('agencies.manage')
+        );
+      allow create: if isSignedIn() && isValidId(targetId)
+        && isValidHostTarget(incoming())
+        && incoming().id == targetId
+        && incoming().agencyOwnerId == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/agencies/$(incoming().agencyId))
+        && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.ownerId == request.auth.uid
+        && get(/databases/$(database)/documents/agencies/$(incoming().agencyId)).data.get('status', 'active') == 'active';
+      allow update: if isSignedIn() && isValidId(targetId)
+        && isValidHostTarget(incoming())
+        && incoming().id == existing().id
+        && incoming().agencyId == existing().agencyId
+        && incoming().agencyOwnerId == existing().agencyOwnerId
+        && incoming().hostUid == existing().hostUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (existing().agencyOwnerId == request.auth.uid || hasAdminPerm('agencies.manage'))
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'achievedDiamonds', 'achievedLiveHours', 'status', 'note', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(targetId)
+        && (existing().agencyOwnerId == request.auth.uid || hasAdminPerm('agencies.manage'));
+    }
+
+    // Verified Coin Seller Agencies (1M Activation + Secure PIN + Stock Wallet)
+    match /coin_sellers/{sellerId} {
+      allow get: if isSignedIn() && isValidId(sellerId)
+        && (
+          existing().visibility == 'public'
+          || existing().ownerUid == request.auth.uid
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+          || hasAdminPerm('coin_sellers.allocate')
+        );
+      allow list: if isSignedIn()
+        && (
+          existing().visibility == 'public'
+          || existing().ownerUid == request.auth.uid
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+          || hasAdminPerm('coin_sellers.allocate')
+        );
+      allow create: if (hasAdminPerm('coin_sellers.manage') || hasAdminPerm('agencies.applications'))
+        && isValidId(sellerId)
+        && isValidCoinSellerAgency(incoming())
+        && incoming().id == sellerId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(sellerId)
+        && isValidCoinSellerAgency(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (existing().ownerUid == request.auth.uid
+            && existing().status == 'active'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['whatsappNumber', 'pinHash', 'pinSet', 'updatedAt']))
+          ||
+          (existing().ownerUid == request.auth.uid
+            && existing().status == 'active'
+            && existing().activated == false
+            && incoming().activated == true
+            && (existing().totalAllocated >= existing().activationRequiredCoins || existing().coinBalance >= existing().activationRequiredCoins)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['activated', 'activatedAt', 'updatedAt']))
+          ||
+          (existing().ownerUid == request.auth.uid
+            && existing().status == 'active'
+            && existing().activated == true
+            && existing().pinSet == true
+            && incoming().coinBalance < existing().coinBalance
+            && incoming().totalDistributed == existing().totalDistributed + (existing().coinBalance - incoming().coinBalance)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['coinBalance', 'totalDistributed', 'updatedAt']))
+          ||
+          (hasAdminPerm('coin_sellers.manage')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'agencyName', 'whatsappNumber', 'status', 'statusReason', 'pinHash', 'pinSet', 'updatedAt'
+            ]))
+          ||
+          (hasAdminPerm('coin_sellers.allocate')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'coinBalance', 'totalAllocated', 'activated', 'activatedAt', 'updatedAt'
+            ]))
+        );
+      allow delete: if hasAdminPerm('coin_sellers.manage') && isValidId(sellerId);
+    }
+
+    // Coin Seller Stock Allocations & Auto-Settled User Coin Transfers
+    match /coin_transactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId)
+        && (
+          existing().sellerOwnerUid == request.auth.uid
+          || existing().recipientUid == request.auth.uid
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+          || hasAdminPerm('coin_sellers.allocate')
+        );
+      allow list: if isSignedIn()
+        && (
+          existing().sellerOwnerUid == request.auth.uid
+          || existing().recipientUid == request.auth.uid
+          || hasAdminPerm('coin_sellers.view')
+          || hasAdminPerm('coin_sellers.manage')
+          || hasAdminPerm('coin_sellers.allocate')
+        );
+      allow create: if isSignedIn() && isValidId(txId)
+        && isValidCoinSellerTransaction(incoming())
+        && incoming().id == txId
+        && incoming().createdAt == request.time
+        && (
+          (incoming().type == 'transfer'
+            && incoming().sellerOwnerUid == request.auth.uid
+            && incoming().recipientUid != request.auth.uid
+            && incoming().claimed == false
+            && exists(/databases/$(database)/documents/coin_sellers/$(incoming().sellerId))
+            && get(/databases/$(database)/documents/coin_sellers/$(incoming().sellerId)).data.ownerUid == request.auth.uid
+            && get(/databases/$(database)/documents/coin_sellers/$(incoming().sellerId)).data.status == 'active'
+            && get(/databases/$(database)/documents/coin_sellers/$(incoming().sellerId)).data.activated == true
+            && get(/databases/$(database)/documents/coin_sellers/$(incoming().sellerId)).data.pinSet == true)
+          ||
+          ((hasAdminPerm('coin_sellers.allocate') || hasAdminPerm('coin_sellers.manage') || hasAdminPerm('agencies.applications'))
+            && (incoming().type == 'allocation' || incoming().type == 'deduction')
+            && incoming().claimed == true)
+        );
+      allow update: if isSignedIn() && isValidId(txId)
+        && isValidCoinSellerTransaction(incoming())
+        && existing().type == 'transfer'
+        && existing().recipientUid == request.auth.uid
+        && existing().claimed == false
+        && incoming().id == existing().id
+        && incoming().sellerId == existing().sellerId
+        && incoming().sellerOwnerUid == existing().sellerOwnerUid
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().amount == existing().amount
+        && incoming().createdAt == existing().createdAt
+        && incoming().claimed == true
+        && incoming().diff(existing()).affectedKeys().hasOnly(['claimed']);
+      allow delete: if isSuperAdmin() && isValidId(txId);
     }
 
     // Live Solo, 1v1 PK, and Party Rooms
@@ -1237,7 +1799,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          ((existing().hostId == request.auth.uid || isOfficialModerator() || hasAdminPerm('rooms.end'))
+          ((existing().hostId == request.auth.uid || hasModPower('mod.end_room') || hasAdminPerm('rooms.end'))
             && incoming().status == 'ended'
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           ||
@@ -1296,7 +1858,7 @@ service cloud.firestore {
             existing().senderId == request.auth.uid
             || (exists(/databases/$(database)/documents/rooms/$(roomId))
               && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostId == request.auth.uid)
-            || isOfficialModerator()
+            || hasModPower('mod.clear_chat')
             || hasAdminPerm('rooms.end')
           );
       }
@@ -1490,7 +2052,7 @@ service cloud.firestore {
     // WhatsApp-style Direct & Group Chats
     match /chats/{chatId} {
       allow get: if isSignedIn() && isValidId(chatId)
-        && existing().participantIds.hasAny([request.auth.uid]);
+        && (resource == null || existing().participantIds.hasAny([request.auth.uid]));
       allow list: if isSignedIn()
         && existing().participantIds.hasAny([request.auth.uid]);
       allow create: if isSignedIn() && isValidId(chatId)
@@ -1508,14 +2070,25 @@ service cloud.firestore {
         && incoming().creatorId == existing().creatorId
         && incoming().type == existing().type
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
         && (
-          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageAt', 'updatedAt'])
+          (incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessageText', 'lastSenderId', 'seenBy', 'lastMessageAt', 'updatedAt'
+            ]))
           ||
-          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'updatedAt'])
+          (incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'lastMessageAt', 'updatedAt']))
+          ||
+          (incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['lastMessageText', 'updatedAt']))
+          ||
+          (incoming().diff(existing()).affectedKeys().hasOnly(['seenBy'])
+            && incoming().seenBy is list
+            && incoming().seenBy.hasAny([request.auth.uid]))
           ||
           (existing().type == 'group'
             && existing().adminIds.hasAny([request.auth.uid])
+            && incoming().updatedAt == request.time
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'participantIds', 'participantNames', 'kickedIds', 'lastMessageText', 'updatedAt'
             ]))
@@ -1526,8 +2099,10 @@ service cloud.firestore {
 
       match /messages/{messageId} {
         allow get: if isSignedIn() && isValidId(chatId) && isValidId(messageId)
+          && exists(/databases/$(database)/documents/chats/$(chatId))
           && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid]);
         allow list: if isSignedIn() && isValidId(chatId)
+          && exists(/databases/$(database)/documents/chats/$(chatId))
           && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid]);
         allow create: if isSignedIn() && isValidId(chatId) && isValidId(messageId)
           && isValidChatMessage(incoming(), chatId)
@@ -1535,18 +2110,27 @@ service cloud.firestore {
           && incoming().senderId == request.auth.uid
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/chats/$(chatId))
           && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid]);
         allow update: if isSignedIn() && isValidId(chatId) && isValidId(messageId)
           && isValidChatMessage(incoming(), chatId)
-          && existing().senderId == request.auth.uid
           && incoming().id == existing().id
           && incoming().chatId == existing().chatId
           && incoming().senderId == existing().senderId
           && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'edited', 'updatedAt'])
-          && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid]);
+          && exists(/databases/$(database)/documents/chats/$(chatId))
+          && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid])
+          && (
+            (existing().senderId == request.auth.uid
+              && incoming().updatedAt == request.time
+              && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'edited', 'updatedAt']))
+            ||
+            (incoming().diff(existing()).affectedKeys().hasOnly(['seenBy'])
+              && incoming().seenBy is list
+              && incoming().seenBy.hasAny([request.auth.uid]))
+          );
         allow delete: if isSignedIn() && isValidId(chatId) && isValidId(messageId)
+          && exists(/databases/$(database)/documents/chats/$(chatId))
           && get(/databases/$(database)/documents/chats/$(chatId)).data.participantIds.hasAny([request.auth.uid])
           && (
             existing().senderId == request.auth.uid
@@ -1554,6 +2138,31 @@ service cloud.firestore {
             || get(/databases/$(database)/documents/chats/$(chatId)).data.type == 'direct'
           );
       }
+    }
+
+    // Personal Real-Time In-App & Device Notifications
+    match /notifications/{notifId} {
+      allow get: if isSignedIn() && isValidId(notifId)
+        && (existing().recipientUid == request.auth.uid || isSuperAdmin());
+      allow list: if isSignedIn()
+        && (existing().recipientUid == request.auth.uid || isSuperAdmin());
+      allow create: if isSignedIn() && isValidId(notifId)
+        && isValidAppNotification(incoming())
+        && incoming().id == notifId
+        && incoming().senderUid == request.auth.uid
+        && incoming().recipientUid != request.auth.uid
+        && incoming().read == false
+        && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && isValidId(notifId)
+        && existing().recipientUid == request.auth.uid
+        && isValidAppNotification(incoming())
+        && incoming().id == existing().id
+        && incoming().recipientUid == existing().recipientUid
+        && incoming().senderUid == existing().senderUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isSignedIn() && isValidId(notifId)
+        && (existing().recipientUid == request.auth.uid || isSuperAdmin());
     }
   }
 }

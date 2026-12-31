@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Award,
   Ban,
   Building2,
   CheckCircle2,
@@ -62,7 +63,7 @@ import {
 } from 'firebase/firestore';
 import { clampArray, clampString, db, sanitizeId } from '../firebase';
 import { useAngelLive } from '../context/AngelLiveContext';
-import { ASSETS, STORE_FRAMES, STORE_GIFTS, STORE_TAGS } from '../data/angelCatalog';
+import { STORE_FRAMES, STORE_GIFTS, STORE_TAGS } from '../data/angelCatalog';
 import {
   canAccessAdminSection,
   getAccessibleAdminSections,
@@ -74,11 +75,12 @@ import { SuperAdminUserEditor } from './SuperAdminUserEditor';
 import { SuperAdminEngineSwitcher } from './SuperAdminEngineSwitcher';
 import { SuperAdminGiftStudio } from './SuperAdminGiftStudio';
 import { SuperAdminStaffManager } from './SuperAdminStaffManager';
+import { SuperAdminAgencyCoinPortal } from './SuperAdminAgencyCoinPortal';
 import { GiftThumbnail } from './GiftEffects';
 import {
   BlueTickBadge,
   KycVerifiedBadge,
-  OfficialModeratorBadge,
+  StaffRoleBadges,
   VipRibbonBadge,
 } from './VerificationBadges';
 import {
@@ -113,12 +115,14 @@ const SECTION_ICON_MAP: Record<AdminSectionId, React.ComponentType<{ className?:
   overview: LayoutDashboard,
   users: Users,
   admin_access: KeyRound,
+  officials: Award,
   moderators: ShieldCheck,
   rooms: Radio,
   rtc: Cpu,
   levels: Sparkles,
   store: ShoppingBag,
   agencies: Building2,
+  coin_sellers: Coins,
   withdrawals: Wallet,
   kyc: FileBadge,
   moderation: Flag,
@@ -169,15 +173,6 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     'all' | 'active' | 'suspended' | 'banned' | 'frozen' | 'kyc'
   >('all');
   const [editingUid, setEditingUid] = useState<string | null>(null);
-
-  // Agencies tab state
-  const [newAgencyName, setNewAgencyName] = useState('');
-  const [newAgencyTagline, setNewAgencyTagline] = useState('');
-  const [editingAgency, setEditingAgency] = useState<Agency | null>(null);
-  const [editAgencyName, setEditAgencyName] = useState('');
-  const [editAgencyTagline, setEditAgencyTagline] = useState('');
-  const [editAgencyMembers, setEditAgencyMembers] = useState(1);
-  const [editAgencyCharm, setEditAgencyCharm] = useState(0);
 
   // Moderation tab state
   const [modSubTab, setModSubTab] = useState<'reports' | 'reels'>('reports');
@@ -505,70 +500,6 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
 
   const editingProfile = editingUid ? profiles.find((p) => p.uid === editingUid) || null : null;
   const editingPrivate = editingUid ? privateMap.get(editingUid) || null : null;
-
-  // --- Agency Handlers ---
-  const handleCreateAgency = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanName = clampString(newAgencyName, 80);
-    const cleanTagline = clampString(newAgencyTagline, 160);
-    if (cleanName.length < 2) {
-      showToast('Agency name must be at least 2 characters.', 'error');
-      return;
-    }
-    const id = sanitizeId(`agency_${Date.now()}`);
-    try {
-      await setDoc(doc(db, 'agencies', id), {
-        id,
-        name: cleanName,
-        tagline: cleanTagline || 'Official Angel Live Talent Agency',
-        ownerId: sanitizeId(firebaseUser?.uid || 'admin'),
-        ownerName: clampString(firebaseUser?.displayName || 'Super Admin', 60),
-        bannerUrl: ASSETS.agencyBanner,
-        visibility: 'public',
-        membersCount: 1,
-        monthlyCharm: 0,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await logAdminAction('CREATE_AGENCY', id, `Created agency "${cleanName}"`);
-      setNewAgencyName('');
-      setNewAgencyTagline('');
-      showToast(`Agency "${cleanName}" created`, 'gold');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to create agency', 'error');
-    }
-  };
-
-  const handleSaveAgencyEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingAgency) return;
-    const cleanName = clampString(editAgencyName, 80);
-    if (cleanName.length < 2) return;
-    try {
-      await updateDoc(doc(db, 'agencies', editingAgency.id), {
-        name: cleanName,
-        tagline: clampString(editAgencyTagline, 160),
-        membersCount: Math.max(1, Math.floor(Number(editAgencyMembers) || 1)),
-        monthlyCharm: Math.max(0, Math.floor(Number(editAgencyCharm) || 0)),
-        updatedAt: serverTimestamp(),
-      });
-      await logAdminAction('UPDATE_AGENCY', editingAgency.id, `Updated agency "${cleanName}"`);
-      setEditingAgency(null);
-      showToast('Agency updated', 'gold');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to update agency', 'error');
-    }
-  };
-
-  const handleDeleteAgency = async (agency: Agency) => {
-    try {
-      await deleteDoc(doc(db, 'agencies', agency.id));
-      await logAdminAction('DELETE_AGENCY', agency.id, `Deleted agency "${agency.name}"`);
-      showToast(`Deleted agency "${agency.name}"`, 'info');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to delete agency', 'error');
-    }
-  };
 
   // --- Room Handlers ---
   const handleForceEndRoom = async (room: LiveRoom) => {
@@ -1343,8 +1274,13 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
   const activeSectionMeta =
     accessibleSections.find((s) => s.id === tab) || accessibleSections[0];
   const moderatorsCount = profiles.filter((p) => p.isOfficialModerator).length;
+  const officialsCount = profiles.filter((p) => p.isAngelOfficial).length;
   const subAdminsCount = staffRoles.filter(
-    (s) => s.role === 'admin' || s.role === 'admin_moderator'
+    (s) =>
+      s.isAngelAdmin ||
+      s.role === 'admin' ||
+      s.role === 'admin_moderator' ||
+      s.role === 'admin_official'
   ).length;
   const topLevelUsers = [...profiles]
     .sort((a, b) => (b.level || 0) - (a.level || 0) || (b.xp || 0) - (a.xp || 0))
@@ -1355,6 +1291,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     if (id === 'kyc') return pendingKycCount;
     if (id === 'moderation') return openReportsCount;
     if (id === 'rooms') return liveRoomsCount;
+    if (id === 'officials') return officialsCount;
     if (id === 'moderators') return moderatorsCount;
     if (id === 'admin_access') return subAdminsCount;
     if (id === 'devices') return bannedDevices.length;
@@ -1814,7 +1751,12 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                             <span className="text-sm font-bold text-white truncate">
                               {u.displayName}
                             </span>
-                            {u.isOfficialModerator && <OfficialModeratorBadge compact />}
+                            <StaffRoleBadges
+                              isAngelAdmin={u.isAngelAdmin}
+                              isAngelOfficial={u.isAngelOfficial}
+                              isOfficialModerator={u.isOfficialModerator}
+                              compact
+                            />
                             {u.kycStatus === 'verified' && <KycVerifiedBadge compact />}
                             <LevelBadge level={u.level || 0} size="sm" />
                             {effSvip > 0 && <VipRibbonBadge superVipLevel={effSvip} size="xs" />}
@@ -1894,10 +1836,21 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
             </div>
           )}
 
-          {/* ================= ADMIN ACCESS CONTROL TAB (SUPER ADMIN ONLY) ================= */}
+          {/* ================= ANGEL LIVE ADMINS TAB (SUPER ADMIN ONLY) ================= */}
           {tab === 'admin_access' && (
             <SuperAdminStaffManager
               mode="admin_access"
+              profiles={profiles}
+              privateMap={privateMap}
+              staffRoles={staffRoles}
+              canAssignModerators={hasAdminPerm('moderators.assign')}
+            />
+          )}
+
+          {/* ================= ANGEL LIVE OFFICIALS TAB (SUPER ADMIN ONLY) ================= */}
+          {tab === 'officials' && (
+            <SuperAdminStaffManager
+              mode="officials"
               profiles={profiles}
               privateMap={privateMap}
               staffRoles={staffRoles}
@@ -1964,7 +1917,12 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                             <span className="text-xs font-bold text-white truncate">
                               {u.displayName}
                             </span>
-                            {u.isOfficialModerator && <OfficialModeratorBadge compact />}
+                            <StaffRoleBadges
+                              isAngelAdmin={u.isAngelAdmin}
+                              isAngelOfficial={u.isAngelOfficial}
+                              isOfficialModerator={u.isOfficialModerator}
+                              compact
+                            />
                             <LevelBadge level={u.level || 0} size="sm" />
                             {getEffectiveSuperVipLevel(u) > 0 && (
                               <VipRibbonBadge
@@ -2191,149 +2149,14 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
             </section>
           )}
 
-          {/* ================= AGENCIES MANAGEMENT TAB ================= */}
-          {tab === 'agencies' && (
-            <div className="space-y-5">
-              <form
-                onSubmit={handleCreateAgency}
-                className="rounded-2xl bg-[#151026] border border-[#F5C451]/25 p-4 space-y-3"
-              >
-                <h3 className="text-xs font-bold uppercase tracking-wider text-[#F5C451] flex items-center gap-1.5">
-                  <Plus className="w-4 h-4" /> Create Official Agency
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  <input
-                    type="text"
-                    required
-                    minLength={2}
-                    maxLength={80}
-                    value={newAgencyName}
-                    onChange={(e) => setNewAgencyName(e.target.value)}
-                    placeholder="Agency Name"
-                    className="min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
-                  />
-                  <input
-                    type="text"
-                    maxLength={160}
-                    value={newAgencyTagline}
-                    onChange={(e) => setNewAgencyTagline(e.target.value)}
-                    placeholder="Tagline / Description"
-                    className="min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
-                  />
-                  <button
-                    type="submit"
-                    className="min-h-[42px] px-4 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] font-bold text-xs cursor-pointer"
-                  >
-                    Create Agency
-                  </button>
-                </div>
-              </form>
-
-              {editingAgency && (
-                <form
-                  onSubmit={handleSaveAgencyEdit}
-                  className="rounded-2xl bg-[#1C1436] border border-[#C084FC]/45 p-4 space-y-3"
-                >
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-bold text-[#E5D4FF]">
-                      Editing: {editingAgency.name}
-                    </h4>
-                    <button
-                      type="button"
-                      onClick={() => setEditingAgency(null)}
-                      className="text-xs text-[#9B8FC0] hover:text-white cursor-pointer"
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                    <input
-                      type="text"
-                      required
-                      value={editAgencyName}
-                      onChange={(e) => setEditAgencyName(e.target.value)}
-                      placeholder="Agency Name"
-                      className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={editAgencyTagline}
-                      onChange={(e) => setEditAgencyTagline(e.target.value)}
-                      placeholder="Tagline"
-                      className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      value={editAgencyMembers}
-                      onChange={(e) => setEditAgencyMembers(Number(e.target.value) || 1)}
-                      placeholder="Members Count"
-                      className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-white"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      value={editAgencyCharm}
-                      onChange={(e) => setEditAgencyCharm(Number(e.target.value) || 0)}
-                      placeholder="Monthly Charm"
-                      className="min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-white"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    className="min-h-[40px] px-5 rounded-xl bg-[#C084FC] text-[#140D04] font-bold text-xs cursor-pointer"
-                  >
-                    Save Agency Changes
-                  </button>
-                </form>
-              )}
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                {agencies.map((ag) => (
-                  <div
-                    key={ag.id}
-                    className="rounded-2xl bg-[#151026] border border-white/10 p-4 flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <h4 className="text-sm font-bold text-white truncate">{ag.name}</h4>
-                      <p className="text-xs text-[#9B8FC0] truncate">{ag.tagline}</p>
-                      <p className="text-[11px] font-mono-num text-[#F5C451] mt-1">
-                        Owner: {ag.ownerName} · {ag.membersCount} Members ·{' '}
-                        {ag.monthlyCharm.toLocaleString()} Charm
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingAgency(ag);
-                          setEditAgencyName(ag.name);
-                          setEditAgencyTagline(ag.tagline);
-                          setEditAgencyMembers(ag.membersCount);
-                          setEditAgencyCharm(ag.monthlyCharm);
-                        }}
-                        className="min-h-[36px] px-3 rounded-xl bg-white/8 hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDeleteAgency(ag)}
-                        aria-label={`Delete ${ag.name}`}
-                        className="min-h-[36px] min-w-[36px] rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-                {agencies.length === 0 && (
-                  <p className="text-xs text-[#9B8FC0] col-span-full text-center py-8">
-                    No agencies created yet.
-                  </p>
-                )}
-              </div>
-            </div>
+          {/* ================= HOST AGENCIES & COIN SELLER SUPER ADMIN PORTAL ================= */}
+          {(tab === 'agencies' || tab === 'coin_sellers') && (
+            <SuperAdminAgencyCoinPortal
+              initialSubTab={tab === 'coin_sellers' ? 'coin_sellers' : 'host_agencies'}
+              profiles={profiles}
+              agencies={agencies}
+              auditLogs={auditLogs}
+            />
           )}
 
           {/* ================= PARTY & LIVE CONTROL TAB ================= */}
