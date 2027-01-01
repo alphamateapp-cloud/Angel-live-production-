@@ -100,8 +100,15 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ open, onClos
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setDisplayName(currentUser.displayName || '');
     setUsername(currentUser.username || '');
     setBio(currentUser.bio || '');
@@ -171,8 +178,9 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ open, onClos
       return;
     }
 
+    const usernameEdited = username.trim() !== (currentUser.username || '').trim();
     const cleanUsername = sanitizeUsername(username);
-    if (cleanUsername.length < 2) {
+    if (usernameEdited && cleanUsername.length < 2) {
       setError('Username must be at least 2 characters (letters, numbers, _ or .).');
       return;
     }
@@ -207,14 +215,31 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({ open, onClos
 
     setSaving(true);
     try {
-      await updateMyProfile({
-        displayName: cleanName,
-        username: cleanUsername,
-        bio: clampString(bio, 240),
-        age: parsedAge,
-        country: clampString(country, 48),
-        avatarUrl,
-      });
+      const patch: Record<string, unknown> = {};
+      if (cleanName !== (currentUser.displayName || '')) {
+        patch.displayName = cleanName;
+      }
+      if (cleanUsername.length >= 2 && cleanUsername !== (currentUser.username || '')) {
+        patch.username = cleanUsername;
+      }
+      const cleanBio = clampString(bio, 240);
+      if (cleanBio !== (currentUser.bio || '')) {
+        patch.bio = cleanBio;
+      }
+      if (parsedAge !== (currentUser.age || 0)) {
+        patch.age = parsedAge;
+      }
+      const cleanCountry = clampString(country, 48);
+      if (cleanCountry !== (currentUser.country || '')) {
+        patch.country = cleanCountry;
+      }
+      if (avatarUrl !== (currentUser.avatarUrl || '')) {
+        patch.avatarUrl = avatarUrl;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        await updateMyProfile(patch);
+      }
 
       if (cleanPhone !== (privateUser.phoneNumber || '')) {
         await updatePrivateContact({ phoneNumber: cleanPhone });

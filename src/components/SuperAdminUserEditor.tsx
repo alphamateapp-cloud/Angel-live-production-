@@ -351,15 +351,18 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
     const cleanSuspendedUntil = clampString(suspendedUntil, 40);
     const cleanDeviceId = clampString(deviceIdInput.replace(/[^a-zA-Z0-9_-]/g, ''), 64);
 
+    const usernameEdited = username.trim() !== (profile.username || '').trim();
+    const angelIdEdited = angelId.trim() !== (profile.angelId || '').trim();
+
     if (cleanName.length < 1) {
       showToast('Display name cannot be empty.', 'error');
       return;
     }
-    if (cleanUser.length < 2) {
+    if (usernameEdited && cleanUser.length < 2) {
       showToast('Username must be at least 2 valid characters.', 'error');
       return;
     }
-    if (cleanAngelId.length < 3) {
+    if (angelIdEdited && cleanAngelId.length < 3) {
       showToast('Angel ID must be at least 3 characters.', 'error');
       return;
     }
@@ -378,8 +381,12 @@ export const SuperAdminUserEditor: React.FC<SuperAdminUserEditorProps> = ({
       const pubPatch: Record<string, unknown> = {};
       if (canEditProfile) {
         if (cleanName !== (profile.displayName || '')) pubPatch.displayName = cleanName;
-        if (cleanUser !== (profile.username || '')) pubPatch.username = cleanUser;
-        if (cleanAngelId !== (profile.angelId || '')) pubPatch.angelId = cleanAngelId;
+        if (usernameEdited && cleanUser.length >= 2 && cleanUser !== (profile.username || '')) {
+          pubPatch.username = cleanUser;
+        }
+        if (angelIdEdited && cleanAngelId.length >= 3 && cleanAngelId !== (profile.angelId || '')) {
+          pubPatch.angelId = cleanAngelId;
+        }
         if (cleanBio !== (profile.bio || '')) pubPatch.bio = cleanBio;
         if (cleanCountry !== (profile.country || '')) pubPatch.country = cleanCountry;
 

@@ -21,6 +21,7 @@ import {
   MicOff,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
@@ -83,9 +84,12 @@ import {
   StaffRoleBadges,
   VipRibbonBadge,
 } from './VerificationBadges';
+import { getLevelFromGiftedCoins, MAX_ANGEL_LEVEL } from '../data/levelSystem';
 import {
   getEffectiveSuperVipLevel,
   getEffectiveVipLevel,
+  getUnlockedSuperVipFromLevel,
+  getUnlockedVipFromLevel,
   hasEffectiveBlueTick,
 } from '../data/vipCharmSystem';
 import type {
@@ -174,6 +178,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
   >('all');
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [busyTickUid, setBusyTickUid] = useState<string | null>(null);
+  const [syncingLevels, setSyncingLevels] = useState(false);
 
   // Moderation tab state
   const [modSubTab, setModSubTab] = useState<'reports' | 'reels'>('reports');
@@ -959,7 +964,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
         currentlyHas ? 'REMOVE_BLUE_TICK' : 'GRANT_BLUE_TICK',
         uid,
         `${currentlyHas ? 'Removed' : 'Granted'} Blue Tick for ${u.displayName} (@${u.username})`
-      );
+      ).catch(() => undefined);
       showToast(
         currentlyHas
           ? `Blue Tick removed from ${u.displayName}`
@@ -1005,7 +1010,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
           'BULK_GRANT_BLUE_TICK',
           'all_users',
           `Granted Blue Tick to ${succeeded} user IDs${failed > 0 ? ` (${failed} skipped)` : ''}`
-        );
+        ).catch(() => undefined);
         showToast(
           `Blue Tick applied permanently to ${succeeded} IDs${failed > 0 ? ` (${failed} skipped)` : ''}!`,
           'gold'
@@ -1015,6 +1020,89 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to apply Blue Tick to IDs', 'error');
+    }
+  };
+
+  const handleSyncAllLevelsFromHistory = async () => {
+    if (!isSuperAdmin && !hasAdminPerm('levels.edit') && !hasAdminPerm('levels.reset')) {
+      showToast('You do not have permission to sync user levels.', 'error');
+      return;
+    }
+    if (syncingLevels) return;
+    setSyncingLevels(true);
+    try {
+      const [earningDocs, profileDocs] = await Promise.all([
+        fetchAllDocsPaginated('gift_earnings'),
+        fetchAllDocsPaginated('public_profiles'),
+      ]);
+
+      const spentByUid = new Map<string, number>();
+      earningDocs.forEach((d) => {
+        const data = d.data();
+        const senderId = sanitizeId(String(data.senderId || ''));
+        const gross = Math.max(0, Math.round(Number(data.grossCoins || 0)));
+        if (senderId && gross > 0) {
+          spentByUid.set(senderId, (spentByUid.get(senderId) || 0) + gross);
+        }
+      });
+
+      const ops: Array<{ kind: 'update'; ref: DocumentReference; data: Record<string, unknown> }> = [];
+      profileDocs.forEach((d) => {
+        const p = d.data() as PublicProfile;
+        const uid = sanitizeId(p.uid || d.id);
+        const historySpent = spentByUid.get(uid) || 0;
+        const currentXp = Math.max(0, Number(p.xp || 0));
+        const currentLevel = Math.max(0, Number(p.level || 0));
+        const currentVip = Math.max(0, Number(p.vipLevel || 0));
+        const currentSvip = Math.max(0, Number(p.superVipLevel || 0));
+
+        const nextXp = Math.max(currentXp, historySpent);
+        const nextLevel = Math.min(
+          MAX_ANGEL_LEVEL,
+          Math.max(currentLevel, getLevelFromGiftedCoins(nextXp))
+        );
+        const nextVip = Math.max(currentVip, getUnlockedVipFromLevel(nextLevel));
+        const nextSvip = Math.max(currentSvip, getUnlockedSuperVipFromLevel(nextLevel));
+
+        if (
+          nextXp > currentXp ||
+          nextLevel > currentLevel ||
+          nextVip > currentVip ||
+          nextSvip > currentSvip
+        ) {
+          ops.push({
+            kind: 'update',
+            ref: d.ref,
+            data: {
+              xp: nextXp,
+              level: nextLevel,
+              vipLevel: nextVip,
+              superVipLevel: nextSvip,
+              updatedAt: serverTimestamp(),
+            },
+          });
+        }
+      });
+
+      if (ops.length === 0) {
+        showToast('All users are already synced with their coin gifting history.', 'info');
+        return;
+      }
+
+      const { succeeded, failed } = await commitBatchOperations(ops);
+      await logAdminAction(
+        'SYNC_LEVELS_FROM_HISTORY',
+        'all_users',
+        `Synced Levels & XP from ${earningDocs.length} gift records for ${succeeded} users${failed > 0 ? ` (${failed} failed)` : ''}`
+      ).catch(() => undefined);
+      showToast(
+        `Updated Levels & XP for ${succeeded} user${succeeded === 1 ? '' : 's'} from coin history!`,
+        'gold'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to sync levels from history', 'error');
+    } finally {
+      setSyncingLevels(false);
     }
   };
 
@@ -1924,9 +2012,20 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                     </h3>
                     <p className="text-xs text-[#9B8FC0] mt-0.5">
                       Click any account to adjust Level (0–50), XP, VIP (0–12), Super VIP (0–6),
-                      or Charm Points.
+                      or sync all users from coin gifting history.
                     </p>
                   </div>
+                  {(isSuperAdmin || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset')) && (
+                    <button
+                      type="button"
+                      disabled={syncingLevels}
+                      onClick={() => void handleSyncAllLevelsFromHistory()}
+                      className="min-h-[38px] px-3.5 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] font-bold text-xs flex items-center justify-center gap-1.5 shrink-0 cursor-pointer hover:brightness-110 disabled:opacity-55 self-start sm:self-center"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingLevels ? 'animate-spin' : ''}`} />
+                      {syncingLevels ? 'Syncing History...' : 'Sync Levels from Coin History'}
+                    </button>
+                  )}
                 </div>
 
                 <div className="space-y-2 max-h-96 overflow-y-auto">

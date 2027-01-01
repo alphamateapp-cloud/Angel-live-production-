@@ -18,12 +18,12 @@ service cloud.firestore {
     function isSuperAdmin() {
       return isSignedIn()
         && request.auth.token.email is string
-        && (
-          request.auth.token.email == 'saifkhokhar657@gmail.com'
-          || request.auth.token.email == 'saifkhokhar657+angellive@gmail.com'
-          || request.auth.token.email == 'pardaislive@gmail.com'
-          || request.auth.token.email == 'pardaislive+angellive@gmail.com'
-        );
+        && request.auth.token.email.lower() in [
+          'saifkhokhar657@gmail.com',
+          'saifkhokhar657+angellive@gmail.com',
+          'pardaislive@gmail.com',
+          'pardaislive+angellive@gmail.com'
+        ];
     }
 
     function hasStaffRecord() {
@@ -200,6 +200,65 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPublicProfileUpdateFields(inc, changed) {
+      return (!changed.hasAny(['displayName']) || isNonEmptyString(inc.displayName, 1, 60))
+        && (!changed.hasAny(['username']) || isShortString(inc.username, 30))
+        && (!changed.hasAny(['angelId']) || (isNonEmptyString(inc.angelId, 3, 24) && inc.angelId.matches('^[a-zA-Z0-9_\\-]+$')))
+        && (!changed.hasAny(['avatarUrl']) || isShortString(inc.avatarUrl, 32000))
+        && (!changed.hasAny(['coverPhotoUrl']) || isShortString(inc.coverPhotoUrl, 60000))
+        && (!changed.hasAny(['bio']) || isShortString(inc.bio, 240))
+        && (!changed.hasAny(['age']) || (inc.age is number && inc.age >= 0 && inc.age <= 120))
+        && (!changed.hasAny(['country']) || isShortString(inc.country, 48))
+        && (!changed.hasAny(['visibility']) || inc.visibility == 'public')
+        && (!changed.hasAny(['onboardingCompleted']) || inc.onboardingCompleted is bool)
+        && (!changed.hasAny(['termsAccepted']) || inc.termsAccepted is bool)
+        && (!changed.hasAny(['level']) || (inc.level is number && inc.level >= 0 && inc.level <= 50))
+        && (!changed.hasAny(['xp']) || (inc.xp is number && inc.xp >= 0))
+        && (!changed.hasAny(['vipLevel']) || (inc.vipLevel is number && inc.vipLevel >= 0 && inc.vipLevel <= 12))
+        && (!changed.hasAny(['superVipLevel']) || (inc.superVipLevel is number && inc.superVipLevel >= 0 && inc.superVipLevel <= 6))
+        && (!changed.hasAny(['blueTick']) || inc.blueTick is bool)
+        && (!changed.hasAny(['blueTickRevoked']) || inc.blueTickRevoked is bool)
+        && (!changed.hasAny(['activeFrameId']) || isShortString(inc.activeFrameId, 64))
+        && (!changed.hasAny(['activeTagId']) || isShortString(inc.activeTagId, 64))
+        && (!changed.hasAny(['badges']) || isBoundedStringList(inc.badges, 10))
+        && (!changed.hasAny(['agencyId']) || isShortString(inc.agencyId, 128))
+        && (!changed.hasAny(['agencyName']) || isShortString(inc.agencyName, 80))
+        && (!changed.hasAny(['cpPartnerId']) || isShortString(inc.cpPartnerId, 128))
+        && (!changed.hasAny(['cpPartnerName']) || isShortString(inc.cpPartnerName, 60))
+        && (!changed.hasAny(['cpPartnerAvatar']) || isShortString(inc.cpPartnerAvatar, 32000))
+        && (!changed.hasAny(['cpLevel']) || (inc.cpLevel is number && inc.cpLevel >= 0 && inc.cpLevel <= 99))
+        && (!changed.hasAny(['cpBondType']) || (inc.cpBondType == '' || inc.cpBondType == 'couple' || inc.cpBondType == 'bestie'))
+        && (!changed.hasAny(['cpBondId']) || isShortString(inc.cpBondId, 128))
+        && (!changed.hasAny(['cpMessagesCount']) || (inc.cpMessagesCount is number && inc.cpMessagesCount >= 0 && inc.cpMessagesCount <= 100000000))
+        && (!changed.hasAny(['followersCount']) || (inc.followersCount is number && inc.followersCount >= 0))
+        && (!changed.hasAny(['followingCount']) || (inc.followingCount is number && inc.followingCount >= 0))
+        && (!changed.hasAny(['charmPoints']) || (inc.charmPoints is number && inc.charmPoints >= 0))
+        && (!changed.hasAny(['followingIds']) || isBoundedStringList(inc.followingIds, 100))
+        && (!changed.hasAny(['blockedIds']) || isBoundedStringList(inc.blockedIds, 100))
+        && (!changed.hasAny(['accountStatus']) || (inc.accountStatus == 'active' || inc.accountStatus == 'suspended' || inc.accountStatus == 'banned' || inc.accountStatus == 'deactivated' || inc.accountStatus == 'deleted'))
+        && (!changed.hasAny(['statusReason']) || isShortString(inc.statusReason, 200))
+        && (!changed.hasAny(['suspendedUntil']) || isShortString(inc.suspendedUntil, 40))
+        && (!changed.hasAny(['deletionScheduledFor']) || isShortString(inc.deletionScheduledFor, 40))
+        && (!changed.hasAny(['walletFrozen']) || inc.walletFrozen is bool)
+        && (!changed.hasAny(['kycStatus']) || (inc.kycStatus == 'unverified' || inc.kycStatus == 'pending' || inc.kycStatus == 'verified' || inc.kycStatus == 'rejected'))
+        && (!changed.hasAny(['deviceId']) || isShortString(inc.deviceId, 64))
+        && (!changed.hasAny(['isOfficialModerator']) || inc.isOfficialModerator is bool)
+        && (!changed.hasAny(['isAngelOfficial']) || inc.isAngelOfficial is bool)
+        && (!changed.hasAny(['isAngelAdmin']) || inc.isAngelAdmin is bool)
+        && (!changed.hasAny(['liveBanUntil']) || isShortString(inc.liveBanUntil, 40))
+        && (!changed.hasAny(['liveBanReason']) || isShortString(inc.liveBanReason, 220))
+        && (!changed.hasAny(['warningsCount']) || (inc.warningsCount is number && inc.warningsCount >= 0 && inc.warningsCount <= 999))
+        && (!changed.hasAny(['lastWarningReason']) || isShortString(inc.lastWarningReason, 220))
+        && (!changed.hasAny(['lastWarningAt']) || isShortString(inc.lastWarningAt, 40));
+    }
+
+    function isValidPublicProfileUpdate(inc, ex) {
+      return (!('uid' in ex) || inc.uid == ex.uid)
+        && (!('createdAt' in ex) || inc.createdAt == ex.createdAt)
+        && inc.updatedAt is timestamp
+        && isValidPublicProfileUpdateFields(inc, inc.diff(ex).affectedKeys());
+    }
+
     function isValidStaffRole(data) {
       return data.keys().hasAll([
           'uid', 'displayName', 'angelId', 'email', 'role', 'permissions',
@@ -270,6 +329,34 @@ service cloud.firestore {
         && (!('recoveryCodeExpiresAt' in data) || isShortString(data.recoveryCodeExpiresAt, 40))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateUserUpdateFields(inc, changed) {
+      return (!changed.hasAny(['email']) || isShortString(inc.email, 160))
+        && (!changed.hasAny(['phoneNumber']) || isShortString(inc.phoneNumber, 24))
+        && (!changed.hasAny(['coins']) || (inc.coins is number && inc.coins >= 0 && inc.coins <= 10000000000))
+        && (!changed.hasAny(['diamonds']) || (inc.diamonds is number && inc.diamonds >= 0 && inc.diamonds <= 10000000000))
+        && (!changed.hasAny(['ownedFrames']) || isBoundedStringList(inc.ownedFrames, 50))
+        && (!changed.hasAny(['ownedTags']) || isBoundedStringList(inc.ownedTags, 50))
+        && (!changed.hasAny(['ownedGifts']) || isBoundedStringList(inc.ownedGifts, 50))
+        && (!changed.hasAny(['claimedAchievements']) || isBoundedStringList(inc.claimedAchievements, 50))
+        && (!changed.hasAny(['likedReelIds']) || isBoundedStringList(inc.likedReelIds, 100))
+        && (!changed.hasAny(['savedReelIds']) || isBoundedStringList(inc.savedReelIds, 100))
+        && (!changed.hasAny(['savedSounds']) || isBoundedStringList(inc.savedSounds, 100))
+        && (!changed.hasAny(['walletFrozen']) || inc.walletFrozen is bool)
+        && (!changed.hasAny(['deviceId']) || isShortString(inc.deviceId, 64))
+        && (!changed.hasAny(['deletionStatus']) || (inc.deletionStatus == 'none' || inc.deletionStatus == 'pending_deletion' || inc.deletionStatus == 'permanently_deleted'))
+        && (!changed.hasAny(['deletionRequestedAt']) || isShortString(inc.deletionRequestedAt, 40))
+        && (!changed.hasAny(['deletionScheduledFor']) || isShortString(inc.deletionScheduledFor, 40))
+        && (!changed.hasAny(['recoveryCodeHash']) || isShortString(inc.recoveryCodeHash, 128))
+        && (!changed.hasAny(['recoveryCodeExpiresAt']) || isShortString(inc.recoveryCodeExpiresAt, 40));
+    }
+
+    function isValidPrivateUserUpdate(inc, ex) {
+      return (!('uid' in ex) || inc.uid == ex.uid)
+        && (!('createdAt' in ex) || inc.createdAt == ex.createdAt)
+        && inc.updatedAt is timestamp
+        && isValidPrivateUserUpdateFields(inc, inc.diff(ex).affectedKeys());
     }
 
     function isValidCpRequest(data) {
@@ -1113,13 +1200,11 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(userId)
-        && isValidPublicProfile(incoming())
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && isValidPublicProfileUpdate(incoming(), existing())
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
-            && incoming().angelId == existing().angelId
+            && (!('angelId' in existing()) || incoming().angelId == existing().angelId)
             && (!incoming().diff(existing()).affectedKeys().hasAny(['accountStatus'])
               || (
                 existing().get('accountStatus', 'active') != 'banned'
@@ -1137,7 +1222,7 @@ service cloud.firestore {
               'kycStatus', 'deviceId', 'updatedAt'
             ]))
           ||
-          (incoming().angelId == existing().angelId
+          ((!('angelId' in existing()) || incoming().angelId == existing().angelId)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'cpPartnerId', 'cpPartnerName', 'cpPartnerAvatar', 'cpBondType',
               'cpLevel', 'cpMessagesCount', 'cpBondId', 'updatedAt'
@@ -1220,7 +1305,7 @@ service cloud.firestore {
               || incoming().accountStatus == 'active'
             ))
           ||
-          (incoming().angelId == existing().angelId
+          ((!('angelId' in existing()) || incoming().angelId == existing().angelId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['agencyId', 'agencyName', 'updatedAt'])
             && (
               hasAdminPerm('agencies.manage')
@@ -1317,13 +1402,11 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(userId)
-        && isValidPrivateUser(incoming())
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && isValidPrivateUserUpdate(incoming(), existing())
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
-            && incoming().email == existing().email
+            && (!('email' in existing()) || incoming().email == existing().email)
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'phoneNumber', 'coins', 'diamonds', 'ownedFrames', 'ownedTags', 'ownedGifts',
               'claimedAchievements', 'likedReelIds', 'savedReelIds', 'savedSounds',
@@ -1491,9 +1574,9 @@ service cloud.firestore {
     // Gift Earnings Ledger (60% Host Diamond Share / 40% App Cut)
     match /gift_earnings/{earningId} {
       allow get: if isSignedIn() && isValidId(earningId)
-        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.reset'));
+        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset'));
       allow list: if isSignedIn()
-        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.reset'));
+        && (existing().recipientId == request.auth.uid || existing().senderId == request.auth.uid || isSuperAdmin() || hasAdminPerm('levels.edit') || hasAdminPerm('levels.reset'));
       allow create: if isSignedIn() && isValidId(earningId)
         && isValidGiftEarning(incoming())
         && incoming().id == earningId

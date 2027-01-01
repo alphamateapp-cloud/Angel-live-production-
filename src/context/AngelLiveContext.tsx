@@ -21,9 +21,14 @@ import {
   runTransaction,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import { apiUrl, resolveServerMediaUrl } from '../config/api';
 import { realtimeSocket } from '../services/realtimeSocket';
@@ -1756,6 +1761,145 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     })();
   }, [isSuperAdmin, firebaseUser?.uid, dbUsers]);
 
+  // Automatic retroactive Level/XP/VIP sync from user's complete coin gifting history (Live, Solo, PK, Party & Videos)
+  const syncedSpendingLevelUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!profileLoaded || !firebaseUser?.uid || !currentUser.uid) return;
+    const uid = sanitizeId(firebaseUser.uid);
+    if (currentUser.uid !== uid) return;
+    if (syncedSpendingLevelUidRef.current === uid) return;
+    syncedSpendingLevelUidRef.current = uid;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        let totalHistoryCoins = 0;
+        let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+        const pageSize = 500;
+        const maxPages = 10;
+
+        for (let page = 0; page < maxPages; page++) {
+          if (cancelled) return;
+          const q: Query<DocumentData> = lastDoc
+            ? query(
+                collection(db, 'gift_earnings'),
+                where('senderId', '==', uid),
+                startAfter(lastDoc),
+                limit(pageSize)
+              )
+            : query(
+                collection(db, 'gift_earnings'),
+                where('senderId', '==', uid),
+                limit(pageSize)
+              );
+          const snap: QuerySnapshot<DocumentData> = await getDocs(q);
+          if (snap.empty) break;
+          snap.docs.forEach((d) => {
+            const gross = Math.max(0, Math.round(Number(d.data().grossCoins || 0)));
+            totalHistoryCoins += gross;
+          });
+          if (snap.docs.length < pageSize) break;
+          lastDoc = snap.docs[snap.docs.length - 1];
+        }
+
+        if (cancelled) return;
+        const snapshotNow = latestProfileRef.current;
+        const currentXp = Math.max(0, Number(snapshotNow.xp || 0));
+        const currentLevel = Math.max(0, Number(snapshotNow.level || 0));
+        const currentVip = Math.max(0, Number(snapshotNow.vipLevel || 0));
+        const currentSvip = Math.max(0, Number(snapshotNow.superVipLevel || 0));
+
+        const targetXp = Math.max(currentXp, totalHistoryCoins);
+        const computedLevel = getLevelFromGiftedCoins(targetXp);
+        const targetLevel = Math.min(MAX_ANGEL_LEVEL, Math.max(currentLevel, computedLevel));
+        const targetVip = Math.max(currentVip, getUnlockedVipFromLevel(targetLevel));
+        const targetSvip = Math.max(currentSvip, getUnlockedSuperVipFromLevel(targetLevel));
+
+        if (
+          targetXp <= currentXp &&
+          targetLevel <= currentLevel &&
+          targetVip <= currentVip &&
+          targetSvip <= currentSvip
+        ) {
+          return;
+        }
+
+        const pubRef = doc(db, 'public_profiles', uid);
+        const synced = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(pubRef);
+          if (!snap.exists()) return null;
+          const serverData = snap.data() as PublicProfile;
+          const sXp = Math.max(0, Number(serverData.xp || 0));
+          const sLevel = Math.max(0, Number(serverData.level || 0));
+          const sVip = Math.max(0, Number(serverData.vipLevel || 0));
+          const sSvip = Math.max(0, Number(serverData.superVipLevel || 0));
+
+          const finalXp = Math.max(sXp, totalHistoryCoins);
+          const finalLevel = Math.min(
+            MAX_ANGEL_LEVEL,
+            Math.max(sLevel, getLevelFromGiftedCoins(finalXp))
+          );
+          const finalVip = Math.max(sVip, getUnlockedVipFromLevel(finalLevel));
+          const finalSvip = Math.max(sSvip, getUnlockedSuperVipFromLevel(finalLevel));
+
+          if (
+            finalXp <= sXp &&
+            finalLevel <= sLevel &&
+            finalVip <= sVip &&
+            finalSvip <= sSvip
+          ) {
+            return null;
+          }
+
+          tx.update(pubRef, {
+            xp: finalXp,
+            level: finalLevel,
+            vipLevel: finalVip,
+            superVipLevel: finalSvip,
+            updatedAt: serverTimestamp(),
+          });
+          return {
+            prevLevel: sLevel,
+            xp: finalXp,
+            level: finalLevel,
+            vipLevel: finalVip,
+            superVipLevel: finalSvip,
+          };
+        });
+
+        if (synced && !cancelled) {
+          latestProfileRef.current = {
+            ...latestProfileRef.current,
+            xp: synced.xp,
+            level: synced.level,
+            vipLevel: synced.vipLevel,
+            superVipLevel: synced.superVipLevel,
+          };
+          setCurrentUser((prev) => ({
+            ...prev,
+            xp: synced.xp,
+            level: synced.level,
+            vipLevel: synced.vipLevel,
+            superVipLevel: synced.superVipLevel,
+          }));
+          if (synced.level > synced.prevLevel) {
+            const tier = getTierForLevel(synced.level);
+            showToast(
+              `Level synced to Lv.${synced.level} (${tier.name}) from your coin gifting history!`,
+              'gold'
+            );
+          }
+        }
+      } catch (err) {
+        console.warn('Retroactive gifting level sync skipped:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [profileLoaded, firebaseUser?.uid, currentUser.uid, showToast]);
+
   const cpRequests = useMemo(() => {
     const map = new Map<string, CpRequest>();
     [...dbIncomingCp, ...dbOutgoingCp].forEach((req) => map.set(req.id, req));
@@ -2127,6 +2271,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       sanitized.blockedIds = clampArray(patch.blockedIds, 100);
     }
 
+    if (Object.keys(sanitized).length === 0) return;
+
     if (typeof sanitized.displayName === 'string' && sanitized.displayName !== firebaseUser.displayName) {
       try {
         await updateProfile(firebaseUser, { displayName: sanitized.displayName });
@@ -2135,6 +2281,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
 
+    const prevSnapshot = latestProfileRef.current;
+    latestProfileRef.current = { ...prevSnapshot, ...sanitized } as PublicProfile;
     setCurrentUser((prev) => ({ ...prev, ...sanitized } as PublicProfile));
 
     const uid = sanitizeId(firebaseUser.uid);
@@ -2144,7 +2292,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         updatedAt: serverTimestamp(),
       });
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `public_profiles/${uid}`);
+      latestProfileRef.current = prevSnapshot;
+      setCurrentUser(prevSnapshot);
+      console.error('Failed to update public_profiles:', error);
+      const rawMsg = error instanceof Error ? error.message : 'Could not save profile changes.';
+      if (/permission|insufficient/i.test(rawMsg)) {
+        throw new Error('Could not save profile changes right now. Please sign out and back in or try again.');
+      }
+      throw new Error(rawMsg);
     }
   };
 
@@ -3779,43 +3934,133 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setPrivateUser((prev) => ({ ...prev, coins: serverCoinsAfter }));
     }
 
-    // Accumulate sender Charm, XP, Level, VIP & SVIP cleanly across rapid combos
-    const profileSnapshot = latestProfileRef.current;
-    const nextGiftedCoins = (profileSnapshot.xp || 0) + price;
-    const nextCharmPoints = (profileSnapshot.charmPoints || 0) + gift.charmValue;
-    const computedLevel = getLevelFromGiftedCoins(nextGiftedCoins);
-    const nextLevel = Math.min(MAX_ANGEL_LEVEL, Math.max(profileSnapshot.level || 0, computedLevel));
-    const nextVip = Math.max(profileSnapshot.vipLevel || 0, getUnlockedVipFromLevel(nextLevel));
-    const nextSvip = Math.max(
-      profileSnapshot.superVipLevel || 0,
-      getUnlockedSuperVipFromLevel(nextLevel)
-    );
-    const didLevelUp = nextLevel > (profileSnapshot.level || 0);
-    const didVipUp = nextVip > (profileSnapshot.vipLevel || 0);
-    const didSvipUp = nextSvip > (profileSnapshot.superVipLevel || 0);
+    // Atomic server-side XP, Level, VIP, Super VIP & Charm progression across Live, Solo, PK, Party & Videos
+    const applyGiftSpendProgress = async (
+      coinsSpent: number,
+      charmEarned: number
+    ): Promise<{
+      xp: number;
+      level: number;
+      vipLevel: number;
+      superVipLevel: number;
+      charmPoints: number;
+      didLevelUp: boolean;
+      didVipUp: boolean;
+      didSvipUp: boolean;
+    }> => {
+      const uid = sanitizeId(currentUser.uid);
+      const pubRef = doc(db, 'public_profiles', uid);
+      const localPrev = latestProfileRef.current;
 
-    latestProfileRef.current = {
-      ...profileSnapshot,
-      charmPoints: nextCharmPoints,
-      xp: nextGiftedCoins,
-      level: nextLevel,
-      vipLevel: nextVip,
-      superVipLevel: nextSvip,
+      const optimisticXp = Math.max(0, Number(localPrev.xp || 0)) + coinsSpent;
+      const optimisticCharm = Math.max(0, Number(localPrev.charmPoints || 0)) + charmEarned;
+      const optimisticLevel = Math.min(
+        MAX_ANGEL_LEVEL,
+        Math.max(Number(localPrev.level || 0), getLevelFromGiftedCoins(optimisticXp))
+      );
+      const optimisticVip = Math.max(
+        Number(localPrev.vipLevel || 0),
+        getUnlockedVipFromLevel(optimisticLevel)
+      );
+      const optimisticSvip = Math.max(
+        Number(localPrev.superVipLevel || 0),
+        getUnlockedSuperVipFromLevel(optimisticLevel)
+      );
+
+      let result = {
+        xp: optimisticXp,
+        level: optimisticLevel,
+        vipLevel: optimisticVip,
+        superVipLevel: optimisticSvip,
+        charmPoints: optimisticCharm,
+        didLevelUp: optimisticLevel > (localPrev.level || 0),
+        didVipUp: optimisticVip > (localPrev.vipLevel || 0),
+        didSvipUp: optimisticSvip > (localPrev.superVipLevel || 0),
+      };
+
+      try {
+        result = await runTransaction(db, async (tx) => {
+          const snap = await tx.get(pubRef);
+          const data = (snap.exists() ? snap.data() : localPrev) as PublicProfile;
+          const serverXp = Math.max(0, Number(data.xp || 0));
+          const serverLevel = Math.max(0, Number(data.level || 0));
+          const serverVip = Math.max(0, Number(data.vipLevel || 0));
+          const serverSvip = Math.max(0, Number(data.superVipLevel || 0));
+          const serverCharm = Math.max(0, Number(data.charmPoints || 0));
+
+          const nextXp = serverXp + coinsSpent;
+          const nextCharm = serverCharm + charmEarned;
+          const computedLvl = getLevelFromGiftedCoins(nextXp);
+          const nextLvl = Math.min(MAX_ANGEL_LEVEL, Math.max(serverLevel, computedLvl));
+          const nextV = Math.max(serverVip, getUnlockedVipFromLevel(nextLvl));
+          const nextSv = Math.max(serverSvip, getUnlockedSuperVipFromLevel(nextLvl));
+
+          tx.update(pubRef, {
+            xp: nextXp,
+            charmPoints: nextCharm,
+            level: nextLvl,
+            vipLevel: nextV,
+            superVipLevel: nextSv,
+            updatedAt: serverTimestamp(),
+          });
+
+          return {
+            xp: nextXp,
+            level: nextLvl,
+            vipLevel: nextV,
+            superVipLevel: nextSv,
+            charmPoints: nextCharm,
+            didLevelUp: nextLvl > serverLevel,
+            didVipUp: nextV > serverVip,
+            didSvipUp: nextSv > serverSvip,
+          };
+        });
+      } catch (txErr) {
+        console.warn('Gift level transaction retry via updateDoc:', txErr);
+        try {
+          await updateDoc(pubRef, {
+            xp: increment(coinsSpent),
+            charmPoints: increment(charmEarned),
+            level: optimisticLevel,
+            vipLevel: optimisticVip,
+            superVipLevel: optimisticSvip,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (fallbackErr) {
+          console.error('Failed to persist gifting level progress:', fallbackErr);
+        }
+      }
+
+      latestProfileRef.current = {
+        ...latestProfileRef.current,
+        charmPoints: result.charmPoints,
+        xp: result.xp,
+        level: result.level,
+        vipLevel: result.vipLevel,
+        superVipLevel: result.superVipLevel,
+      };
+      setCurrentUser((prev) => ({
+        ...prev,
+        charmPoints: result.charmPoints,
+        xp: result.xp,
+        level: result.level,
+        vipLevel: result.vipLevel,
+        superVipLevel: result.superVipLevel,
+      }));
+
+      return result;
     };
 
-    void updateMyProfile({
-      charmPoints: nextCharmPoints,
-      xp: nextGiftedCoins,
-      level: nextLevel,
-      vipLevel: nextVip,
-      superVipLevel: nextSvip,
-    });
+    const progress = await applyGiftSpendProgress(price, gift.charmValue);
+    const nextLevel = progress.level;
+    const nextVip = progress.vipLevel;
+    const nextSvip = progress.superVipLevel;
 
-    if (didSvipUp) {
+    if (progress.didSvipUp) {
       showToast(`Super VIP ${nextSvip} Unlocked! Exclusive SVIP Frame & Entry Ribbon ready!`, 'gold');
-    } else if (didVipUp) {
+    } else if (progress.didVipUp) {
       showToast(`VIP ${nextVip} Unlocked! New VIP Frame & Special Room Entry ready!`, 'gold');
-    } else if (didLevelUp) {
+    } else if (progress.didLevelUp) {
       const nextTier = getTierForLevel(nextLevel);
       showToast(`Level Up! You reached Lv.${nextLevel} (${nextTier.name} Tier)`, 'gold');
     }
@@ -3944,8 +4189,13 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         giftName: gift.name,
         createdAt: serverTimestamp(),
       });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `rooms/${room.id}`);
+    }
 
-      // Record Host Diamond Earning for the recipient
+    // Record Host Diamond Earning & Sender Coin Spending Ledger independently so it is never dropped
+    try {
+      const comboSuffix = safeCombo > 1 ? ` ×${safeCombo}` : '';
       const earningRecipientUid =
         room.type === 'party'
           ? partyRecipientUid || room.hostId
@@ -3985,8 +4235,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           targetRoute: 'room',
         });
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `rooms/${room.id}`);
+    } catch (earningErr) {
+      console.error('Failed to record room gift earning ledger:', earningErr);
     }
     return true;
   };
@@ -4378,37 +4628,122 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setPrivateUser((prev) => ({ ...prev, coins: serverCoinsAfter }));
     }
 
-    const profileSnapshot = latestProfileRef.current;
-    const nextGiftedCoins = (profileSnapshot.xp || 0) + price;
-    const nextCharmPoints = (profileSnapshot.charmPoints || 0) + gift.charmValue;
-    const computedLevel = getLevelFromGiftedCoins(nextGiftedCoins);
-    const nextLevel = Math.min(MAX_ANGEL_LEVEL, Math.max(profileSnapshot.level || 0, computedLevel));
-    const nextVip = Math.max(profileSnapshot.vipLevel || 0, getUnlockedVipFromLevel(nextLevel));
-    const nextSvip = Math.max(
-      profileSnapshot.superVipLevel || 0,
-      getUnlockedSuperVipFromLevel(nextLevel)
+    // Atomic server-side XP, Level, VIP & SVIP update for Reel / Video gifts
+    const uid = sanitizeId(currentUser.uid);
+    const pubRef = doc(db, 'public_profiles', uid);
+    const localPrev = latestProfileRef.current;
+    const optimisticXp = Math.max(0, Number(localPrev.xp || 0)) + price;
+    const optimisticCharm = Math.max(0, Number(localPrev.charmPoints || 0)) + gift.charmValue;
+    const optimisticLevel = Math.min(
+      MAX_ANGEL_LEVEL,
+      Math.max(Number(localPrev.level || 0), getLevelFromGiftedCoins(optimisticXp))
     );
-    const didLevelUp = nextLevel > (profileSnapshot.level || 0);
+    const optimisticVip = Math.max(
+      Number(localPrev.vipLevel || 0),
+      getUnlockedVipFromLevel(optimisticLevel)
+    );
+    const optimisticSvip = Math.max(
+      Number(localPrev.superVipLevel || 0),
+      getUnlockedSuperVipFromLevel(optimisticLevel)
+    );
+
+    let nextLevel = optimisticLevel;
+    let nextVip = optimisticVip;
+    let nextSvip = optimisticSvip;
+    let nextGiftedCoins = optimisticXp;
+    let nextCharmPoints = optimisticCharm;
+    let didLevelUp = optimisticLevel > (localPrev.level || 0);
+    let didVipUp = optimisticVip > (localPrev.vipLevel || 0);
+    let didSvipUp = optimisticSvip > (localPrev.superVipLevel || 0);
+
+    try {
+      const txRes = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(pubRef);
+        const data = (snap.exists() ? snap.data() : localPrev) as PublicProfile;
+        const sXp = Math.max(0, Number(data.xp || 0));
+        const sLvl = Math.max(0, Number(data.level || 0));
+        const sVip = Math.max(0, Number(data.vipLevel || 0));
+        const sSvip = Math.max(0, Number(data.superVipLevel || 0));
+        const sCharm = Math.max(0, Number(data.charmPoints || 0));
+
+        const nXp = sXp + price;
+        const nCharm = sCharm + gift.charmValue;
+        const nLvl = Math.min(MAX_ANGEL_LEVEL, Math.max(sLvl, getLevelFromGiftedCoins(nXp)));
+        const nVip = Math.max(sVip, getUnlockedVipFromLevel(nLvl));
+        const nSvip = Math.max(sSvip, getUnlockedSuperVipFromLevel(nLvl));
+
+        tx.update(pubRef, {
+          xp: nXp,
+          charmPoints: nCharm,
+          level: nLvl,
+          vipLevel: nVip,
+          superVipLevel: nSvip,
+          updatedAt: serverTimestamp(),
+        });
+
+        return {
+          xp: nXp,
+          charmPoints: nCharm,
+          level: nLvl,
+          vipLevel: nVip,
+          superVipLevel: nSvip,
+          didLevelUp: nLvl > sLvl,
+          didVipUp: nVip > sVip,
+          didSvipUp: nSvip > sSvip,
+        };
+      });
+      nextGiftedCoins = txRes.xp;
+      nextCharmPoints = txRes.charmPoints;
+      nextLevel = txRes.level;
+      nextVip = txRes.vipLevel;
+      nextSvip = txRes.superVipLevel;
+      didLevelUp = txRes.didLevelUp;
+      didVipUp = txRes.didVipUp;
+      didSvipUp = txRes.didSvipUp;
+    } catch (txErr) {
+      console.warn('Reel gift level transaction retry via updateDoc:', txErr);
+      try {
+        await updateDoc(pubRef, {
+          xp: increment(price),
+          charmPoints: increment(gift.charmValue),
+          level: optimisticLevel,
+          vipLevel: optimisticVip,
+          superVipLevel: optimisticSvip,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (fallbackErr) {
+        console.error('Failed to persist reel gift level progress:', fallbackErr);
+      }
+    }
+
     latestProfileRef.current = {
-      ...profileSnapshot,
+      ...latestProfileRef.current,
       charmPoints: nextCharmPoints,
       xp: nextGiftedCoins,
       level: nextLevel,
       vipLevel: nextVip,
       superVipLevel: nextSvip,
     };
-    void updateMyProfile({
+    setCurrentUser((prev) => ({
+      ...prev,
       charmPoints: nextCharmPoints,
       xp: nextGiftedCoins,
       level: nextLevel,
       vipLevel: nextVip,
       superVipLevel: nextSvip,
-    });
+    }));
+
     try {
       await updateDoc(doc(db, 'reels', reel.id), {
         giftsValue: increment(gift.charmValue),
         updatedAt: serverTimestamp(),
       });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `reels/${reel.id}`);
+    }
+
+    // Record Reel Gift Earning & Spending Ledger independently
+    try {
       if (reel.authorId) {
         const shareRate =
           appSettings.hostGiftSharePercent >= 10 && appSettings.hostGiftSharePercent <= 95
@@ -4442,10 +4777,15 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           targetRoute: 'reel',
         });
       }
-    } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `reels/${reel.id}`);
+    } catch (earningErr) {
+      console.error('Failed to record reel gift earning ledger:', earningErr);
     }
-    if (didLevelUp) {
+
+    if (didSvipUp) {
+      showToast(`Super VIP ${nextSvip} Unlocked! Exclusive SVIP Frame & Entry Ribbon ready!`, 'gold');
+    } else if (didVipUp) {
+      showToast(`VIP ${nextVip} Unlocked! New VIP Frame & Special Room Entry ready!`, 'gold');
+    } else if (didLevelUp) {
       const nextTier = getTierForLevel(nextLevel);
       showToast(
         `Sent ${gift.name} · Level Up to Lv.${nextLevel} (${nextTier.name} Tier)!`,
