@@ -125,6 +125,7 @@ interface SuperAdminModalProps {
 const SECTION_ICON_MAP: Record<AdminSectionId, React.ComponentType<{ className?: string }>> = {
   overview: LayoutDashboard,
   users: Users,
+  voice_changer: AudioWaveform,
   admin_access: KeyRound,
   officials: Award,
   moderators: ShieldCheck,
@@ -190,6 +191,10 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
 
   // Moderation tab state
   const [modSubTab, setModSubTab] = useState<'reports' | 'reels'>('reports');
+
+  // Voice Changer Access tab state (Super Admin exclusive)
+  const [voiceSearch, setVoiceSearch] = useState('');
+  const [voiceFilter, setVoiceFilter] = useState<'all' | 'enabled'>('all');
 
   // Store & Gifts tab state
   const [storeSubTab, setStoreSubTab] = useState<'gift' | 'frame' | 'tag'>('gift');
@@ -1459,6 +1464,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     accessibleSections.find((s) => s.id === tab) || accessibleSections[0];
   const moderatorsCount = profiles.filter((p) => p.isOfficialModerator).length;
   const officialsCount = profiles.filter((p) => p.isAngelOfficial).length;
+  const voiceChangerUsersCount = profiles.filter((p) => Boolean(p.voiceChangerEnabled)).length;
   const subAdminsCount = staffRoles.filter(
     (s) =>
       s.isAngelAdmin ||
@@ -1470,7 +1476,25 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     .sort((a, b) => (b.level || 0) - (a.level || 0) || (b.xp || 0) - (a.xp || 0))
     .slice(0, 20);
 
+  const filteredVoiceProfiles = useMemo(() => {
+    const q = voiceSearch.trim().toLowerCase();
+    return profiles
+      .filter((u) => {
+        if (voiceFilter === 'enabled' && !u.voiceChangerEnabled) return false;
+        if (!q) return true;
+        const priv = privateMap.get(u.uid);
+        return (
+          (u.displayName || '').toLowerCase().includes(q) ||
+          (u.username || '').toLowerCase().includes(q) ||
+          (u.angelId || '').toLowerCase().includes(q) ||
+          (priv?.email || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(Boolean(b.voiceChangerEnabled)) - Number(Boolean(a.voiceChangerEnabled)));
+  }, [profiles, privateMap, voiceSearch, voiceFilter]);
+
   const getSectionBadgeCount = (id: AdminSectionId): number => {
+    if (id === 'voice_changer') return voiceChangerUsersCount;
     if (id === 'withdrawals') return pendingWithdrawals.length;
     if (id === 'kyc') return pendingKycCount;
     if (id === 'moderation') return openReportsCount;
@@ -2041,6 +2065,148 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                   );
                 })}
                 {filteredProfiles.length === 0 && (
+                  <p className="text-center text-xs text-[#9B8FC0] py-10">
+                    No matching users found.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* ================= VOICE CHANGER ACCESS TAB (SUPER ADMIN ONLY) ================= */}
+          {tab === 'voice_changer' && isSuperAdmin && (
+            <div className="space-y-4">
+              <div className="rounded-2xl bg-gradient-to-r from-[#21113D] via-[#2A154C] to-[#1D1030] border border-fuchsia-400/35 p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <span className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-fuchsia-500 to-[#F5C451] text-[#140D04] flex items-center justify-center shrink-0 shadow-[0_0_20px_rgba(217,70,239,0.35)]">
+                    <AudioWaveform className="w-5 h-5" />
+                  </span>
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="font-display text-base font-bold text-white">
+                        Studio Voice Changer Access
+                      </h3>
+                      <span className="px-2 py-0.5 rounded-md bg-fuchsia-500/20 border border-fuchsia-400/40 text-[10px] font-extrabold text-fuchsia-200 uppercase">
+                        Super Admin Exclusive
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#D5CBEF] leading-relaxed">
+                      Grant or revoke live Voice Changer Studio access per user ID. Once enabled on
+                      an ID, that user gets the <strong className="text-[#F5C451]">Voice Changer Studio</strong>{' '}
+                      option inside their Account Settings (Sweet Girl, Honey Soft, Radio RJ, Deep
+                      Velvet, Natural Persona + live voice test).
+                    </p>
+                  </div>
+                </div>
+                <div className="px-3.5 py-2 rounded-xl bg-black/35 border border-white/10 text-center shrink-0">
+                  <p className="text-[10px] uppercase tracking-wider text-[#B8AED1]">Active IDs</p>
+                  <p className="font-mono-num text-xl font-extrabold text-fuchsia-300">
+                    {voiceChangerUsersCount}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-[#9B8FC0] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={voiceSearch}
+                    onChange={(e) => setVoiceSearch(e.target.value)}
+                    placeholder="Search user by Angel ID, @username, name, or email..."
+                    className="w-full min-h-[42px] pl-10 pr-4 rounded-xl bg-[#151026] border border-white/12 text-xs text-white placeholder:text-[#8E83AC] focus:outline-none focus:border-fuchsia-400/70"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setVoiceFilter('all')}
+                    className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                      voiceFilter === 'all'
+                        ? 'bg-[#F5C451] border-[#F5C451] text-[#140D04]'
+                        : 'bg-[#151026] border-white/12 text-[#C8BEE3] hover:text-white'
+                    }`}
+                  >
+                    All Users ({profiles.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setVoiceFilter('enabled')}
+                    className={`min-h-[42px] px-3.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                      voiceFilter === 'enabled'
+                        ? 'bg-fuchsia-500 border-fuchsia-400 text-white'
+                        : 'bg-[#151026] border-white/12 text-[#C8BEE3] hover:text-white'
+                    }`}
+                  >
+                    Enabled ({voiceChangerUsersCount})
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                {filteredVoiceProfiles.slice(0, 100).map((u) => {
+                  const priv = privateMap.get(u.uid);
+                  const enabled = Boolean(u.voiceChangerEnabled);
+                  const isBusy = busyVoiceUid === sanitizeId(u.uid);
+                  return (
+                    <div
+                      key={u.uid}
+                      className={`rounded-2xl border p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition ${
+                        enabled
+                          ? 'bg-[#1D1234] border-fuchsia-400/40'
+                          : 'bg-[#151026] border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <AngelAvatar
+                          src={u.avatarUrl}
+                          name={u.displayName}
+                          size="sm"
+                          frameId={u.activeFrameId}
+                          showBlueTick={hasEffectiveBlueTick(u)}
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <p className="text-xs font-bold text-white truncate">{u.displayName}</p>
+                            <LevelBadge level={u.level || 0} size="sm" />
+                            {enabled && (
+                              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/25 border border-fuchsia-400/45 text-fuchsia-200 text-[10px] font-bold flex items-center gap-1">
+                                <AudioWaveform className="w-3 h-3" />
+                                Active
+                                {u.voiceChangerPreset && u.voiceChangerPreset !== 'off'
+                                  ? ` · ${u.voiceChangerPreset.replace(/_/g, ' ')}`
+                                  : ''}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#9B8FC0] font-mono-num truncate mt-0.5">
+                            @{u.username} · {u.angelId}
+                            {priv?.email ? ` · ${priv.email}` : ''}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggleUserVoiceChanger(u)}
+                        className={`min-h-[42px] px-4 rounded-xl border text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition disabled:opacity-50 ${
+                          enabled
+                            ? 'bg-rose-500/18 hover:bg-rose-500/28 border-rose-400/45 text-rose-200'
+                            : 'bg-gradient-to-r from-fuchsia-500 to-[#F5C451] border-fuchsia-300/40 text-[#140D04] hover:brightness-110'
+                        }`}
+                      >
+                        <AudioWaveform className="w-4 h-4" />
+                        {isBusy
+                          ? 'Saving...'
+                          : enabled
+                          ? 'Disable Voice Changer'
+                          : 'Enable Voice Changer'}
+                      </button>
+                    </div>
+                  );
+                })}
+                {filteredVoiceProfiles.length === 0 && (
                   <p className="text-center text-xs text-[#9B8FC0] py-10">
                     No matching users found.
                   </p>

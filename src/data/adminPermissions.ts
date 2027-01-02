@@ -1,6 +1,7 @@
 export type AdminSectionId =
   | 'overview'
   | 'users'
+  | 'voice_changer'
   | 'admin_access'
   | 'officials'
   | 'moderators'
@@ -176,6 +177,15 @@ export const ADMIN_SECTION_DEFINITIONS: AdminSectionDefinition[] = [
         description: 'Suspend or permanently ban IDs, issue 24h live bans, and send warnings.',
       },
     ],
+  },
+  {
+    id: 'voice_changer',
+    label: 'Voice Changer Access',
+    shortLabel: 'Voice Changer',
+    description: 'Super Admin exclusive: grant or revoke Studio Voice Changer access for specific user IDs.',
+    group: 'core',
+    superAdminOnly: true,
+    permissions: [],
   },
   {
     id: 'admin_access',
