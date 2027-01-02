@@ -841,6 +841,17 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => unsub();
   }, [firebaseUser?.uid]);
 
+  // Ensure Super Admin's own public_profiles document always carries isAngelAdmin: true
+  // so other users see the Angel Live Admin tag on profile visit, broadcast entry, and comments.
+  useEffect(() => {
+    if (!isSuperAdmin || !firebaseUser?.uid) return;
+    if (currentUser.uid !== firebaseUser.uid || currentUser.isAngelAdmin === true) return;
+    void updateDoc(doc(db, 'public_profiles', sanitizeId(firebaseUser.uid)), {
+      isAngelAdmin: true,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
+  }, [isSuperAdmin, firebaseUser?.uid, currentUser.uid, currentUser.isAngelAdmin]);
+
   // Alert user immediately if an Official Moderator or Admin issues a new warning
   useEffect(() => {
     const warningTs = currentUser.lastWarningAt || '';

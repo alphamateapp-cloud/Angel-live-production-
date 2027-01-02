@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { ArrowLeft, Check, Crown, Search, UserCheck, UserPlus, Video, X } from 'lucide-react';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { AngelAvatar } from './AngelAvatar';
+import { StaffRoleBadges } from './VerificationBadges';
 import type { PublicProfile } from '../types/angel';
 
 interface UserSearchModalProps {
@@ -137,10 +138,16 @@ export const UserSearchModal: React.FC<UserSearchModalProps> = ({
                     frameId={user.activeFrameId}
                   />
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <p className="text-sm font-bold text-white truncate">
+                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                      <p className="text-sm font-bold text-white truncate max-w-[160px]">
                         {user.displayName} {isMe ? '(You)' : ''}
                       </p>
+                      <StaffRoleBadges
+                        isAngelAdmin={user.isAngelAdmin}
+                        isAngelOfficial={user.isAngelOfficial}
+                        isOfficialModerator={user.isOfficialModerator}
+                        compact
+                      />
                       {user.vipLevel > 0 && (
                         <span className="inline-flex items-center gap-0.5 text-[11px] font-bold text-[#F5C451] shrink-0">
                           <Crown className="w-3 h-3" />

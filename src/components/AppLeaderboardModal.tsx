@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Building2, Crown, Flame, Gift, Radio, Trophy, Users, X } from 'lucide-react';
 import { formatCompactNumber } from '../data/angelCatalog';
 import { AngelAvatar } from './AngelAvatar';
+import { StaffRoleBadges } from './VerificationBadges';
 import type { Agency, LiveRoom, PublicProfile, RoomContributor } from '../types/angel';
 
 export type LeaderboardInitialTab = 'contributors' | 'creators' | 'rooms' | 'agencies';
@@ -197,7 +198,19 @@ export const AppLeaderboardModal: React.FC<AppLeaderboardModalProps> = ({
                         </div>
                       )}
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-bold text-white truncate">{c.displayName}</p>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <p className="text-sm font-bold text-white truncate max-w-[150px]">
+                            {c.displayName}
+                          </p>
+                          {matchedProfile && (
+                            <StaffRoleBadges
+                              isAngelAdmin={matchedProfile.isAngelAdmin}
+                              isAngelOfficial={matchedProfile.isAngelOfficial}
+                              isOfficialModerator={matchedProfile.isOfficialModerator}
+                              compact
+                            />
+                          )}
+                        </div>
                         <p className="text-[11px] text-[#9B8FC0]">
                           {idx === 0
                             ? 'Top #1 Party Supporter'
@@ -255,7 +268,17 @@ export const AppLeaderboardModal: React.FC<AppLeaderboardModalProps> = ({
                       frameId={u.activeFrameId}
                     />
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-bold text-white truncate">{u.displayName}</p>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className="text-sm font-bold text-white truncate max-w-[150px]">
+                          {u.displayName}
+                        </p>
+                        <StaffRoleBadges
+                          isAngelAdmin={u.isAngelAdmin}
+                          isAngelOfficial={u.isAngelOfficial}
+                          isOfficialModerator={u.isOfficialModerator}
+                          compact
+                        />
+                      </div>
                       <p className="text-[11px] text-[#B8AED1] font-mono-num">
                         Lv.{u.level} · VIP {u.vipLevel}
                         {u.agencyName ? ` · ${u.agencyName}` : ''}

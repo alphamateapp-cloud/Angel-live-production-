@@ -28,7 +28,7 @@ import {
   sortRoomsByTopCriteria,
 } from '../utils/roomRanking';
 import { AngelAvatar } from './AngelAvatar';
-import { KycVerifiedBadge } from './VerificationBadges';
+import { KycVerifiedBadge, StaffRoleBadges } from './VerificationBadges';
 import {
   getEffectiveSuperVipLevel,
   getEffectiveVipLevel,
@@ -196,6 +196,9 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
       displayName: matched?.displayName || room.hostName,
       blueTick: hasEffectiveBlueTick(matched || { level }),
       kycVerified: isKycVerified(matched),
+      isAngelAdmin: Boolean(matched?.isAngelAdmin),
+      isAngelOfficial: Boolean(matched?.isAngelOfficial),
+      isOfficialModerator: Boolean(matched?.isOfficialModerator),
     };
   };
 
@@ -549,10 +552,16 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
                         showBlueTick={host.blueTick}
                       />
                       <div className="min-w-0 flex-1">
-                        <p className="text-[11px] font-semibold text-white truncate flex items-center gap-1">
-                          <span className="truncate">{host.displayName}</span>
+                        <div className="text-[11px] font-semibold text-white flex items-center gap-1 flex-wrap min-w-0">
+                          <span className="truncate max-w-[115px]">{host.displayName}</span>
+                          <StaffRoleBadges
+                            isAngelAdmin={host.isAngelAdmin}
+                            isAngelOfficial={host.isAngelOfficial}
+                            isOfficialModerator={host.isOfficialModerator}
+                            compact
+                          />
                           {host.kycVerified && <KycVerifiedBadge compact />}
-                        </p>
+                        </div>
                         <p className="text-[10px] text-[#D7CEF0] truncate font-mono-num">
                           Lv.{host.level}
                           {host.superVipLevel > 0 ? (

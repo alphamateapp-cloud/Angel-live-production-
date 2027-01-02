@@ -143,6 +143,9 @@ export interface WsChatMessage {
   senderLevel: number;
   senderAvatar: string;
   senderBlueTick: boolean;
+  senderIsAdmin?: boolean;
+  senderIsOfficial?: boolean;
+  senderIsModerator?: boolean;
   entryType: string;
   edited: boolean;
   text: string;
@@ -541,6 +544,9 @@ class RealtimeSocketClient {
     senderLevel?: number;
     senderAvatar?: string;
     senderBlueTick?: boolean;
+    senderIsAdmin?: boolean;
+    senderIsOfficial?: boolean;
+    senderIsModerator?: boolean;
     entryType?: string;
     edited?: boolean;
   }): void {

@@ -1342,15 +1342,64 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 space-y-3">
-              {comments.map((c) => (
-                <div key={c.id} className="flex items-start gap-2.5">
-                  <AngelAvatar src={c.authorAvatar} name={c.authorName} size="xs" />
-                  <div className="min-w-0 flex-1 rounded-2xl bg-white/[0.04] px-3 py-2">
-                    <p className="text-xs font-semibold text-[#F5C451]">{c.authorName}</p>
-                    <p className="text-xs text-[#E8E2F8] mt-0.5 leading-relaxed">{c.text}</p>
+              {comments.map((c) => {
+                const commenterProfile =
+                  allUsers.find((u) => u.uid === c.authorId) ||
+                  (c.authorId === currentUser.uid ? currentUser : null);
+                return (
+                  <div key={c.id} className="flex items-start gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (commenterProfile) {
+                          setCommentsReel(null);
+                          if (commenterProfile.uid === currentUser.uid) {
+                            onOpenMyProfile();
+                          } else {
+                            onVisitProfile(commenterProfile);
+                          }
+                        }
+                      }}
+                      className="shrink-0 cursor-pointer"
+                    >
+                      <AngelAvatar
+                        src={commenterProfile?.avatarUrl || c.authorAvatar}
+                        name={commenterProfile?.displayName || c.authorName}
+                        size="xs"
+                      />
+                    </button>
+                    <div className="min-w-0 flex-1 rounded-2xl bg-white/[0.04] px-3 py-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (commenterProfile) {
+                              setCommentsReel(null);
+                              if (commenterProfile.uid === currentUser.uid) {
+                                onOpenMyProfile();
+                              } else {
+                                onVisitProfile(commenterProfile);
+                              }
+                            }
+                          }}
+                          className="text-xs font-semibold text-[#F5C451] hover:underline cursor-pointer truncate max-w-[160px]"
+                        >
+                          {commenterProfile?.displayName || c.authorName}
+                        </button>
+                        {commenterProfile && (
+                          <StaffRoleBadges
+                            isAngelAdmin={commenterProfile.isAngelAdmin}
+                            isAngelOfficial={commenterProfile.isAngelOfficial}
+                            isOfficialModerator={commenterProfile.isOfficialModerator}
+                            compact
+                          />
+                        )}
+                      </div>
+                      <p className="text-xs text-[#E8E2F8] mt-0.5 leading-relaxed">{c.text}</p>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
               {comments.length === 0 && (
                 <p className="text-center text-xs text-[#9B8FC0] py-8">
                   Be the first to comment on this video.

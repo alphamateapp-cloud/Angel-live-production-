@@ -162,6 +162,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
     coinSellers,
     isSuperAdmin,
     hasAdminAccess,
+    isAngelAdmin,
+    isAngelOfficial,
+    isOfficialModerator,
     reels,
     privateReels,
     incomingCpRequests,
@@ -175,7 +178,48 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   } = useAngelLive();
 
   const isOwnProfile = !viewedProfile || viewedProfile.uid === currentUser.uid;
-  const profile = isOwnProfile ? currentUser : viewedProfile;
+  const [fetchedViewedProfile, setFetchedViewedProfile] = useState<PublicProfile | null>(null);
+  const liveViewedFromUsers = useMemo(
+    () =>
+      !isOwnProfile && viewedProfile
+        ? allUsers.find((u) => u.uid === viewedProfile.uid) || null
+        : null,
+    [isOwnProfile, viewedProfile, allUsers]
+  );
+
+  // Live-fetch visited user's public_profiles doc so Admin / Official / Moderator badges are always fresh
+  useEffect(() => {
+    const targetUid = !isOwnProfile ? viewedProfile?.uid : undefined;
+    if (!targetUid) {
+      setFetchedViewedProfile(null);
+      return;
+    }
+    let cancelled = false;
+    void getDoc(doc(db, 'public_profiles', targetUid))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) {
+          setFetchedViewedProfile(snap.data() as PublicProfile);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [isOwnProfile, viewedProfile?.uid]);
+
+  const profile: PublicProfile = isOwnProfile
+    ? currentUser
+    : fetchedViewedProfile && fetchedViewedProfile.uid === viewedProfile?.uid
+    ? { ...viewedProfile, ...fetchedViewedProfile }
+    : liveViewedFromUsers
+    ? { ...viewedProfile, ...liveViewedFromUsers }
+    : viewedProfile;
+
+  const profileIsAdmin = Boolean(profile.isAngelAdmin || (isOwnProfile && isAngelAdmin));
+  const profileIsOfficial = Boolean(profile.isAngelOfficial || (isOwnProfile && isAngelOfficial));
+  const profileIsMod = Boolean(
+    profile.isOfficialModerator || (isOwnProfile && isOfficialModerator && !isSuperAdmin)
+  );
 
   const coverFileRef = useRef<HTMLInputElement | null>(null);
   const [uploadingCover, setUploadingCover] = useState(false);
@@ -583,17 +627,17 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               </div>
 
               {/* Left-aligned Badges (Angel Admin + Angel Official + Official Moderator + KYC + VIP/SVIP Ribbon) */}
-              {(profile.isAngelAdmin ||
-                profile.isAngelOfficial ||
-                profile.isOfficialModerator ||
+              {(profileIsAdmin ||
+                profileIsOfficial ||
+                profileIsMod ||
                 profileKycVerified ||
                 effectiveVipLevel > 0 ||
                 effectiveSuperVipLevel > 0) && (
                 <div className="mt-2 pl-1 flex items-center flex-wrap gap-1.5">
                   <StaffRoleBadges
-                    isAngelAdmin={profile.isAngelAdmin}
-                    isAngelOfficial={profile.isAngelOfficial}
-                    isOfficialModerator={profile.isOfficialModerator}
+                    isAngelAdmin={profileIsAdmin}
+                    isAngelOfficial={profileIsOfficial}
+                    isOfficialModerator={profileIsMod}
                   />
                   {profileKycVerified && <KycVerifiedBadge />}
                   {effectiveSuperVipLevel > 0 && (

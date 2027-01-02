@@ -372,7 +372,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     name: string;
     avatar: string;
     blueTick: boolean;
-    tier: VipTierConfig;
+    tier: VipTierConfig | null;
+    isAdmin?: boolean;
+    isOfficial?: boolean;
+    isModerator?: boolean;
+    tagline?: string;
   } | null>(null);
   const [transientJoinNotice, setTransientJoinNotice] = useState<{
     id: string;
@@ -383,6 +387,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     vip: number;
     svip: number;
     blueTick: boolean;
+    isAdmin?: boolean;
+    isOfficial?: boolean;
+    isModerator?: boolean;
     text: string;
     isLeft?: boolean;
   } | null>(null);
@@ -501,19 +508,47 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     return map;
   }, [allUsers, fetchedProfiles]);
 
-  // Auto-fetch live public_profiles for Host, all seated Party guests, contributors, and viewers missing from allUsers
-  // so real uploaded DPs ALWAYS show instead of 2-letter initials!
+  const userProfileByIdRef = useRef(userProfileById);
+  userProfileByIdRef.current = userProfileById;
+
+  const myEffectiveIsAdmin = Boolean(currentUser.isAngelAdmin || isAngelAdmin);
+  const myEffectiveIsOfficial = Boolean(currentUser.isAngelOfficial || isAngelOfficial);
+  const myEffectiveIsMod = Boolean(
+    currentUser.isOfficialModerator || (isOfficialModerator && !isSuperAdmin)
+  );
+
+  const resolveStaffFlags = (uid: string, msg?: Partial<RoomMessage>) => {
+    const prof = userProfileByIdRef.current.get(uid);
+    const isMe = uid === currentUser.uid;
+    return {
+      isAdmin: Boolean(msg?.senderIsAdmin || prof?.isAngelAdmin || (isMe && myEffectiveIsAdmin)),
+      isOfficial: Boolean(
+        msg?.senderIsOfficial || prof?.isAngelOfficial || (isMe && myEffectiveIsOfficial)
+      ),
+      isModerator: Boolean(
+        msg?.senderIsModerator || prof?.isOfficialModerator || (isMe && myEffectiveIsMod)
+      ),
+    };
+  };
+
+  // Auto-fetch live public_profiles for Host, seated guests, viewers, commenters, and clicked users missing from allUsers
+  // so real uploaded DPs and Staff Role badges (Admin/Official/Moderator) ALWAYS show!
   useEffect(() => {
     const needed = new Set<string>();
-    const enqueue = (uid?: string) => {
-      if (!uid || userProfileById.has(uid) || fetchedProfileUidsRef.current.has(uid)) return;
+    const enqueue = (uid?: string | null) => {
+      if (!uid || uid === 'system' || userProfileById.has(uid) || fetchedProfileUidsRef.current.has(uid)) {
+        return;
+      }
       needed.add(uid);
     };
     enqueue(room.hostId);
     if (room.pkChallengerId) enqueue(room.pkChallengerId);
+    if (selectedRoomUserUid) enqueue(selectedRoomUserUid);
     room.seats.forEach((s) => enqueue(s.uid));
     (room.contributors || []).slice(0, 10).forEach((c) => enqueue(c.uid));
     roomViewers.slice(0, 20).forEach((v) => enqueue(v.uid));
+    wsRoomViewers.slice(0, 20).forEach((v) => enqueue(v.uid));
+    messages.slice(-30).forEach((m) => enqueue(m.senderId));
 
     if (needed.size === 0) return;
     let cancelled = false;
@@ -533,7 +568,17 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [room.hostId, room.pkChallengerId, room.seats, room.contributors, roomViewers, userProfileById]);
+  }, [
+    room.hostId,
+    room.pkChallengerId,
+    room.seats,
+    room.contributors,
+    roomViewers,
+    wsRoomViewers,
+    messages,
+    selectedRoomUserUid,
+    userProfileById,
+  ]);
 
   // Atomically remove current guest from their Party seat whenever they leave, get kicked, or close the tab
   const removeMyPartySeat = useCallback(async () => {
@@ -1783,6 +1828,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     vip: number;
     svip: number;
     blueTick: boolean;
+    isAdmin?: boolean;
+    isOfficial?: boolean;
+    isModerator?: boolean;
     text: string;
     isLeft?: boolean;
   }) => {
@@ -1955,6 +2003,10 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             .reverse();
 
           for (const msg of addedMessages) {
+            const staffFlags = resolveStaffFlags(msg.senderId, msg);
+            const hasStaffRole =
+              staffFlags.isAdmin || staffFlags.isOfficial || staffFlags.isModerator;
+
             if (
               (msg.entryType === 'vip' || msg.entryType === 'svip') &&
               !seenEntryIdsRef.current.has(msg.id)
@@ -1964,14 +2016,24 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 msg.entryType === 'svip' && (msg.senderSuperVip || 0) > 0
                   ? getSuperVipTierConfig(msg.senderSuperVip || 1)
                   : getVipTierConfig(msg.senderVip || 1);
-              if (tier) {
+              if (tier || hasStaffRole) {
                 setActiveEntryBanner({
                   id: msg.id,
                   uid: msg.senderId,
                   name: msg.senderName,
                   avatar: msg.senderAvatar || '',
                   blueTick: Boolean(msg.senderBlueTick),
-                  tier,
+                  tier: tier || null,
+                  isAdmin: staffFlags.isAdmin,
+                  isOfficial: staffFlags.isOfficial,
+                  isModerator: staffFlags.isModerator,
+                  tagline: tier
+                    ? tier.entryTagline
+                    : staffFlags.isAdmin
+                    ? 'Angel Live Admin entered the broadcast'
+                    : staffFlags.isOfficial
+                    ? 'Angel Live Official entered the broadcast'
+                    : 'Official Moderator entered the broadcast',
                 });
               }
               if (room.type === 'party') {
@@ -1982,6 +2044,24 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               !seenEntryIdsRef.current.has(msg.id)
             ) {
               seenEntryIdsRef.current.add(msg.id);
+              if (msg.entryType === 'normal' && hasStaffRole) {
+                setActiveEntryBanner({
+                  id: msg.id,
+                  uid: msg.senderId,
+                  name: msg.senderName,
+                  avatar: msg.senderAvatar || '',
+                  blueTick: Boolean(msg.senderBlueTick),
+                  tier: null,
+                  isAdmin: staffFlags.isAdmin,
+                  isOfficial: staffFlags.isOfficial,
+                  isModerator: staffFlags.isModerator,
+                  tagline: staffFlags.isAdmin
+                    ? 'Angel Live Admin entered the broadcast'
+                    : staffFlags.isOfficial
+                    ? 'Angel Live Official entered the broadcast'
+                    : 'Official Moderator entered the broadcast',
+                });
+              }
               showTransientJoinNotice({
                 id: msg.id,
                 uid: msg.senderId,
@@ -1991,6 +2071,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 vip: msg.senderVip || 0,
                 svip: msg.senderSuperVip || 0,
                 blueTick: Boolean(msg.senderBlueTick),
+                isAdmin: staffFlags.isAdmin,
+                isOfficial: staffFlags.isOfficial,
+                isModerator: staffFlags.isModerator,
                 text: msg.text || (msg.entryType === 'left' ? 'left the room' : 'joined the room'),
                 isLeft: msg.entryType === 'left',
               });
@@ -2095,17 +2178,29 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
     const joinMsgId = sanitizeId(`join_${Date.now()}_${currentUser.uid.slice(0, 6)}`);
     const activeTier = svipTier || vipTier;
+    const myHasStaffRole = myEffectiveIsAdmin || myEffectiveIsOfficial || myEffectiveIsMod;
+    const staffTagline = myEffectiveIsAdmin
+      ? 'Angel Live Admin entered the broadcast'
+      : myEffectiveIsOfficial
+      ? 'Angel Live Official entered the broadcast'
+      : 'Official Moderator entered the broadcast';
+
     seenEntryIdsRef.current.add(joinMsgId);
-    if (activeTier) {
+    if (activeTier || myHasStaffRole) {
       setActiveEntryBanner({
         id: joinMsgId,
         uid: currentUser.uid,
         name: currentUser.displayName || 'Angel User',
         avatar: currentUser.avatarUrl || '',
         blueTick: myBlueTick,
-        tier: activeTier,
+        tier: activeTier || null,
+        isAdmin: myEffectiveIsAdmin,
+        isOfficial: myEffectiveIsOfficial,
+        isModerator: myEffectiveIsMod,
+        tagline: activeTier ? activeTier.entryTagline : staffTagline,
       });
-    } else {
+    }
+    if (!activeTier) {
       showTransientJoinNotice({
         id: joinMsgId,
         uid: currentUser.uid,
@@ -2115,6 +2210,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         vip: myVip,
         svip: mySvip,
         blueTick: myBlueTick,
+        isAdmin: myEffectiveIsAdmin,
+        isOfficial: myEffectiveIsOfficial,
+        isModerator: myEffectiveIsMod,
         text: joinText,
       });
     }
@@ -2138,6 +2236,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: currentUser.level || 1,
       senderAvatar: avatarForMsg,
       senderBlueTick: myBlueTick,
+      senderIsAdmin: myEffectiveIsAdmin,
+      senderIsOfficial: myEffectiveIsOfficial,
+      senderIsModerator: myEffectiveIsMod,
       entryType,
       text: clampString(joinText, 300),
       giftId: '',
@@ -2146,7 +2247,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }).catch(() => {
       // Non-blocking room join announcement
     });
-  }, [firebaseUser, room.id, currentUser]);
+  }, [
+    firebaseUser,
+    room.id,
+    currentUser,
+    myEffectiveIsAdmin,
+    myEffectiveIsOfficial,
+    myEffectiveIsMod,
+  ]);
 
   // Post a "left the room" notice, immediately release Party seat, & clear viewer presence when leaving
   const postLeaveNotice = () => {
@@ -2172,6 +2280,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: currentUser.level || 1,
       senderAvatar: avatarForMsg,
       senderBlueTick: hasEffectiveBlueTick(currentUser),
+      senderIsAdmin: myEffectiveIsAdmin,
+      senderIsOfficial: myEffectiveIsOfficial,
+      senderIsModerator: myEffectiveIsMod,
       entryType: 'left',
       text: 'left the room',
       giftId: '',
@@ -2250,9 +2361,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: currentUser.level || 1,
       senderAvatar: avatarForMsg,
       senderBlueTick: hasEffectiveBlueTick(currentUser),
-      senderIsModerator: Boolean(currentUser.isOfficialModerator || isOfficialModerator && !isSuperAdmin),
-      senderIsOfficial: Boolean(currentUser.isAngelOfficial || isAngelOfficial),
-      senderIsAdmin: Boolean(currentUser.isAngelAdmin || isAngelAdmin),
+      senderIsModerator: myEffectiveIsMod,
+      senderIsOfficial: myEffectiveIsOfficial,
+      senderIsAdmin: myEffectiveIsAdmin,
       entryType: '',
       edited: false,
       text: clean,
@@ -2270,6 +2381,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderLevel: newMsg.senderLevel,
       senderAvatar: newMsg.senderAvatar,
       senderBlueTick: newMsg.senderBlueTick,
+      senderIsAdmin: newMsg.senderIsAdmin,
+      senderIsOfficial: newMsg.senderIsOfficial,
+      senderIsModerator: newMsg.senderIsModerator,
       entryType: '',
       edited: false,
     });
@@ -2768,7 +2882,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       ? hasEffectiveBlueTick(prof)
       : Boolean(liveEntry?.blueTick ?? recentMsg?.senderBlueTick);
 
-    const fallbackProfile: PublicProfile = prof || {
+    const resolvedStaff = resolveStaffFlags(uid, recentMsg);
+    const baseProfile: PublicProfile = prof || {
       uid,
       angelId: `AG-${uid.slice(0, 6).toUpperCase()}`,
       username:
@@ -2801,6 +2916,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       charmPoints: 0,
       followingIds: [],
       blockedIds: [],
+    };
+    const fallbackProfile: PublicProfile = {
+      ...baseProfile,
+      isAngelAdmin: resolvedStaff.isAdmin,
+      isAngelOfficial: resolvedStaff.isOfficial,
+      isOfficialModerator: resolvedStaff.isModerator,
     };
 
     return {
@@ -3605,12 +3726,17 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   <p className="text-[11px] sm:text-xs font-bold text-white truncate">
                     {room.hostName}
                   </p>
-                  <StaffRoleBadges
-                    isAngelAdmin={hostProfile?.isAngelAdmin}
-                    isAngelOfficial={hostProfile?.isAngelOfficial}
-                    isOfficialModerator={hostProfile?.isOfficialModerator}
-                    compact
-                  />
+                  {(() => {
+                    const hostStaff = resolveStaffFlags(room.hostId);
+                    return (
+                      <StaffRoleBadges
+                        isAngelAdmin={hostStaff.isAdmin}
+                        isAngelOfficial={hostStaff.isOfficial}
+                        isOfficialModerator={hostStaff.isModerator}
+                        compact
+                      />
+                    );
+                  })()}
                   {isKycVerified(hostProfile) && <KycVerifiedBadge compact />}
                 </div>
                 <p className="text-[9.5px] text-[#E4DCF5] font-mono-num flex items-center gap-1 leading-tight">
@@ -3835,58 +3961,91 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           </div>
         )}
 
-        {/* Special Animated VIP / Super VIP Room Entry Ribbon Banner */}
+        {/* Special Animated VIP / Super VIP / Staff (Admin, Official, Moderator) Room Entry Ribbon Banner */}
         <AnimatePresence>
-          {activeEntryBanner && (
-            <motion.div
-              key={activeEntryBanner.id}
-              initial={{ opacity: 0, x: -70, scale: 0.94 }}
-              animate={{ opacity: 1, x: 0, scale: 1 }}
-              exit={{ opacity: 0, x: 70, scale: 0.96 }}
-              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="absolute top-14 left-2.5 right-2.5 z-30 pointer-events-none"
-            >
-              <button
-                type="button"
-                onClick={() => openRoomUserCard(activeEntryBanner.uid)}
-                style={{
-                  background: activeEntryBanner.tier.ribbonGradient,
-                  borderColor: activeEntryBanner.tier.borderHex,
-                  boxShadow: `0 10px 30px ${activeEntryBanner.tier.glowRgba}`,
-                }}
-                className="pointer-events-auto max-w-sm w-full text-left rounded-2xl border px-3 py-1.5 flex items-center gap-2 relative overflow-hidden cursor-pointer"
+          {activeEntryBanner && (() => {
+            const staffGradient = activeEntryBanner.isAdmin
+              ? 'linear-gradient(95deg, #3B0764 0%, #7E22CE 52%, #D97706 100%)'
+              : activeEntryBanner.isOfficial
+              ? 'linear-gradient(95deg, #082F49 0%, #0284C7 55%, #D97706 100%)'
+              : 'linear-gradient(95deg, #064E3B 0%, #047857 55%, #B45309 100%)';
+            const staffBorder = activeEntryBanner.isAdmin
+              ? '#F5C451'
+              : activeEntryBanner.isOfficial
+              ? '#7DD3FC'
+              : '#34D399';
+            const staffGlow = activeEntryBanner.isAdmin
+              ? 'rgba(245,196,81,0.45)'
+              : activeEntryBanner.isOfficial
+              ? 'rgba(56,189,248,0.45)'
+              : 'rgba(16,185,129,0.45)';
+            const bgGradient = activeEntryBanner.tier?.ribbonGradient || staffGradient;
+            const borderHex = activeEntryBanner.tier?.borderHex || staffBorder;
+            const glowRgba = activeEntryBanner.tier?.glowRgba || staffGlow;
+            const textColor = activeEntryBanner.tier?.textColor || '#FFFBEB';
+            const bannerTagline =
+              activeEntryBanner.tagline ||
+              activeEntryBanner.tier?.entryTagline ||
+              'entered the broadcast';
+            return (
+              <motion.div
+                key={activeEntryBanner.id}
+                initial={{ opacity: 0, x: -70, scale: 0.94 }}
+                animate={{ opacity: 1, x: 0, scale: 1 }}
+                exit={{ opacity: 0, x: 70, scale: 0.96 }}
+                transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                className="absolute top-14 left-2.5 right-2.5 z-30 pointer-events-none"
               >
-                <span
-                  aria-hidden="true"
-                  className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/25 to-transparent"
-                />
-                <AngelAvatar
-                  src={activeEntryBanner.avatar}
-                  name={activeEntryBanner.name}
-                  size="xs"
-                  frameId={activeEntryBanner.tier.frameId}
-                  showBlueTick={activeEntryBanner.blueTick}
-                />
-                <div className="min-w-0 flex-1 relative z-10">
-                  <div className="flex items-center gap-1 flex-wrap">
-                    <VipRibbonBadge tierOverride={activeEntryBanner.tier} size="xs" />
-                    <span
-                      style={{ color: activeEntryBanner.tier.textColor }}
-                      className="text-[11px] font-extrabold truncate"
+                <button
+                  type="button"
+                  onClick={() => openRoomUserCard(activeEntryBanner.uid)}
+                  style={{
+                    background: bgGradient,
+                    borderColor: borderHex,
+                    boxShadow: `0 10px 30px ${glowRgba}`,
+                  }}
+                  className="pointer-events-auto max-w-sm w-full text-left rounded-2xl border px-3 py-1.5 flex items-center gap-2 relative overflow-hidden cursor-pointer"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 bg-gradient-to-r from-transparent via-white/25 to-transparent"
+                  />
+                  <AngelAvatar
+                    src={activeEntryBanner.avatar}
+                    name={activeEntryBanner.name}
+                    size="xs"
+                    frameId={activeEntryBanner.tier?.frameId}
+                    showBlueTick={activeEntryBanner.blueTick}
+                  />
+                  <div className="min-w-0 flex-1 relative z-10">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {activeEntryBanner.tier && (
+                        <VipRibbonBadge tierOverride={activeEntryBanner.tier} size="xs" />
+                      )}
+                      <span
+                        style={{ color: textColor }}
+                        className="text-[11px] font-extrabold truncate max-w-[130px]"
+                      >
+                        {activeEntryBanner.name}
+                      </span>
+                      <StaffRoleBadges
+                        isAngelAdmin={activeEntryBanner.isAdmin}
+                        isAngelOfficial={activeEntryBanner.isOfficial}
+                        isOfficialModerator={activeEntryBanner.isModerator}
+                        compact
+                      />
+                    </div>
+                    <p
+                      style={{ color: textColor }}
+                      className="text-[9px] font-semibold opacity-95 truncate"
                     >
-                      {activeEntryBanner.name}
-                    </span>
+                      {bannerTagline}
+                    </p>
                   </div>
-                  <p
-                    style={{ color: activeEntryBanner.tier.textColor }}
-                    className="text-[9px] font-semibold opacity-95 truncate"
-                  >
-                    {activeEntryBanner.tier.entryTagline}
-                  </p>
-                </div>
-              </button>
-            </motion.div>
-          )}
+                </button>
+              </motion.div>
+            );
+          })()}
         </AnimatePresence>
 
         {/* SOLO LIVE 1v1 CO-HOST & 5-MINUTE PK SPLIT-SCREEN STAGE (Starts below top header, 52dvh height) */}
@@ -4246,7 +4405,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                       </span>
                     </button>
 
-                    <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[116px]">
+                    <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[136px]">
                       <span className="text-[10px] font-bold text-white truncate drop-shadow">
                         {hostSeatData.displayName}
                       </span>
@@ -4259,6 +4418,18 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                         <span>{formatCompactNumber(hostSeatData.giftsReceived || 0)}</span>
                       </button>
                     </div>
+                    {(() => {
+                      const hf = resolveStaffFlags(hostSeatData.uid);
+                      return (
+                        <StaffRoleBadges
+                          isAngelAdmin={hf.isAdmin}
+                          isAngelOfficial={hf.isOfficial}
+                          isOfficialModerator={hf.isModerator}
+                          compact
+                          className="mt-0.5 justify-center scale-[0.82] origin-top"
+                        />
+                      );
+                    })()}
                   </div>
 
                   {/* Dedicated Top VIP Seat (seatIndex 17 — Host-Assigned Only, Nobody Can Self-Sit) */}
@@ -4354,19 +4525,33 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                         </button>
 
                         {vipOccupant ? (
-                          <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[116px]">
-                            <span className="text-[10px] font-bold text-[#FDE047] truncate drop-shadow">
-                              {isMyVipSeat ? `${vipName.split(' ')[0]} (You)` : vipName}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => openPartyGiftFor(vipOccupant.uid)}
-                              className="px-1.5 py-[1px] rounded-md bg-black/45 backdrop-blur-sm border border-[#F5C451]/45 flex items-center gap-0.5 text-[9px] font-mono-num font-bold text-[#F5C451] cursor-pointer shrink-0"
-                            >
-                              <Gift className="w-2.5 h-2.5" />
-                              <span>{formatCompactNumber(vipOccupant.giftsReceived || 0)}</span>
-                            </button>
-                          </div>
+                          <>
+                            <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[136px]">
+                              <span className="text-[10px] font-bold text-[#FDE047] truncate drop-shadow">
+                                {isMyVipSeat ? `${vipName.split(' ')[0]} (You)` : vipName}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => openPartyGiftFor(vipOccupant.uid)}
+                                className="px-1.5 py-[1px] rounded-md bg-black/45 backdrop-blur-sm border border-[#F5C451]/45 flex items-center gap-0.5 text-[9px] font-mono-num font-bold text-[#F5C451] cursor-pointer shrink-0"
+                              >
+                                <Gift className="w-2.5 h-2.5" />
+                                <span>{formatCompactNumber(vipOccupant.giftsReceived || 0)}</span>
+                              </button>
+                            </div>
+                            {(() => {
+                              const vf = resolveStaffFlags(vipOccupant.uid);
+                              return (
+                                <StaffRoleBadges
+                                  isAngelAdmin={vf.isAdmin}
+                                  isAngelOfficial={vf.isOfficial}
+                                  isOfficialModerator={vf.isModerator}
+                                  compact
+                                  className="mt-0.5 justify-center scale-[0.82] origin-top"
+                                />
+                              );
+                            })()}
+                          </>
                         ) : (
                           <span className="mt-0.5 text-[9.5px] font-semibold text-[#F5C451] drop-shadow">
                             {isHost ? 'Tap to Assign' : 'Host VIP Only'}
@@ -4566,7 +4751,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
                       {/* Occupant Name or Seat Label */}
                       <span
-                        className={`mt-0.5 text-[9px] sm:text-[10px] font-semibold truncate max-w-[70px] drop-shadow ${
+                        className={`mt-0.5 text-[9px] sm:text-[10px] font-semibold truncate max-w-[74px] drop-shadow ${
                           occupant
                             ? 'text-white'
                             : isSeatLocked
@@ -4582,6 +4767,18 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                             : occupant.displayName
                           : seatLabel}
                       </span>
+                      {occupant && (() => {
+                        const sf = resolveStaffFlags(occupant.uid);
+                        return (
+                          <StaffRoleBadges
+                            isAngelAdmin={sf.isAdmin}
+                            isAngelOfficial={sf.isOfficial}
+                            isOfficialModerator={sf.isModerator}
+                            compact
+                            className="justify-center scale-[0.76] origin-top -my-0.5"
+                          />
+                        );
+                      })()}
 
                       {/* Compact Per-Seat Gift Counter or Status */}
                       {occupant ? (
@@ -4764,54 +4961,76 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
         {/* LOWER ~40% TRANSPARENT LIVE COMMENTS ONLY (Zero gift spam, transient 5.5s join notice above) */}
         <section className="flex-1 min-h-0 flex flex-col justify-end overflow-hidden px-2.5 sm:px-4 pb-1 gap-1.5">
-          {/* Transient 5.5s Normal User Join/Leave Notice (auto-disappears, never clogs comments) */}
+          {/* Transient 5.5s User Join/Leave Notice (with Admin / Official / Moderator Tags) */}
           <AnimatePresence>
-            {transientJoinNotice && (
-              <motion.button
-                key={transientJoinNotice.id}
-                type="button"
-                initial={{ opacity: 0, x: -24 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 24 }}
-                transition={{ duration: 0.28 }}
-                onClick={() => openRoomUserCard(transientJoinNotice.uid)}
-                className={`w-fit max-w-[92%] rounded-2xl px-2.5 py-1 backdrop-blur-md border text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 ${
-                  transientJoinNotice.isLeft
-                    ? 'bg-rose-950/55 border-rose-400/30 text-rose-100/95'
-                    : 'bg-black/48 border-[#C084FC]/35 text-white/95'
-                }`}
-              >
-                {transientJoinNotice.avatar ? (
-                  <img
-                    src={transientJoinNotice.avatar}
-                    alt={transientJoinNotice.name}
-                    referrerPolicy="no-referrer"
-                    className="w-5 h-5 rounded-full object-cover border border-white/25 shrink-0"
-                  />
-                ) : (
-                  <div className="w-5 h-5 rounded-full bg-[#241A42] border border-white/25 flex items-center justify-center text-[8px] font-bold text-[#F5C451] shrink-0">
-                    {getInitials(transientJoinNotice.name)}
+            {transientJoinNotice && (() => {
+              const joinStaff = resolveStaffFlags(transientJoinNotice.uid, {
+                senderIsAdmin: transientJoinNotice.isAdmin,
+                senderIsOfficial: transientJoinNotice.isOfficial,
+                senderIsModerator: transientJoinNotice.isModerator,
+              });
+              const isStaffNotice =
+                !transientJoinNotice.isLeft &&
+                (joinStaff.isAdmin || joinStaff.isOfficial || joinStaff.isModerator);
+              return (
+                <motion.button
+                  key={transientJoinNotice.id}
+                  type="button"
+                  initial={{ opacity: 0, x: -24 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 24 }}
+                  transition={{ duration: 0.28 }}
+                  onClick={() => openRoomUserCard(transientJoinNotice.uid)}
+                  className={`w-fit max-w-[94%] rounded-2xl px-2.5 py-1 backdrop-blur-md border text-[11px] flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                    transientJoinNotice.isLeft
+                      ? 'bg-rose-950/55 border-rose-400/30 text-rose-100/95'
+                      : isStaffNotice
+                      ? joinStaff.isAdmin
+                        ? 'bg-gradient-to-r from-[#3B0764]/85 via-[#581C87]/80 to-[#92400E]/75 border-[#F5C451]/70 text-[#FFFBEB] shadow-[0_4px_16px_rgba(245,196,81,0.3)]'
+                        : joinStaff.isOfficial
+                        ? 'bg-gradient-to-r from-[#082F49]/85 via-[#0369A1]/80 to-[#92400E]/70 border-sky-300/70 text-white shadow-[0_4px_16px_rgba(56,189,248,0.3)]'
+                        : 'bg-gradient-to-r from-[#064E3B]/85 via-[#047857]/80 to-[#92400E]/70 border-emerald-400/70 text-[#ECFDF5] shadow-[0_4px_16px_rgba(16,185,129,0.3)]'
+                      : 'bg-black/48 border-[#C084FC]/35 text-white/95'
+                  }`}
+                >
+                  {transientJoinNotice.avatar ? (
+                    <img
+                      src={transientJoinNotice.avatar}
+                      alt={transientJoinNotice.name}
+                      referrerPolicy="no-referrer"
+                      className="w-5 h-5 rounded-full object-cover border border-white/25 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-5 h-5 rounded-full bg-[#241A42] border border-white/25 flex items-center justify-center text-[8px] font-bold text-[#F5C451] shrink-0">
+                      {getInitials(transientJoinNotice.name)}
+                    </div>
+                  )}
+                  <div className="flex items-center gap-1 flex-wrap min-w-0">
+                    <span className="font-bold text-[#F5C451] inline-flex items-center gap-0.5 truncate max-w-[115px]">
+                      {transientJoinNotice.name}
+                      {transientJoinNotice.blueTick && <BlueTickBadge size="xs" />}
+                    </span>
+                    <StaffRoleBadges
+                      isAngelAdmin={joinStaff.isAdmin}
+                      isAngelOfficial={joinStaff.isOfficial}
+                      isOfficialModerator={joinStaff.isModerator}
+                      compact
+                    />
+                    <span className="px-1 py-[0.5px] rounded bg-[#9B5CFF]/40 text-[#F1E8FF] text-[8px] font-bold font-mono-num">
+                      Lv.{transientJoinNotice.level}
+                    </span>
+                    {transientJoinNotice.svip > 0 ? (
+                      <VipRibbonBadge superVipLevel={transientJoinNotice.svip} size="xs" />
+                    ) : transientJoinNotice.vip > 0 ? (
+                      <VipRibbonBadge vipLevel={transientJoinNotice.vip} size="xs" />
+                    ) : null}
+                    <span className={transientJoinNotice.isLeft ? 'text-rose-200' : 'text-white/90'}>
+                      {transientJoinNotice.text}
+                    </span>
                   </div>
-                )}
-                <div className="flex items-center gap-1 flex-wrap min-w-0">
-                  <span className="font-bold text-[#F5C451] inline-flex items-center gap-0.5 truncate max-w-[110px]">
-                    {transientJoinNotice.name}
-                    {transientJoinNotice.blueTick && <BlueTickBadge size="xs" />}
-                  </span>
-                  <span className="px-1 py-[0.5px] rounded bg-[#9B5CFF]/40 text-[#F1E8FF] text-[8px] font-bold font-mono-num">
-                    Lv.{transientJoinNotice.level}
-                  </span>
-                  {transientJoinNotice.svip > 0 ? (
-                    <VipRibbonBadge superVipLevel={transientJoinNotice.svip} size="xs" />
-                  ) : transientJoinNotice.vip > 0 ? (
-                    <VipRibbonBadge vipLevel={transientJoinNotice.vip} size="xs" />
-                  ) : null}
-                  <span className={transientJoinNotice.isLeft ? 'text-rose-200' : 'text-white/90'}>
-                    {transientJoinNotice.text}
-                  </span>
-                </div>
-              </motion.button>
-            )}
+                </motion.button>
+              );
+            })()}
           </AnimatePresence>
 
           <div className="max-h-full overflow-y-auto space-y-1.5 pr-0.5">
@@ -4823,10 +5042,10 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               const canDelete =
                 m.senderId !== 'system' &&
                 (isMine || isHost || isSuperAdmin || hasModPower('mod.clear_chat'));
-              const senderProf = userProfileById.get(m.senderId);
-              const isSenderAdmin = Boolean(m.senderIsAdmin || senderProf?.isAngelAdmin);
-              const isSenderOfficial = Boolean(m.senderIsOfficial || senderProf?.isAngelOfficial);
-              const isSenderMod = Boolean(m.senderIsModerator || senderProf?.isOfficialModerator);
+              const senderStaff = resolveStaffFlags(m.senderId, m);
+              const isSenderAdmin = senderStaff.isAdmin;
+              const isSenderOfficial = senderStaff.isOfficial;
+              const isSenderMod = senderStaff.isModerator;
 
               // Regular Comment Row: DP + Name + Staff Tags + Level + VIP/SVIP on top, comment text below
               const isEditingThis = editingMsgId === m.id;
@@ -5713,12 +5932,17 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           <p className="text-xs font-bold text-white truncate max-w-[140px]">
                             {p.displayName}
                           </p>
-                          <StaffRoleBadges
-                            isAngelAdmin={userProfileById.get(p.uid)?.isAngelAdmin}
-                            isAngelOfficial={userProfileById.get(p.uid)?.isAngelOfficial}
-                            isOfficialModerator={userProfileById.get(p.uid)?.isOfficialModerator}
-                            compact
-                          />
+                          {(() => {
+                            const pf = resolveStaffFlags(p.uid);
+                            return (
+                              <StaffRoleBadges
+                                isAngelAdmin={pf.isAdmin}
+                                isAngelOfficial={pf.isOfficial}
+                                isOfficialModerator={pf.isModerator}
+                                compact
+                              />
+                            );
+                          })()}
                           <span className="px-1.5 py-[0.5px] rounded bg-[#9B5CFF]/35 text-[#F1E8FF] text-[9px] font-bold font-mono-num">
                             Lv.{p.level}
                           </span>
