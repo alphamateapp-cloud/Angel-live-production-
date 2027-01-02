@@ -1023,9 +1023,10 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
 
   const handleSendReelGift = async (gift: StoreGiftItem) => {
     if (!giftReel) return;
-    const ok = await sendGiftToReel(giftReel, gift);
-    if (!ok) return;
+    const targetReel = giftReel;
     setGiftReel(null);
+    const ok = await sendGiftToReel(targetReel, gift);
+    if (!ok) return;
     if (giftBurstTimerRef.current) {
       window.clearTimeout(giftBurstTimerRef.current);
     }

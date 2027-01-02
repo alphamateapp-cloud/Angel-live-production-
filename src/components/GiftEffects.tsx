@@ -842,20 +842,17 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
   const totalSendCost = selectedGift ? selectedGift.price * recipientCount : 0;
   const canSendSelected = Boolean(selectedGift && coins >= totalSendCost);
 
-  const handleSendSingleClick = async () => {
+  const handleSendSingleClick = () => {
     if (!selectedGift || coins < totalSendCost || sendingSingle) return;
+    const giftToSend = selectedGift;
+    const targetsToSend = hasPartyRecipients ? [...effectiveSelectedUids] : undefined;
     setSendingSingle(true);
-    try {
-      const result = await onSend(
-        selectedGift,
-        hasPartyRecipients ? effectiveSelectedUids : undefined
-      );
-      if (result !== false) {
-        onClose();
-      }
-    } finally {
-      setSendingSingle(false);
-    }
+    void Promise.resolve(onSend(giftToSend, targetsToSend))
+      .catch(() => undefined)
+      .finally(() => {
+        setSendingSingle(false);
+      });
+    onClose();
   };
 
   return (

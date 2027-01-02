@@ -2423,24 +2423,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       return false;
     }
 
-    let sentAny = false;
-    for (const uid of targetUids) {
-      const ok = await sendGiftInRoom(
-        room,
-        gift,
-        pkSide,
-        room.type === 'party' ? uid : undefined,
-        1
-      );
-      if (ok) sentAny = true;
-    }
-    if (!sentAny) return false;
-
-    broadcastGiftRealtime(gift, 1, targetUids);
+    // Close the Gift Drawer immediately on Send so the user can watch the animation
+    // and tap the external circular Combo button right away without manual dismissal.
     setGiftTrayOpen(false);
 
-    // Reveal circular external Combo button (up to ×1000) if user still has coins for another hit
-    if (privateUser.coins - totalCost >= totalCost) {
+    const canContinueCombo = privateUser.coins - totalCost >= totalCost;
+    if (canContinueCombo) {
       setStageCombo({
         gift,
         pkSide,
@@ -2451,6 +2439,25 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     } else {
       setStageCombo(null);
     }
+
+    const results = await Promise.all(
+      targetUids.map((uid) =>
+        sendGiftInRoom(
+          room,
+          gift,
+          pkSide,
+          room.type === 'party' ? uid : undefined,
+          1
+        )
+      )
+    );
+    const sentAny = results.some(Boolean);
+    if (!sentAny) {
+      setStageCombo(null);
+      return false;
+    }
+
+    broadcastGiftRealtime(gift, 1, targetUids);
     return true;
   };
 
@@ -2485,18 +2492,18 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     resetStageComboTimer();
 
     void (async () => {
-      let sentAny = false;
-      for (const uid of targetUids) {
-        const ok = await sendGiftInRoom(
-          room,
-          stageCombo.gift,
-          stageCombo.pkSide,
-          room.type === 'party' ? uid : undefined,
-          nextCount
-        );
-        if (ok) sentAny = true;
-      }
-      if (sentAny) {
+      const results = await Promise.all(
+        targetUids.map((uid) =>
+          sendGiftInRoom(
+            room,
+            stageCombo.gift,
+            stageCombo.pkSide,
+            room.type === 'party' ? uid : undefined,
+            nextCount
+          )
+        )
+      );
+      if (results.some(Boolean)) {
         broadcastGiftRealtime(stageCombo.gift, nextCount, targetUids);
       }
     })();
@@ -5454,6 +5461,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             setHostControlsInviteSeat(null);
           }}
           room={room}
+          hostLevel={currentUser.level}
           allUsers={allUsers}
           roomViewers={roomViewers}
           messages={messages}

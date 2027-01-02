@@ -59,6 +59,7 @@ interface PartyHostControlsModalProps {
   open: boolean;
   onClose: () => void;
   room: LiveRoom;
+  hostLevel?: number;
   allUsers: PublicProfile[];
   roomViewers: RoomViewer[];
   messages: RoomMessage[];
@@ -89,6 +90,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   open,
   onClose,
   room,
+  hostLevel,
   allUsers,
   roomViewers,
   messages,
@@ -572,8 +574,25 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     }
   };
 
+  const resolvedHostLevel = Math.max(
+    0,
+    Math.floor(
+      typeof hostLevel === 'number'
+        ? hostLevel
+        : profileByUid.get(room.hostId)?.level ?? 0
+    )
+  );
+  const isSixteenUnlocked = resolvedHostLevel >= 15;
+
   const handleSwitchSeatCapacity = async (targetCapacity: 8 | 16) => {
     if (capacity === targetCapacity) return;
+    if (targetCapacity === 16 && !isSixteenUnlocked) {
+      showToast(
+        `Reach Level 15 to unlock 16 Seats (Your Level: Lv.${resolvedHostLevel})`,
+        'info'
+      );
+      return;
+    }
     const nextSeats =
       targetCapacity === 8
         ? room.seats.filter((s) => s.seatIndex <= 8 || s.seatIndex === VIP_SEAT_INDEX)
@@ -1169,37 +1188,63 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
               {/* Live Seat Capacity Switcher (8 Seats <-> 16 Seats) */}
               {room.type === 'party' && (
                 <div className="rounded-2xl bg-gradient-to-r from-[#9B5CFF]/14 to-[#F5C451]/14 border border-[#F5C451]/35 p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-xs font-bold text-white flex items-center gap-1.5">
                         <LayoutGrid className="w-3.5 h-3.5 text-[#F5C451]" />
                         Party Seat Layout (Shift Live)
                       </p>
                       <p className="text-[10px] text-[#C8BEE3] mt-0.5">
-                        Switch between 8 and 16 guest seats anytime without ending your broadcast.
+                        {isSixteenUnlocked
+                          ? 'Switch between 8 and 16 guest seats anytime without ending your broadcast.'
+                          : '8 guest seats are available now. Reach Level 15 to unlock 16 guest seats.'}
                       </p>
                     </div>
+                    <span className="shrink-0 px-2 py-0.5 rounded-full bg-black/40 border border-[#F5C451]/35 text-[10px] font-bold text-[#F5C451]">
+                      Lv.{resolvedHostLevel}
+                    </span>
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     {([8, 16] as const).map((cap) => {
                       const active = capacity === cap;
+                      const locked = cap === 16 && !isSixteenUnlocked;
                       return (
                         <button
                           key={cap}
                           type="button"
                           disabled={busyKey === `cap_${cap}`}
                           onClick={() => void handleSwitchSeatCapacity(cap)}
-                          className={`min-h-[42px] rounded-xl text-xs font-extrabold border transition-all cursor-pointer ${
-                            active
+                          className={`min-h-[46px] px-2.5 py-1.5 rounded-xl text-xs font-extrabold border transition-all cursor-pointer flex flex-col items-center justify-center ${
+                            locked
+                              ? 'bg-black/30 text-white/55 border-white/10 opacity-85 hover:border-[#F5C451]/35'
+                              : active
                               ? 'bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] border-[#F5C451] shadow'
                               : 'bg-black/35 text-white/85 border-white/12 hover:border-[#F5C451]/50'
                           }`}
                         >
-                          {cap} Seats {active ? '· Active' : ''}
+                          <span className="flex items-center gap-1">
+                            {locked && <Lock className="w-3.5 h-3.5 text-[#F5C451]" />}
+                            <span>
+                              {cap} Seats {active ? '· Active' : ''}
+                            </span>
+                          </span>
+                          {locked && (
+                            <span className="text-[9px] font-semibold text-[#F5C451]/90 mt-0.5">
+                              Level 15+ Required
+                            </span>
+                          )}
                         </button>
                       );
                     })}
                   </div>
+                  {!isSixteenUnlocked && (
+                    <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-black/35 border border-[#F5C451]/25 text-[10px] font-semibold text-[#F5C451]">
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span>
+                        Reach Level 15 to unlock 16 Seats (Your current level: Lv.{resolvedHostLevel}).
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
 
