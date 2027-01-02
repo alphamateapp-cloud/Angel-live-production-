@@ -12,8 +12,12 @@ import {
 } from 'firebase/firestore';
 import {
   Ban,
+  Check,
   Crown,
+  Globe,
+  Hand,
   Image as ImageIcon,
+  KeyRound,
   LayoutGrid,
   Lock,
   Megaphone,
@@ -38,13 +42,15 @@ import { clampArray, clampString, db, handleFirestoreError, OperationType } from
 import { AngelAvatar } from './AngelAvatar';
 import { isProtectedStaffProfile, VipRibbonBadge } from './VerificationBadges';
 import { getEffectiveSuperVipLevel, getEffectiveVipLevel } from '../data/vipCharmSystem';
-import type {
-  LiveRoom,
-  PublicProfile,
-  RoomMessage,
-  RoomSeat,
-  RoomSeatInvite,
-  RoomViewer,
+import {
+  VIP_SEAT_INDEX,
+  type LiveRoom,
+  type PublicProfile,
+  type RoomMessage,
+  type RoomSeat,
+  type RoomSeatInvite,
+  type RoomSeatRequest,
+  type RoomViewer,
 } from '../types/angel';
 
 export type HostControlsTab = 'vip' | 'invite' | 'moderation' | 'broadcast';
@@ -57,6 +63,7 @@ interface PartyHostControlsModalProps {
   roomViewers: RoomViewer[];
   messages: RoomMessage[];
   initialTab?: HostControlsTab;
+  initialInviteSeatIndex?: number | null;
   focusUserUid?: string | null;
   allGuestsMuted: boolean;
   onToggleMuteAll: () => void;
@@ -86,6 +93,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   roomViewers,
   messages,
   initialTab = 'vip',
+  initialInviteSeatIndex = null,
   focusUserUid = null,
   allGuestsMuted,
   onToggleMuteAll,
@@ -104,6 +112,8 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   // Broadcast settings form state
   const [roomTitleDraft, setRoomTitleDraft] = useState(room.title);
   const [roomNoticeDraft, setRoomNoticeDraft] = useState(room.roomNotice || '');
+  const [isPrivateDraft, setIsPrivateDraft] = useState(Boolean(room.isPrivate));
+  const [pinCodeDraft, setPinCodeDraft] = useState(room.pinCode || '');
 
   useEffect(() => {
     if (open) {
@@ -111,6 +121,13 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
       setConfirmClearChat(false);
       setRoomTitleDraft(room.title);
       setRoomNoticeDraft(room.roomNotice || '');
+      setIsPrivateDraft(Boolean(room.isPrivate));
+      setPinCodeDraft(room.pinCode || '');
+      if (typeof initialInviteSeatIndex === 'number' && initialInviteSeatIndex >= 0) {
+        setSelectedSeatForInvite(initialInviteSeatIndex);
+      } else {
+        setSelectedSeatForInvite(0);
+      }
       if (focusUserUid) {
         const focused =
           roomViewers.find((v) => v.uid === focusUserUid) ||
@@ -120,7 +137,18 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
         setSearchQuery('');
       }
     }
-  }, [open, initialTab, focusUserUid, room.title, room.roomNotice, allUsers, roomViewers]);
+  }, [
+    open,
+    initialTab,
+    initialInviteSeatIndex,
+    focusUserUid,
+    room.title,
+    room.roomNotice,
+    room.isPrivate,
+    room.pinCode,
+    allUsers,
+    roomViewers,
+  ]);
 
   const capacity: 8 | 16 = room.seatCapacity === 16 ? 16 : 8;
   const blockedUids = useMemo(
@@ -134,6 +162,14 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
   const seatInvites = useMemo(
     () => (Array.isArray(room.seatInvites) ? room.seatInvites : []),
     [room.seatInvites]
+  );
+  const seatRequests = useMemo(
+    () => (Array.isArray(room.seatRequests) ? room.seatRequests : []),
+    [room.seatRequests]
+  );
+  const lockedSeatIndices = useMemo(
+    () => (Array.isArray(room.lockedSeatIndices) ? room.lockedSeatIndices : []),
+    [room.lockedSeatIndices]
   );
 
   const profileByUid = useMemo(() => {
@@ -187,6 +223,23 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
       }
     });
 
+    // 3. Any viewer with a pending seat request
+    seatRequests.forEach((req) => {
+      if (req.uid && req.uid !== room.hostId && !map.has(req.uid)) {
+        const prof = profileByUid.get(req.uid);
+        map.set(req.uid, {
+          uid: req.uid,
+          displayName: prof?.displayName || req.displayName || 'Guest',
+          username: prof?.username || '',
+          avatarUrl: prof?.avatarUrl || req.avatarUrl || '',
+          level: prof?.level || 1,
+          vipLevel: prof ? getEffectiveVipLevel(prof) : 0,
+          superVipLevel: prof ? getEffectiveSuperVipLevel(prof) : 0,
+          seatIndex: null,
+        });
+      }
+    });
+
     const q = searchQuery.trim().toLowerCase();
     const list = Array.from(map.values()).filter((u) => {
       if (!q) return true;
@@ -200,6 +253,8 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     list.sort((a, b) => {
       if (focusUserUid && a.uid === focusUserUid) return -1;
       if (focusUserUid && b.uid === focusUserUid) return 1;
+      if (a.seatIndex === VIP_SEAT_INDEX) return -1;
+      if (b.seatIndex === VIP_SEAT_INDEX) return 1;
       if ((a.seatIndex !== null) !== (b.seatIndex !== null)) {
         return a.seatIndex !== null ? -1 : 1;
       }
@@ -207,12 +262,12 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     });
 
     return list;
-  }, [room.seats, room.hostId, roomViewers, profileByUid, searchQuery, focusUserUid]);
+  }, [room.seats, room.hostId, roomViewers, seatRequests, profileByUid, searchQuery, focusUserUid]);
 
-  // Tab 1 (VIP Seat): ONLY currently seated guests in this broadcast
-  const seatedGuestsForVip = useMemo(
-    () => activeRoomParticipants.filter((p) => p.seatIndex !== null),
-    [activeRoomParticipants]
+  // Tab 1 (Top VIP Seat): Host can assign ANY active participant in this broadcast (seated guest OR live viewer!)
+  const eligibleUsersForVip = useMemo(
+    () => activeRoomParticipants.filter((p) => !blockedUids.includes(p.uid)),
+    [activeRoomParticipants, blockedUids]
   );
 
   // Tab 2 (Invite): ONLY active viewers in this broadcast who are NOT yet seated & not blocked
@@ -245,45 +300,56 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     }
   };
 
-  // Promote a currently seated guest directly onto VIP Seat #1 (swapping cleanly if occupied)
+  // Assign ANY active room participant (viewer or seated guest) onto the Top VIP Seat (#17)
   const handleAssignVipSeat = async (user: RoomParticipant) => {
     const cleanName = clampString(user.displayName, 60);
     const currentGuestSeat = room.seats.find((s) => s.uid === user.uid);
-    if (!currentGuestSeat) {
-      showToast('Only a currently seated guest can be assigned VIP Seat #1', 'error');
-      return;
-    }
-
-    const oldSeatIndex = currentGuestSeat.seatIndex;
+    const oldSeatIndex = currentGuestSeat ? currentGuestSeat.seatIndex : null;
     const prevVipOccupant = room.seats.find(
-      (s) => s.seatIndex === 1 && s.uid !== user.uid
+      (s) => s.seatIndex === VIP_SEAT_INDEX && s.uid !== user.uid
     );
 
-    const nextSeats: RoomSeat[] = room.seats
-      .filter((s) => s.uid !== user.uid && s.seatIndex !== 1)
-      .concat([{ ...currentGuestSeat, seatIndex: 1 }]);
+    const newVipSeat: RoomSeat = currentGuestSeat
+      ? { ...currentGuestSeat, seatIndex: VIP_SEAT_INDEX }
+      : {
+          seatIndex: VIP_SEAT_INDEX,
+          uid: user.uid,
+          displayName: cleanName,
+          avatarUrl: user.avatarUrl.length <= 350 ? user.avatarUrl : '',
+          vipLevel: Math.max(0, Math.min(12, Math.floor(user.vipLevel || 0))),
+          isMuted: false,
+          giftsReceived: 0,
+        };
 
-    if (prevVipOccupant && oldSeatIndex > 1) {
+    const nextSeats: RoomSeat[] = room.seats
+      .filter((s) => s.uid !== user.uid && s.seatIndex !== VIP_SEAT_INDEX)
+      .concat([newVipSeat]);
+
+    if (prevVipOccupant && oldSeatIndex !== null && oldSeatIndex >= 1 && oldSeatIndex <= capacity) {
       nextSeats.push({ ...prevVipOccupant, seatIndex: oldSeatIndex });
     }
 
-    const nextInvites = seatInvites.filter((i) => i.uid !== user.uid && i.seatIndex !== 1);
+    const nextInvites = seatInvites.filter(
+      (i) => i.uid !== user.uid && i.seatIndex !== VIP_SEAT_INDEX
+    );
+    const nextRequests = seatRequests.filter((r) => r.uid !== user.uid);
 
     await updateRoomFields(
       `vip_${user.uid}`,
       {
         vipSeatAssigneeUid: user.uid,
         vipSeatAssigneeName: cleanName,
-        seats: clampArray(nextSeats, 17),
+        seats: clampArray(nextSeats, 18),
         seatInvites: nextInvites,
+        seatRequests: nextRequests,
       },
-      `${cleanName} promoted to VIP Seat #1!`
+      `${cleanName} assigned to the Top VIP Seat!`
     );
   };
 
   const handleClearVipSeat = async () => {
-    const nextSeats = room.seats.filter((s) => s.seatIndex !== 1);
-    const nextInvites = seatInvites.filter((i) => i.seatIndex !== 1);
+    const nextSeats = room.seats.filter((s) => s.seatIndex !== VIP_SEAT_INDEX);
+    const nextInvites = seatInvites.filter((i) => i.seatIndex !== VIP_SEAT_INDEX);
     await updateRoomFields(
       'vip_clear',
       {
@@ -292,7 +358,73 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
         seats: nextSeats,
         seatInvites: nextInvites,
       },
-      'VIP Seat #1 cleared'
+      'Top VIP Seat cleared'
+    );
+  };
+
+  const handleAcceptSeatRequest = async (req: RoomSeatRequest) => {
+    const occupied = new Set(room.seats.map((s) => s.seatIndex));
+    const preferred =
+      req.preferredSeatIndex && req.preferredSeatIndex >= 1 && req.preferredSeatIndex <= capacity
+        ? req.preferredSeatIndex
+        : 0;
+    let targetSeat = 0;
+
+    if (preferred > 0 && !occupied.has(preferred) && !lockedSeatIndices.includes(preferred)) {
+      targetSeat = preferred;
+    } else {
+      for (let i = 1; i <= capacity; i++) {
+        if (!occupied.has(i) && !lockedSeatIndices.includes(i)) {
+          targetSeat = i;
+          break;
+        }
+      }
+    }
+
+    if (!targetSeat) {
+      showToast('All unlocked guest seats are currently full', 'error');
+      return;
+    }
+
+    const prof = profileByUid.get(req.uid);
+    const cleanName = clampString(prof?.displayName || req.displayName, 60) || 'Guest';
+    const cleanAvatar = (prof?.avatarUrl || req.avatarUrl || '').slice(0, 350);
+    const withoutUser = room.seats.filter((s) => s.uid !== req.uid);
+    const nextSeats = clampArray(
+      [
+        ...withoutUser,
+        {
+          seatIndex: targetSeat,
+          uid: req.uid,
+          displayName: cleanName,
+          avatarUrl: cleanAvatar,
+          vipLevel: prof ? getEffectiveVipLevel(prof) : 0,
+          isMuted: false,
+          giftsReceived: 0,
+        },
+      ],
+      18
+    );
+    const nextRequests = seatRequests.filter((r) => r.uid !== req.uid);
+    const nextInvites = seatInvites.filter((i) => i.uid !== req.uid);
+
+    await updateRoomFields(
+      `accept_req_${req.uid}`,
+      {
+        seats: nextSeats,
+        seatRequests: nextRequests,
+        seatInvites: nextInvites,
+      },
+      `${cleanName} accepted onto Seat #${targetSeat}!`
+    );
+  };
+
+  const handleRejectSeatRequest = async (uid: string) => {
+    const nextRequests = seatRequests.filter((r) => r.uid !== uid);
+    await updateRoomFields(
+      `reject_req_${uid}`,
+      { seatRequests: nextRequests },
+      'Seat request declined'
     );
   };
 
@@ -349,10 +481,12 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);
     const nextKicked = clampArray(Array.from(new Set([...kickedUids, user.uid])), 100);
     const nextInvites = seatInvites.filter((i) => i.uid !== user.uid);
+    const nextRequests = seatRequests.filter((r) => r.uid !== user.uid);
     const payload: Record<string, unknown> = {
       seats: nextSeats,
       kickedUids: nextKicked,
       seatInvites: nextInvites,
+      seatRequests: nextRequests,
     };
     if (room.vipSeatAssigneeUid === user.uid) {
       payload.vipSeatAssigneeUid = '';
@@ -375,10 +509,12 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     const nextSeats = room.seats.filter((s) => s.uid !== user.uid);
     const nextBlocked = clampArray(Array.from(new Set([...blockedUids, user.uid])), 200);
     const nextInvites = seatInvites.filter((i) => i.uid !== user.uid);
+    const nextRequests = seatRequests.filter((r) => r.uid !== user.uid);
     const payload: Record<string, unknown> = {
       seats: nextSeats,
       blockedUids: nextBlocked,
       seatInvites: nextInvites,
+      seatRequests: nextRequests,
     };
     if (room.vipSeatAssigneeUid === user.uid) {
       payload.vipSeatAssigneeUid = '';
@@ -402,16 +538,54 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
     );
   };
 
+  const handleToggleSingleSeatLock = async (seatNumber: number) => {
+    const isCurrentlyLocked = Boolean(room.seatsLocked || lockedSeatIndices.includes(seatNumber));
+    if (isCurrentlyLocked) {
+      // Unlock this specific seat (if all seats were locked, keep the remaining seats locked)
+      const baseLocked = room.seatsLocked
+        ? Array.from({ length: capacity }, (_, i) => i + 1)
+        : lockedSeatIndices;
+      const nextLocked = baseLocked.filter((n) => n !== seatNumber);
+      await updateRoomFields(
+        `lock_seat_${seatNumber}`,
+        {
+          seatsLocked: false,
+          lockedSeatIndices: nextLocked,
+        },
+        `Seat #${seatNumber} unlocked`
+      );
+    } else {
+      const nextLocked = Array.from(new Set([...lockedSeatIndices, seatNumber])).sort(
+        (a, b) => a - b
+      );
+      const nextSeats = room.seats.filter((s) => s.seatIndex !== seatNumber);
+      const nextRequests = seatRequests.filter((r) => r.preferredSeatIndex !== seatNumber);
+      await updateRoomFields(
+        `lock_seat_${seatNumber}`,
+        {
+          lockedSeatIndices: nextLocked,
+          seats: nextSeats,
+          seatRequests: nextRequests,
+        },
+        `Seat #${seatNumber} locked`
+      );
+    }
+  };
+
   const handleSwitchSeatCapacity = async (targetCapacity: 8 | 16) => {
     if (capacity === targetCapacity) return;
     const nextSeats =
       targetCapacity === 8
-        ? room.seats.filter((s) => s.seatIndex <= 8)
+        ? room.seats.filter((s) => s.seatIndex <= 8 || s.seatIndex === VIP_SEAT_INDEX)
         : room.seats;
     const nextInvites =
       targetCapacity === 8
-        ? seatInvites.filter((i) => i.seatIndex <= 8)
+        ? seatInvites.filter((i) => i.seatIndex <= 8 || i.seatIndex === VIP_SEAT_INDEX)
         : seatInvites;
+    const nextLocked =
+      targetCapacity === 8
+        ? lockedSeatIndices.filter((n) => n <= 8)
+        : lockedSeatIndices;
 
     await updateRoomFields(
       `cap_${targetCapacity}`,
@@ -419,6 +593,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
         seatCapacity: targetCapacity,
         seats: nextSeats,
         seatInvites: nextInvites,
+        lockedSeatIndices: nextLocked,
       },
       `Switched party stage to ${targetCapacity} Guest Seats!`
     );
@@ -456,13 +631,23 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
       showToast('Room title must be at least 2 characters', 'error');
       return;
     }
+    const cleanPin = isPrivateDraft ? pinCodeDraft.replace(/\D/g, '').slice(0, 6) : '';
+    if (room.type === 'party' && isPrivateDraft && cleanPin.length < 4) {
+      showToast('Enter a 4 to 6 digit PIN code for Private Party mode', 'error');
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      title: cleanTitle,
+      roomNotice: cleanNotice,
+    };
+    if (room.type === 'party') {
+      payload.isPrivate = isPrivateDraft;
+      payload.pinCode = cleanPin;
+    }
     await updateRoomFields(
       'save_broadcast',
-      {
-        title: cleanTitle,
-        roomNotice: cleanNotice,
-      },
-      'Broadcast settings updated'
+      payload,
+      isPrivateDraft ? 'Private Party settings & PIN saved' : 'Broadcast settings updated'
     );
   };
 
@@ -520,7 +705,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`py-2 px-1 rounded-xl text-[11px] font-bold flex flex-col sm:flex-row items-center justify-center gap-1 transition-colors cursor-pointer ${
+                className={`relative py-2 px-1 rounded-xl text-[11px] font-bold flex flex-col sm:flex-row items-center justify-center gap-1 transition-colors cursor-pointer ${
                   active
                     ? 'bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04]'
                     : 'bg-white/[0.04] text-[#C8BEE3] hover:bg-white/[0.09]'
@@ -528,6 +713,11 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{tab.label}</span>
+                {tab.id === 'invite' && seatRequests.length > 0 && (
+                  <span className="absolute -top-1 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold font-mono-num flex items-center justify-center shadow">
+                    {seatRequests.length}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -545,7 +735,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={
                   activeTab === 'vip'
-                    ? 'Filter seated guests...'
+                    ? 'Filter live viewers & seated guests...'
                     : activeTab === 'invite'
                     ? 'Filter live viewers in this room...'
                     : 'Search room audience or blocked users...'
@@ -555,19 +745,19 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 1: VIP SEAT ASSIGNMENT (STRICTLY SEATED GUESTS ONLY) */}
+          {/* TAB 1: TOP VIP SEAT ASSIGNMENT (HOST CAN ASSIGN ANY PARTICIPANT IN ROOM) */}
           {activeTab === 'vip' && (
             <div className="space-y-3">
               <div className="rounded-2xl bg-gradient-to-r from-[#F5C451]/15 to-[#9B5CFF]/15 border border-[#F5C451]/35 p-3.5 flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-[11px] font-bold text-[#F5C451] flex items-center gap-1">
                     <Crown className="w-3.5 h-3.5" />
-                    VIP Seat #1 Assignment
+                    Top VIP Seat (Host-Assigned Only)
                   </p>
                   <p className="text-xs text-white font-semibold mt-0.5 truncate">
                     {room.vipSeatAssigneeName
                       ? `Assigned to: ${room.vipSeatAssigneeName}`
-                      : 'Select any currently seated guest to promote to VIP Seat #1'}
+                      : 'Assign any live viewer or seated guest to the Top VIP Seat'}
                   </p>
                 </div>
                 {room.vipSeatAssigneeUid && (
@@ -583,18 +773,18 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
               </div>
 
               <div className="space-y-2">
-                {seatedGuestsForVip.length === 0 ? (
+                {eligibleUsersForVip.length === 0 ? (
                   <div className="rounded-2xl bg-white/[0.03] border border-white/8 p-5 text-center space-y-1.5">
                     <Crown className="w-6 h-6 text-[#F5C451]/60 mx-auto" />
-                    <p className="text-xs font-semibold text-white">No seated guests right now</p>
+                    <p className="text-xs font-semibold text-white">No participants in room yet</p>
                     <p className="text-[11px] text-[#9B8FC0]">
-                      VIP Seat #1 can only be assigned to a guest who is already sitting on a party
-                      seat. Invite a live viewer to a seat first.
+                      Once viewers join your Party Room, you can assign anyone directly to the Top
+                      VIP Seat beside you. Nobody can sit on it themselves.
                     </p>
                   </div>
                 ) : (
-                  seatedGuestsForVip.map((u) => {
-                    const isAlreadyVip = u.seatIndex === 1;
+                  eligibleUsersForVip.map((u) => {
+                    const isAlreadyVip = u.seatIndex === VIP_SEAT_INDEX;
                     return (
                       <div
                         key={u.uid}
@@ -620,8 +810,10 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                             </div>
                             <p className="text-[10px] text-[#F5C451] truncate">
                               {isAlreadyVip
-                                ? 'Currently on VIP Seat #1'
-                                : `Seated on Seat #${u.seatIndex}`}
+                                ? 'Currently on Top VIP Seat'
+                                : u.seatIndex !== null
+                                ? `Seated on Seat #${u.seatIndex}`
+                                : 'Live Viewer in Room'}
                             </p>
                           </div>
                         </div>
@@ -637,7 +829,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                           }`}
                         >
                           <Crown className="w-3 h-3" />
-                          {isAlreadyVip ? 'On VIP #1' : 'Assign VIP'}
+                          {isAlreadyVip ? 'On VIP' : 'Assign VIP'}
                         </button>
                       </div>
                     );
@@ -647,10 +839,65 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
             </div>
           )}
 
-          {/* TAB 2: INVITE TO SEAT (STRICTLY LIVE VIEWERS CURRENTLY IN THIS BROADCAST) */}
+          {/* TAB 2: SEAT REQUESTS APPROVAL & INVITE LIVE VIEWERS */}
           {activeTab === 'invite' && (
             <div className="space-y-3">
-              {/* Target Seat Selector */}
+              {/* Incoming Seat Requests Queue */}
+              {seatRequests.length > 0 && (
+                <div className="rounded-2xl bg-[#F5C451]/12 border border-[#F5C451]/45 p-3 space-y-2">
+                  <p className="text-[11px] font-extrabold text-[#F5C451] flex items-center gap-1.5">
+                    <Hand className="w-3.5 h-3.5" />
+                    Seat Join Requests ({seatRequests.length})
+                  </p>
+                  <div className="space-y-1.5">
+                    {seatRequests.map((req) => (
+                      <div
+                        key={req.uid}
+                        className="flex items-center justify-between gap-2 bg-black/35 rounded-xl px-2.5 py-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AngelAvatar
+                            src={profileByUid.get(req.uid)?.avatarUrl || req.avatarUrl || ''}
+                            name={req.displayName}
+                            size="xs"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-white truncate">
+                              {profileByUid.get(req.uid)?.displayName || req.displayName}
+                            </p>
+                            <p className="text-[10px] text-[#F5C451]">
+                              {req.preferredSeatIndex && req.preferredSeatIndex > 0
+                                ? `Requested Seat #${req.preferredSeatIndex}`
+                                : 'Requested any open seat'}
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={busyKey === `accept_req_${req.uid}`}
+                            onClick={() => void handleAcceptSeatRequest(req)}
+                            className="px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <Check className="w-3 h-3" />
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyKey === `reject_req_${req.uid}`}
+                            onClick={() => void handleRejectSeatRequest(req.uid)}
+                            className="px-2 py-1.5 rounded-lg bg-white/12 hover:bg-rose-500/30 text-white text-[10px] font-bold cursor-pointer"
+                          >
+                            Reject
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Target Seat Selector (All Normal Seats #1..capacity) */}
               <div className="space-y-1.5">
                 <p className="text-[11px] font-bold text-[#D7CEF0]">Select Seat for Invite</p>
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -665,19 +912,21 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                   >
                     Auto Open Seat
                   </button>
-                  {Array.from({ length: capacity - 1 }).map((_, idx) => {
-                    const seatNum = idx + 2;
+                  {Array.from({ length: capacity }).map((_, idx) => {
+                    const seatNum = idx + 1;
+                    const isLocked = Boolean(room.seatsLocked || lockedSeatIndices.includes(seatNum));
                     return (
                       <button
                         key={seatNum}
                         type="button"
                         onClick={() => setSelectedSeatForInvite(seatNum)}
-                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap cursor-pointer border ${
+                        className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap cursor-pointer border flex items-center gap-1 ${
                           selectedSeatForInvite === seatNum
                             ? 'bg-[#9B5CFF] text-white border-[#C084FC]'
                             : 'bg-white/[0.04] text-[#D7CEF0] border-white/10'
                         }`}
                       >
+                        {isLocked && <Lock className="w-2.5 h-2.5 text-amber-300" />}
                         Seat #{seatNum}
                       </button>
                     );
@@ -702,8 +951,8 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                           (
                           {inv.seatIndex === 0
                             ? 'Any Open'
-                            : inv.seatIndex === 1
-                            ? 'VIP #1'
+                            : inv.seatIndex === VIP_SEAT_INDEX
+                            ? 'Top VIP'
                             : `Seat #${inv.seatIndex}`}
                           )
                         </span>
@@ -722,6 +971,9 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
 
               {/* Live In-Room Viewers List */}
               <div className="space-y-2">
+                <p className="text-[11px] font-bold text-[#D7CEF0]">
+                  Live Viewers In Room ({inRoomViewersForInvite.length})
+                </p>
                 {inRoomViewersForInvite.length === 0 ? (
                   <div className="rounded-2xl bg-white/[0.03] border border-white/8 p-5 text-center space-y-1.5">
                     <Users className="w-6 h-6 text-[#C084FC]/65 mx-auto" />
@@ -729,7 +981,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                       No waiting viewers in this broadcast
                     </p>
                     <p className="text-[11px] text-[#9B8FC0]">
-                      Only viewers who have joined this live room appear here for seat invites.
+                      Only viewers currently watching this live room appear here for seat invites.
                     </p>
                   </div>
                 ) : (
@@ -860,7 +1112,11 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                             </p>
                             <p className="text-[10px] text-[#9B8FC0] truncate">
                               Lv.{u.level}
-                              {u.seatIndex !== null ? ` · Seat #${u.seatIndex}` : ' · Viewer'}
+                              {u.seatIndex === VIP_SEAT_INDEX
+                                ? ' · Top VIP Seat'
+                                : u.seatIndex !== null
+                                ? ` · Seat #${u.seatIndex}`
+                                : ' · Viewer'}
                             </p>
                           </div>
                         </div>
@@ -947,7 +1203,7 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                 </div>
               )}
 
-              {/* Seats Lock & Chat Lock Toggles */}
+              {/* Seats Lock All & Chat Lock Toggles */}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -955,10 +1211,12 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                   onClick={() =>
                     void updateRoomFields(
                       'toggle_seats_lock',
-                      { seatsLocked: !room.seatsLocked },
                       room.seatsLocked
-                        ? 'Guest seats unlocked'
-                        : 'Guest seats locked (Invite only)'
+                        ? { seatsLocked: false, lockedSeatIndices: [] }
+                        : { seatsLocked: true },
+                      room.seatsLocked
+                        ? 'All guest seats unlocked'
+                        : 'All guest seats locked (Invite only)'
                     )
                   }
                   className={`p-3 rounded-2xl border text-left transition-colors cursor-pointer ${
@@ -973,10 +1231,10 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                     <Unlock className="w-4 h-4 text-emerald-300 mb-1.5" />
                   )}
                   <p className="text-xs font-bold">
-                    {room.seatsLocked ? 'Seats Locked' : 'Seats Open'}
+                    {room.seatsLocked ? 'All Seats Locked' : 'Lock All Seats'}
                   </p>
                   <p className="text-[10px] text-[#B8AED1] mt-0.5">
-                    {room.seatsLocked ? 'Invite-only seats' : 'Guests can tap to sit'}
+                    {room.seatsLocked ? 'Tap to unlock all' : 'Request-to-join active'}
                   </p>
                 </button>
 
@@ -1009,6 +1267,70 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                   </p>
                 </button>
               </div>
+
+              {/* Per-Seat Lock / Unlock Grid */}
+              {room.type === 'party' && (
+                <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-bold text-white flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5 text-[#F5C451]" />
+                        Individual Seat Locks
+                      </p>
+                      <p className="text-[10px] text-[#9B8FC0]">
+                        Tap any seat below to lock or unlock it individually
+                      </p>
+                    </div>
+                    {(room.seatsLocked || lockedSeatIndices.length > 0) && (
+                      <button
+                        type="button"
+                        disabled={busyKey === 'unlock_all_grid'}
+                        onClick={() =>
+                          void updateRoomFields(
+                            'unlock_all_grid',
+                            { seatsLocked: false, lockedSeatIndices: [] },
+                            'All seats unlocked'
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/45 text-emerald-200 text-[10px] font-bold cursor-pointer shrink-0"
+                      >
+                        Unlock All
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {Array.from({ length: capacity }).map((_, i) => {
+                      const seatNum = i + 1;
+                      const isLocked = Boolean(
+                        room.seatsLocked || lockedSeatIndices.includes(seatNum)
+                      );
+                      const occ = room.seats.find((s) => s.seatIndex === seatNum);
+                      return (
+                        <button
+                          key={seatNum}
+                          type="button"
+                          disabled={busyKey === `lock_seat_${seatNum}`}
+                          onClick={() => void handleToggleSingleSeatLock(seatNum)}
+                          className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                            isLocked
+                              ? 'bg-amber-500/22 border-amber-400/60 text-amber-200'
+                              : occ
+                              ? 'bg-[#9B5CFF]/18 border-[#C084FC]/45 text-white'
+                              : 'bg-black/30 border-white/10 text-[#C8BEE3] hover:border-white/25'
+                          }`}
+                        >
+                          {isLocked ? (
+                            <Lock className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <Unlock className="w-3 h-3 shrink-0 text-emerald-300" />
+                          )}
+                          <span>#{seatNum}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Clear Chat History Card */}
               <div className="rounded-2xl bg-rose-500/10 border border-rose-400/30 p-3 flex items-center justify-between gap-2.5">
@@ -1129,6 +1451,56 @@ export const PartyHostControlsModal: React.FC<PartyHostControlsModalProps> = ({
                     className="w-full px-3 py-2 rounded-xl bg-[#0B0715] border border-white/12 text-xs text-white placeholder:text-[#7E72A3] focus:outline-none focus:border-[#F5C451] resize-none"
                   />
                 </div>
+                {room.type === 'party' && (
+                  <div className="space-y-2 pt-1 border-t border-white/8">
+                    <label className="text-[11px] font-bold text-[#D7CEF0] block">
+                      Room Privacy &amp; PIN Code
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsPrivateDraft(false)}
+                        className={`min-h-[38px] rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1.5 cursor-pointer ${
+                          !isPrivateDraft
+                            ? 'bg-emerald-500/20 border-emerald-400/65 text-emerald-200'
+                            : 'bg-[#0B0715] border-white/10 text-[#9B8FC0]'
+                        }`}
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        Public Party
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsPrivateDraft(true)}
+                        className={`min-h-[38px] rounded-xl text-[11px] font-bold border flex items-center justify-center gap-1.5 cursor-pointer ${
+                          isPrivateDraft
+                            ? 'bg-[#F5C451]/20 border-[#F5C451] text-[#F5C451]'
+                            : 'bg-[#0B0715] border-white/10 text-[#9B8FC0]'
+                        }`}
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        Private Party
+                      </button>
+                    </div>
+                    {isPrivateDraft && (
+                      <div className="relative">
+                        <KeyRound className="w-3.5 h-3.5 text-[#F5C451] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={pinCodeDraft}
+                          onChange={(e) =>
+                            setPinCodeDraft(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder="Enter 4–6 digit Party PIN"
+                          className="w-full min-h-[38px] pl-9 pr-3 rounded-xl bg-[#0B0715] border border-[#F5C451]/40 text-xs font-mono-num tracking-[0.2em] text-white placeholder:tracking-normal placeholder:text-[#7E72A3] focus:outline-none focus:border-[#F5C451]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <button
                   type="submit"
                   disabled={busyKey === 'save_broadcast'}

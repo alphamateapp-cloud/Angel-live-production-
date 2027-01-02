@@ -25,6 +25,7 @@ import {
   ExternalLink,
   Eye,
   Gift,
+  Hand,
   Heart,
   Image as ImageIcon,
   Lock,
@@ -52,6 +53,7 @@ import {
   Swords,
   Trash2,
   Trophy,
+  Unlock,
   UserCheck,
   UserMinus,
   UserPlus,
@@ -83,7 +85,14 @@ import {
 } from '../services/realtimeSocket';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AngelAvatar } from './AngelAvatar';
-import { GiftBurstOverlay, GiftThumbnail, GiftTrayModal } from './GiftEffects';
+import {
+  FlyingGiftOverlay,
+  GiftBurstOverlay,
+  GiftThumbnail,
+  GiftTrayModal,
+  isFlyingStickerGift,
+  type FlyingGiftParticle,
+} from './GiftEffects';
 import { AppLeaderboardModal, type LeaderboardInitialTab } from './AppLeaderboardModal';
 import { PartyMusicModal, type PartyMusicTrack } from './PartyMusicModal';
 import { PartyCoverModal } from './PartyCoverModal';
@@ -106,16 +115,18 @@ import {
   isKycVerified,
   type VipTierConfig,
 } from '../data/vipCharmSystem';
-import type {
-  LiveRoom,
-  PublicProfile,
-  RoomMessage,
-  RoomSeat,
-  RoomSeatInvite,
-  RoomSfuTrack,
-  RoomViewer,
-  StoreGiftItem,
-  StreamEngineType,
+import {
+  VIP_SEAT_INDEX,
+  type LiveRoom,
+  type PublicProfile,
+  type RoomMessage,
+  type RoomSeat,
+  type RoomSeatInvite,
+  type RoomSeatRequest,
+  type RoomSfuTrack,
+  type RoomViewer,
+  type StoreGiftItem,
+  type StreamEngineType,
 } from '../types/angel';
 
 interface LiveRoomOverlayProps {
@@ -236,6 +247,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     toggleFollow,
     sendGiftInRoom,
     togglePartySeat,
+    requestPartySeat,
+    cancelPartySeatRequest,
     toggleMySeatMic,
     toggleMuteAllPartyGuests,
     updateRoomCover,
@@ -319,6 +332,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const [giftTrayOpen, setGiftTrayOpen] = useState(false);
   const [pkSide, setPkSide] = useState<'host' | 'challenger'>('host');
   const [partyGiftTargetUid, setPartyGiftTargetUid] = useState<string>(room.hostId);
+  const [partyGiftTargetUids, setPartyGiftTargetUids] = useState<string[]>([room.hostId]);
+  const [flyingGifts, setFlyingGifts] = useState<FlyingGiftParticle[]>([]);
+  const seenFlyingKeysRef = useRef<Set<string>>(new Set());
   const [activeGiftBurst, setActiveGiftBurst] = useState<{
     gift: StoreGiftItem;
     senderName: string;
@@ -332,7 +348,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const [stageCombo, setStageCombo] = useState<{
     gift: StoreGiftItem;
     pkSide: 'host' | 'challenger';
-    partyRecipientUid?: string;
+    partyRecipientUids: string[];
     count: number;
   } | null>(null);
   const stageComboTimerRef = useRef<number | null>(null);
@@ -446,6 +462,22 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     const invites = Array.isArray(room.seatInvites) ? room.seatInvites : [];
     return invites.find((inv) => inv.uid === currentUser.uid) || null;
   }, [room.seatInvites, currentUser.uid]);
+
+  const seatRequests = useMemo(
+    () => (Array.isArray(room.seatRequests) ? room.seatRequests : []),
+    [room.seatRequests]
+  );
+  const myPendingSeatRequest = useMemo(
+    () => seatRequests.find((r) => r.uid === currentUser.uid) || null,
+    [seatRequests, currentUser.uid]
+  );
+  const lockedSeatIndices = useMemo(
+    () => (Array.isArray(room.lockedSeatIndices) ? room.lockedSeatIndices : []),
+    [room.lockedSeatIndices]
+  );
+  const [hostControlsInviteSeat, setHostControlsInviteSeat] = useState<number | null>(null);
+  const [hostSeatMenuIndex, setHostSeatMenuIndex] = useState<number | null>(null);
+  const [seatActionBusy, setSeatActionBusy] = useState(false);
 
   const [fetchedProfiles, setFetchedProfiles] = useState<Record<string, PublicProfile>>({});
   const fetchedProfileUidsRef = useRef<Set<string>>(new Set());
@@ -1439,6 +1471,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           recipientName: g.recipientName || room.hostName,
           coins: g.coins,
         });
+        if (isFlyingStickerGift(matchedGift) && !seenFlyingKeysRef.current.has(g.replayKey)) {
+          seenFlyingKeysRef.current.add(g.replayKey);
+          const targets =
+            Array.isArray(g.recipientUids) && g.recipientUids.length > 0
+              ? g.recipientUids
+              : [g.recipientUid || room.hostId];
+          launchFlyingGift(matchedGift, g.senderUid, targets, g.comboCount || 1);
+        }
       })
     );
 
@@ -1719,6 +1759,52 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }, 5500);
   };
 
+  const launchFlyingGift = (
+    gift: StoreGiftItem,
+    senderUid: string,
+    targetUids: string[],
+    comboCount = 1
+  ) => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const getCenterForUid = (uid: string): { x: number; y: number } | null => {
+      if (!uid) return null;
+      const safeUid = uid.replace(/["\\]/g, '');
+      const el = document.querySelector(`[data-seat-uid="${safeUid}"]`);
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return null;
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    };
+
+    const senderPt = getCenterForUid(senderUid) || { x: vw * 0.5, y: vh - 84 };
+    const cleanTargets = targetUids.filter(Boolean);
+    if (cleanTargets.length === 0) return;
+
+    const batch: FlyingGiftParticle[] = cleanTargets.map((uid, idx) => {
+      const targetPt = getCenterForUid(uid) || { x: vw * 0.5, y: 156 };
+      return {
+        id: `fly_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+        gift,
+        fromX: senderPt.x,
+        fromY: senderPt.y,
+        toX: targetPt.x,
+        toY: targetPt.y,
+        delayMs: idx * 70,
+        comboCount,
+      };
+    });
+
+    setFlyingGifts((prev) => [...prev.slice(-36), ...batch]);
+    const maxDelay = (batch.length - 1) * 70;
+    const idsToPrune = new Set(batch.map((b) => b.id));
+    window.setTimeout(() => {
+      setFlyingGifts((prev) => prev.filter((item) => !idsToPrune.has(item.id)));
+    }, 1350 + maxDelay);
+  };
+
   const resetStageComboTimer = () => {
     if (stageComboTimerRef.current) {
       window.clearTimeout(stageComboTimerRef.current);
@@ -1729,9 +1815,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }, 5500);
   };
 
-  // Automatically dismiss floating on-stage Combo button the instant wallet coins run low
+  // Automatically dismiss floating on-stage Combo button the instant wallet coins run low or reach 1000
   useEffect(() => {
-    if (stageCombo && privateUser.coins < stageCombo.gift.price) {
+    if (!stageCombo) return;
+    const targetCount = Math.max(1, stageCombo.partyRecipientUids.length || 1);
+    const hitCost = stageCombo.gift.price * targetCount;
+    if (privateUser.coins < hitCost || stageCombo.count >= 1000) {
       setStageCombo(null);
       if (stageComboTimerRef.current) {
         window.clearTimeout(stageComboTimerRef.current);
@@ -2155,10 +2244,19 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     if (targetSeat === 0) {
       const occupied = new Set(room.seats.map((s) => s.seatIndex));
       let found = 0;
-      for (let i = 2; i <= partyGuestCapacity; i++) {
-        if (!occupied.has(i)) {
+      for (let i = 1; i <= partyGuestCapacity; i++) {
+        if (!occupied.has(i) && !lockedSeatIndices.includes(i)) {
           found = i;
           break;
+        }
+      }
+      if (!found) {
+        // Fallback to any unoccupied seat if host invited specifically while seats were locked
+        for (let i = 1; i <= partyGuestCapacity; i++) {
+          if (!occupied.has(i)) {
+            found = i;
+            break;
+          }
         }
       }
       if (!found) {
@@ -2169,7 +2267,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }
     await togglePartySeat(room, targetSeat, { fromInvite: true });
     showToast(
-      targetSeat === 1 ? 'Joined VIP Seat #1!' : `Joined Seat #${targetSeat}!`,
+      targetSeat === VIP_SEAT_INDEX ? 'Joined Top VIP Seat!' : `Joined Seat #${targetSeat}!`,
       'gold'
     );
   };
@@ -2191,21 +2289,31 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const broadcastGiftRealtime = (
     gift: StoreGiftItem,
     comboCount: number,
-    targetUid?: string
+    targetUids?: string[]
   ) => {
+    const cleanUids =
+      room.type === 'party' && targetUids && targetUids.length > 0
+        ? targetUids
+        : room.type === 'pk' && pkSide === 'challenger' && room.pkChallengerId
+        ? [room.pkChallengerId]
+        : [room.hostId];
+
+    const primaryUid = cleanUids[0] || room.hostId;
     const recipientObj =
-      room.type === 'party' && targetUid
-        ? partyRecipients?.find((r) => r.uid === targetUid)
-        : null;
-    const recipientUid =
-      room.type === 'pk' && pkSide === 'challenger' && room.pkChallengerId
-        ? room.pkChallengerId
-        : recipientObj?.uid || room.hostId;
+      room.type === 'party' ? partyRecipients?.find((r) => r.uid === primaryUid) : null;
     const recipientName =
-      room.type === 'pk' && pkSide === 'challenger'
+      room.type === 'party' && cleanUids.length > 1
+        ? `${cleanUids.length} Seated`
+        : room.type === 'pk' && pkSide === 'challenger'
         ? room.pkChallengerName || 'Challenger'
         : recipientObj?.displayName || room.hostName;
+
     const replayKey = `wsgift_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    if (isFlyingStickerGift(gift)) {
+      seenFlyingKeysRef.current.add(replayKey);
+      launchFlyingGift(gift, currentUser.uid, cleanUids, comboCount);
+    }
+
     realtimeSocket.sendRoomGift({
       replayKey,
       giftId: gift.id,
@@ -2213,26 +2321,56 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       senderName: clampString(currentUser.displayName || 'Angel User', 60),
       senderAvatar:
         currentUser.avatarUrl && currentUser.avatarUrl.length <= 500 ? currentUser.avatarUrl : '',
-      recipientUid,
+      recipientUid: primaryUid,
+      recipientUids: cleanUids,
       recipientName,
-      coins: gift.price * Math.max(1, comboCount),
-      charmValue: (gift.charmValue || gift.price) * Math.max(1, comboCount),
+      coins: gift.price * Math.max(1, cleanUids.length) * Math.max(1, comboCount),
+      charmValue: (gift.charmValue || gift.price) * Math.max(1, cleanUids.length) * Math.max(1, comboCount),
       comboCount: Math.max(1, comboCount),
     });
   };
 
-  const handleSendGift = async (gift: StoreGiftItem): Promise<boolean> => {
-    const targetUid = room.type === 'party' ? partyGiftTargetUid : undefined;
-    const ok = await sendGiftInRoom(room, gift, pkSide, targetUid, 1);
-    if (!ok) return false;
-    broadcastGiftRealtime(gift, 1, targetUid);
+  const handleSendGift = async (
+    gift: StoreGiftItem,
+    explicitTargetUids?: string[]
+  ): Promise<boolean> => {
+    const targetUids =
+      room.type === 'party'
+        ? explicitTargetUids && explicitTargetUids.length > 0
+          ? explicitTargetUids
+          : partyGiftTargetUids.length > 0
+          ? partyGiftTargetUids
+          : [partyGiftTargetUid || room.hostId]
+        : [room.type === 'pk' && pkSide === 'challenger' && room.pkChallengerId ? room.pkChallengerId : room.hostId];
+
+    const totalCost = gift.price * targetUids.length;
+    if (privateUser.coins < totalCost) {
+      showToast('Insufficient Gold Coins in your Wallet', 'error');
+      return false;
+    }
+
+    let sentAny = false;
+    for (const uid of targetUids) {
+      const ok = await sendGiftInRoom(
+        room,
+        gift,
+        pkSide,
+        room.type === 'party' ? uid : undefined,
+        1
+      );
+      if (ok) sentAny = true;
+    }
+    if (!sentAny) return false;
+
+    broadcastGiftRealtime(gift, 1, targetUids);
     setGiftTrayOpen(false);
-    // Offer a quick on-stage Combo button for 5.5s if user still has coins for another hit
-    if (privateUser.coins - gift.price >= gift.price) {
+
+    // Reveal circular external Combo button (up to ×1000) if user still has coins for another hit
+    if (privateUser.coins - totalCost >= totalCost) {
       setStageCombo({
         gift,
         pkSide,
-        partyRecipientUid: targetUid,
+        partyRecipientUids: targetUids,
         count: 1,
       });
       resetStageComboTimer();
@@ -2249,36 +2387,50 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     const targetUid = room.type === 'party' ? partyGiftTargetUid : undefined;
     const ok = await sendGiftInRoom(room, gift, pkSide, targetUid, comboCount);
     if (ok) {
-      broadcastGiftRealtime(gift, comboCount, targetUid);
+      broadcastGiftRealtime(gift, comboCount, targetUid ? [targetUid] : undefined);
     }
     return ok;
   };
 
   const handleStageComboTap = () => {
     if (!stageCombo) return;
-    if (privateUser.coins < stageCombo.gift.price) {
+    if (stageCombo.count >= 1000) {
+      setStageCombo(null);
+      return;
+    }
+    const targetUids =
+      stageCombo.partyRecipientUids.length > 0 ? stageCombo.partyRecipientUids : [room.hostId];
+    const hitCost = stageCombo.gift.price * targetUids.length;
+    if (privateUser.coins < hitCost) {
       setStageCombo(null);
       showToast('Insufficient Gold Coins in your Wallet', 'error');
       return;
     }
-    const nextCount = stageCombo.count + 1;
+    const nextCount = Math.min(1000, stageCombo.count + 1);
     setStageCombo((prev) => (prev ? { ...prev, count: nextCount } : null));
     resetStageComboTimer();
-    void sendGiftInRoom(
-      room,
-      stageCombo.gift,
-      stageCombo.pkSide,
-      stageCombo.partyRecipientUid,
-      nextCount
-    ).then((ok) => {
-      if (ok) {
-        broadcastGiftRealtime(stageCombo.gift, nextCount, stageCombo.partyRecipientUid);
+
+    void (async () => {
+      let sentAny = false;
+      for (const uid of targetUids) {
+        const ok = await sendGiftInRoom(
+          room,
+          stageCombo.gift,
+          stageCombo.pkSide,
+          room.type === 'party' ? uid : undefined,
+          nextCount
+        );
+        if (ok) sentAny = true;
       }
-    });
+      if (sentAny) {
+        broadcastGiftRealtime(stageCombo.gift, nextCount, targetUids);
+      }
+    })();
   };
 
   const openPartyGiftFor = (uid: string) => {
     setPartyGiftTargetUid(uid);
+    setPartyGiftTargetUids([uid]);
     setGiftTrayOpen(true);
   };
 
@@ -2287,9 +2439,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     setLeaderboardOpen(true);
   };
 
-  const openHostControls = (tab: HostControlsTab = 'vip', focusUid: string | null = null) => {
+  const openHostControls = (
+    tab: HostControlsTab = 'vip',
+    focusUid: string | null = null,
+    inviteSeatIndex: number | null = null
+  ) => {
     setHostControlsTab(tab);
     setHostControlsFocusUid(focusUid);
+    setHostControlsInviteSeat(inviteSeatIndex);
     setHostControlsOpen(true);
   };
 
@@ -2304,6 +2461,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       isMuted: !micOn,
       giftsReceived: 0,
     };
+
+  const vipSeatData = room.seats.find((s) => s.seatIndex === VIP_SEAT_INDEX) || null;
 
   const roomContributors = useMemo(() => {
     const list = Array.isArray(room.contributors) ? room.contributors : [];
@@ -2320,21 +2479,28 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       ? [
           {
             uid: hostSeatData.uid,
-            displayName: hostSeatData.displayName,
+            displayName: userProfileById.get(hostSeatData.uid)?.displayName || hostSeatData.displayName,
             seatLabel: 'Host',
-            avatarUrl: hostSeatData.avatarUrl,
+            avatarUrl: userProfileById.get(hostSeatData.uid)?.avatarUrl || hostSeatData.avatarUrl || '',
             giftsReceived: hostSeatData.giftsReceived || 0,
           },
           ...room.seats
             .filter((s) => s.seatIndex >= 1 && s.uid !== hostSeatData.uid)
-            .sort((a, b) => a.seatIndex - b.seatIndex)
-            .map((s) => ({
-              uid: s.uid,
-              displayName: s.displayName,
-              seatLabel: s.seatIndex === 1 ? 'VIP Seat' : `Seat ${s.seatIndex}`,
-              avatarUrl: s.avatarUrl,
-              giftsReceived: s.giftsReceived || 0,
-            })),
+            .sort((a, b) => {
+              if (a.seatIndex === VIP_SEAT_INDEX) return -1;
+              if (b.seatIndex === VIP_SEAT_INDEX) return 1;
+              return a.seatIndex - b.seatIndex;
+            })
+            .map((s) => {
+              const p = userProfileById.get(s.uid);
+              return {
+                uid: s.uid,
+                displayName: p?.displayName || s.displayName,
+                seatLabel: s.seatIndex === VIP_SEAT_INDEX ? 'VIP Seat' : `Seat ${s.seatIndex}`,
+                avatarUrl: p?.avatarUrl || s.avatarUrl || '',
+                giftsReceived: s.giftsReceived || 0,
+              };
+            }),
         ]
       : undefined;
 
@@ -2571,36 +2737,235 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, [selectedRoomUserUid, userProfileById, liveParticipants, room.seats, room.hostId, room.hostName, room.hostAvatar, messages, currentUser.uid]);
 
-  // Host Quick Actions from the Room User Profile Card
+  // Host Quick Actions from the Room User Profile Card — Host can assign ANY active user (viewer OR seated guest) to Top VIP Seat (#17)
   const handleCardAssignVipSeat = async (target: NonNullable<typeof selectedRoomUser>) => {
-    if (!isHost || target.isTargetHost || !target.seat || target.seat.seatIndex === 1) return;
+    if (!isHost || target.isTargetHost || target.seat?.seatIndex === VIP_SEAT_INDEX) return;
     setCardBusy(true);
     try {
       const targetSeat = target.seat;
       const existingVipOccupant = room.seats.find(
-        (s) => s.seatIndex === 1 && s.uid !== target.uid
+        (s) => s.seatIndex === VIP_SEAT_INDEX && s.uid !== target.uid
       );
-      const nextSeats: RoomSeat[] = room.seats.map((s) => {
-        if (s.uid === target.uid) {
-          return { ...s, seatIndex: 1 };
-        }
-        if (existingVipOccupant && s.uid === existingVipOccupant.uid) {
-          return { ...s, seatIndex: targetSeat.seatIndex };
-        }
-        return s;
-      });
+      const nextVipSeat: RoomSeat = targetSeat
+        ? { ...targetSeat, seatIndex: VIP_SEAT_INDEX }
+        : {
+            seatIndex: VIP_SEAT_INDEX,
+            uid: target.uid,
+            displayName: clampString(target.displayName, 60),
+            avatarUrl: target.avatarUrl.length <= 350 ? target.avatarUrl : '',
+            vipLevel: Math.max(0, Math.min(12, Math.floor(target.vipLevel || 0))),
+            isMuted: false,
+            giftsReceived: 0,
+          };
+
+      const nextSeats: RoomSeat[] = room.seats
+        .filter((s) => s.uid !== target.uid && s.seatIndex !== VIP_SEAT_INDEX)
+        .concat([nextVipSeat]);
+
+      if (
+        existingVipOccupant &&
+        targetSeat &&
+        targetSeat.seatIndex >= 1 &&
+        targetSeat.seatIndex <= partyGuestCapacity
+      ) {
+        nextSeats.push({ ...existingVipOccupant, seatIndex: targetSeat.seatIndex });
+      }
+
+      const nextInvites = (room.seatInvites || []).filter(
+        (i) => i.uid !== target.uid && i.seatIndex !== VIP_SEAT_INDEX
+      );
+      const nextRequests = seatRequests.filter((r) => r.uid !== target.uid);
+
       await updateDoc(doc(db, 'rooms', room.id), {
-        seats: nextSeats,
+        seats: clampArray(nextSeats, 18),
+        seatInvites: nextInvites,
+        seatRequests: nextRequests,
         vipSeatAssigneeUid: target.uid,
         vipSeatAssigneeName: clampString(target.displayName, 60),
         updatedAt: serverTimestamp(),
       });
-      showToast(`${target.displayName} promoted to VIP Seat #1!`, 'gold');
+      showToast(`${target.displayName} assigned to the Top VIP Seat!`, 'gold');
       setSelectedRoomUserUid(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
     } finally {
       setCardBusy(false);
+    }
+  };
+
+  // Host Quick Approval / Rejection for Incoming Seat Requests
+  const handleHostApproveSeatRequest = async (req: RoomSeatRequest) => {
+    if (!isHost) return;
+    setSeatActionBusy(true);
+    try {
+      const occupied = new Set(room.seats.map((s) => s.seatIndex));
+      const preferred =
+        req.preferredSeatIndex &&
+        req.preferredSeatIndex >= 1 &&
+        req.preferredSeatIndex <= partyGuestCapacity
+          ? req.preferredSeatIndex
+          : 0;
+      let targetSeat = 0;
+      if (preferred > 0 && !occupied.has(preferred) && !lockedSeatIndices.includes(preferred)) {
+        targetSeat = preferred;
+      } else {
+        for (let i = 1; i <= partyGuestCapacity; i++) {
+          if (!occupied.has(i) && !lockedSeatIndices.includes(i)) {
+            targetSeat = i;
+            break;
+          }
+        }
+      }
+      if (!targetSeat) {
+        showToast('No open unlocked seat available right now', 'error');
+        return;
+      }
+      const prof = userProfileById.get(req.uid);
+      const cleanName = clampString(prof?.displayName || req.displayName, 60) || 'Guest';
+      const cleanAvatar = (prof?.avatarUrl || req.avatarUrl || '').slice(0, 350);
+      const nextSeats = clampArray(
+        [
+          ...room.seats.filter((s) => s.uid !== req.uid),
+          {
+            seatIndex: targetSeat,
+            uid: req.uid,
+            displayName: cleanName,
+            avatarUrl: cleanAvatar,
+            vipLevel: prof ? getEffectiveVipLevel(prof) : 0,
+            isMuted: false,
+            giftsReceived: 0,
+          },
+        ],
+        18
+      );
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seats: nextSeats,
+        seatRequests: seatRequests.filter((r) => r.uid !== req.uid),
+        seatInvites: (room.seatInvites || []).filter((i) => i.uid !== req.uid),
+        updatedAt: serverTimestamp(),
+      });
+      showToast(`${cleanName} joined Seat #${targetSeat}!`, 'gold');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
+    }
+  };
+
+  const handleHostRejectSeatRequest = async (uid: string) => {
+    if (!isHost) return;
+    setSeatActionBusy(true);
+    try {
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seatRequests: seatRequests.filter((r) => r.uid !== uid),
+        updatedAt: serverTimestamp(),
+      });
+      showToast('Seat request declined', 'info');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
+    }
+  };
+
+  const handleHostToggleSingleSeatLock = async (seatNumber: number) => {
+    if (!isHost) return;
+    setSeatActionBusy(true);
+    try {
+      const isLocked = Boolean(room.seatsLocked || lockedSeatIndices.includes(seatNumber));
+      if (isLocked) {
+        const baseLocked = room.seatsLocked
+          ? Array.from({ length: partyGuestCapacity }, (_, i) => i + 1)
+          : lockedSeatIndices;
+        await updateDoc(doc(db, 'rooms', room.id), {
+          seatsLocked: false,
+          lockedSeatIndices: baseLocked.filter((n) => n !== seatNumber),
+          updatedAt: serverTimestamp(),
+        });
+        showToast(`Seat #${seatNumber} unlocked`, 'gold');
+      } else {
+        const nextLocked = Array.from(new Set([...lockedSeatIndices, seatNumber])).sort(
+          (a, b) => a - b
+        );
+        await updateDoc(doc(db, 'rooms', room.id), {
+          lockedSeatIndices: nextLocked,
+          seats: room.seats.filter((s) => s.seatIndex !== seatNumber),
+          seatRequests: seatRequests.filter((r) => r.preferredSeatIndex !== seatNumber),
+          updatedAt: serverTimestamp(),
+        });
+        showToast(`Seat #${seatNumber} locked`, 'info');
+      }
+      setHostSeatMenuIndex(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
+    }
+  };
+
+  const handleHostToggleAllSeatsLock = async () => {
+    if (!isHost) return;
+    setSeatActionBusy(true);
+    try {
+      const nextAllLocked = !room.seatsLocked;
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seatsLocked: nextAllLocked,
+        ...(nextAllLocked ? {} : { lockedSeatIndices: [] }),
+        updatedAt: serverTimestamp(),
+      });
+      showToast(
+        nextAllLocked ? 'All guest seats locked' : 'All guest seats unlocked',
+        'gold'
+      );
+      setHostSeatMenuIndex(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
+    }
+  };
+
+  const handleHostToggleSeatOccupantMute = async (seatNumber: number) => {
+    if (!isHost) return;
+    const occ = room.seats.find((s) => s.seatIndex === seatNumber);
+    if (!occ) return;
+    setSeatActionBusy(true);
+    try {
+      const nextSeats = room.seats.map((s) =>
+        s.seatIndex === seatNumber ? { ...s, isMuted: !s.isMuted } : s
+      );
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seats: nextSeats,
+        updatedAt: serverTimestamp(),
+      });
+      showToast(
+        occ.isMuted ? `Unmuted ${occ.displayName}` : `Muted ${occ.displayName}`,
+        'info'
+      );
+      setHostSeatMenuIndex(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
+    }
+  };
+
+  const handleHostUnseatByNumber = async (seatNumber: number) => {
+    if (!isHost) return;
+    const occ = room.seats.find((s) => s.seatIndex === seatNumber);
+    if (!occ) return;
+    setSeatActionBusy(true);
+    try {
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seats: room.seats.filter((s) => s.seatIndex !== seatNumber),
+        updatedAt: serverTimestamp(),
+      });
+      showToast(`Removed ${occ.displayName} from Seat #${seatNumber}`, 'info');
+      setHostSeatMenuIndex(null);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    } finally {
+      setSeatActionBusy(false);
     }
   };
 
@@ -3116,23 +3481,33 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
       {/* Stage-Contained Feathered Gift Animation Layer (Lower 60% Party / Lower 50% Live / Full Screen, Behind or Above Seats) */}
       <GiftBurstOverlay
-        activeGift={activeGiftBurst}
+        activeGift={
+          activeGiftBurst &&
+          isFlyingStickerGift(activeGiftBurst.gift) &&
+          !activeGiftBurst.gift.animationUrl
+            ? null
+            : activeGiftBurst
+        }
         roomContext={room.type === 'party' ? 'party' : 'live'}
         contained
         bottomOffsetPx={56}
         hideSenderPill={room.type === 'party'}
       />
 
+      {/* Flying Sticker Gift Layer (Flies directly from Sender DP to Recipient Seat DP(s)) */}
+      <FlyingGiftOverlay particles={flyingGifts} />
+
       {/* FOREGROUND TRANSPARENT HUD STACK (100% Height: Top Header + Upper 55% Seats + Lower 40% Comments + Single-Row Bottom Bar) */}
       <div className="relative z-10 h-full w-full max-w-3xl mx-auto flex flex-col overflow-hidden">
-        {/* TOP NAVIGATION HEADER */}
-        <header className="shrink-0 px-2.5 sm:px-4 pt-2 pb-1 flex items-center justify-between gap-1.5">
-          {/* Left: Host DP + Name + Timer + Clickable Live Viewers Count + Rank + Follow */}
-          <div className="flex items-center gap-1.5 min-w-0 bg-black/38 backdrop-blur-md border border-white/12 rounded-2xl p-1 pr-2">
+        {/* TOP NAVIGATION HEADER — Clean & Uncrowded so Full Broadcast/Host Name + Timer Are Always Visible */}
+        <header className="shrink-0 px-2 sm:px-3.5 pt-2 pb-1 flex items-center justify-between gap-1.5">
+          {/* Left: Host DP + Full Name + Live Duration Timer + Viewers + Rank + Follow */}
+          <div className="flex items-center gap-1 min-w-0 flex-1 bg-black/38 backdrop-blur-md border border-white/12 rounded-2xl p-1 pr-1.5">
             <button
               type="button"
               onClick={() => openRoomUserCard(room.hostId)}
-              className="flex items-center gap-1.5 min-w-0 cursor-pointer"
+              data-seat-uid={room.type !== 'party' ? room.hostId : undefined}
+              className="flex items-center gap-1.5 min-w-0 flex-1 cursor-pointer"
             >
               <AngelAvatar
                 src={hostProfile?.avatarUrl || room.hostAvatar}
@@ -3141,9 +3516,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 frameId={hostProfile?.activeFrameId}
                 showBlueTick={hasEffectiveBlueTick(hostProfile)}
               />
-              <div className="min-w-0 text-left">
-                <div className="flex items-center gap-1 flex-wrap">
-                  <p className="text-[11px] font-bold text-white truncate max-w-[78px] sm:max-w-[140px]">
+              <div className="min-w-0 flex-1 text-left">
+                <div className="flex items-center gap-1 min-w-0">
+                  <p className="text-[11px] sm:text-xs font-bold text-white truncate">
                     {room.hostName}
                   </p>
                   <StaffRoleBadges
@@ -3154,9 +3529,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   />
                   {isKycVerified(hostProfile) && <KycVerifiedBadge compact />}
                 </div>
-                <p className="text-[9px] text-[#E4DCF5] font-mono-num flex items-center gap-1">
-                  <span className="inline-flex items-center gap-0.5 text-[#F5C451]">
-                    <Clock className="w-2.5 h-2.5" />
+                <p className="text-[9.5px] text-[#E4DCF5] font-mono-num flex items-center gap-1 leading-tight">
+                  <span className="inline-flex items-center gap-0.5 text-[#F5C451] font-bold">
+                    <Clock className="w-2.5 h-2.5 shrink-0" />
                     {formatDurationClock(elapsedSeconds)}
                   </span>
                 </p>
@@ -3168,9 +3543,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               onClick={() => setViewersSheetOpen(true)}
               title="View live participants in this broadcast"
               aria-label={`View ${activeViewerCount} live viewers`}
-              className="h-7 px-2 rounded-xl bg-white/10 hover:bg-[#9B5CFF]/30 border border-white/15 hover:border-[#C084FC]/60 text-white flex items-center gap-1 text-[10px] font-mono-num font-bold cursor-pointer shrink-0 transition-colors"
+              className="h-6 sm:h-7 px-1.5 sm:px-2 rounded-lg bg-white/10 hover:bg-[#9B5CFF]/30 border border-white/15 text-white flex items-center gap-0.5 text-[10px] font-mono-num font-bold cursor-pointer shrink-0 transition-colors"
             >
-              <Eye className="w-3 h-3 text-[#C084FC]" />
+              <Eye className="w-2.5 h-2.5 text-[#C084FC]" />
               <span>{formatCompactNumber(activeViewerCount)}</span>
             </button>
 
@@ -3179,9 +3554,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               onClick={() => openLeaderboard('creators')}
               title="Overall App Ranking"
               aria-label="Open overall app ranking leaderboard"
-              className="w-7 h-7 sm:w-auto sm:px-2 rounded-xl bg-gradient-to-r from-[#D99B26]/30 to-[#F5C451]/30 border border-[#F5C451]/45 text-[#F5C451] flex items-center justify-center gap-1 text-[10px] font-bold cursor-pointer shrink-0"
+              className="w-6 h-6 sm:w-auto sm:px-2 sm:h-7 rounded-lg bg-gradient-to-r from-[#D99B26]/30 to-[#F5C451]/30 border border-[#F5C451]/45 text-[#F5C451] flex items-center justify-center gap-1 text-[10px] font-bold cursor-pointer shrink-0"
             >
-              <Trophy className="w-3.5 h-3.5" />
+              <Trophy className="w-3 h-3" />
               <span className="hidden sm:inline">Rank</span>
             </button>
 
@@ -3189,7 +3564,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               <button
                 type="button"
                 onClick={() => void toggleFollow(room.hostId)}
-                className={`h-7 px-2 rounded-xl text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0 ${
+                className={`h-6 sm:h-7 px-1.5 sm:px-2 rounded-lg text-[10px] font-bold flex items-center gap-0.5 cursor-pointer shrink-0 ${
                   isFollowingHost
                     ? 'bg-white/15 text-white'
                     : 'bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04]'
@@ -3201,38 +3576,16 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             )}
           </div>
 
-          {/* Right: Staff Shield + Solo Hearts / Party Contributors + X Exit */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {hasAnyModPower && (
-              <button
-                type="button"
-                onClick={() => {
-                  setModActionReason('');
-                  setModPanelOpen(true);
-                }}
-                title="Angel Live Staff Controls"
-                aria-label="Open Staff Moderation Controls"
-                className={`h-8 sm:h-9 px-2.5 rounded-xl hover:brightness-110 border flex items-center gap-1 text-[10px] font-extrabold cursor-pointer shrink-0 ${
-                  isAngelAdmin
-                    ? 'bg-gradient-to-r from-[#4C1D95]/95 to-[#B45309]/90 border-[#F5C451]/80 text-[#FFFBEB] shadow-[0_0_14px_rgba(245,196,81,0.45)]'
-                    : isAngelOfficial
-                    ? 'bg-gradient-to-r from-[#0369A1]/95 to-[#B45309]/85 border-sky-300/80 text-white shadow-[0_0_14px_rgba(56,189,248,0.45)]'
-                    : 'bg-gradient-to-r from-emerald-700/90 to-amber-700/85 border-emerald-400/70 text-[#ECFDF5] shadow-[0_0_14px_rgba(16,185,129,0.4)]'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5 text-[#FDE68A]" />
-                <span>{staffButtonLabel}</span>
-              </button>
-            )}
-
+          {/* Right: Compact Solo Hearts / Party Contributors + Minimize + PiP + Exit */}
+          <div className="flex items-center gap-1 shrink-0">
             {room.type === 'solo' && (
               <div
                 title="Live Tap-Tap Hearts"
                 aria-label={`${heartsCount} hearts`}
-                className="h-8 sm:h-9 px-2.5 rounded-xl bg-black/42 backdrop-blur-md border border-rose-400/35 text-white flex items-center gap-1.5 shadow-sm shrink-0"
+                className="h-7 sm:h-8 px-2 rounded-xl bg-black/42 backdrop-blur-md border border-rose-400/35 text-white flex items-center gap-1 shadow-sm shrink-0"
               >
-                <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400 shrink-0" />
-                <span className="text-[11px] font-mono-num font-bold">
+                <Heart className="w-3 h-3 text-rose-400 fill-rose-400 shrink-0" />
+                <span className="text-[10px] font-mono-num font-bold">
                   {formatCompactNumber(heartsCount)}
                 </span>
               </div>
@@ -3244,7 +3597,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 onClick={() => openLeaderboard('contributors')}
                 title="Top 3 Party Contributors"
                 aria-label="View Top 3 Party Contributors"
-                className="flex items-center gap-1 px-1.5 py-1 rounded-2xl bg-black/38 backdrop-blur-md border border-[#F5C451]/30 hover:border-[#F5C451]/70 transition-colors cursor-pointer"
+                className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-black/38 backdrop-blur-md border border-[#F5C451]/30 hover:border-[#F5C451]/70 transition-colors cursor-pointer"
               >
                 {CONTRIBUTOR_RINGS.map((slot, idx) => {
                   const contributor = topThreeContributors[idx];
@@ -3258,7 +3611,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   return (
                     <div key={slot.rank} className="relative">
                       <div
-                        className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full p-[1.5px] bg-gradient-to-tr ${slot.ring}`}
+                        className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full p-[1px] bg-gradient-to-tr ${slot.ring}`}
                       >
                         {contributor ? (
                           contributorAvatar ? (
@@ -3269,7 +3622,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                               className="w-full h-full rounded-full object-cover border border-[#120C21]"
                             />
                           ) : (
-                            <div className="w-full h-full rounded-full bg-[#241A42] border border-[#120C21] flex items-center justify-center text-[8px] font-bold text-[#F5C451]">
+                            <div className="w-full h-full rounded-full bg-[#241A42] border border-[#120C21] flex items-center justify-center text-[7px] font-bold text-[#F5C451]">
                               {getInitials(contributorName)}
                             </div>
                           )
@@ -3280,7 +3633,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                         )}
                       </div>
                       <span
-                        className={`absolute -bottom-1 left-1/2 -translate-x-1/2 min-w-[12px] h-[12px] px-0.5 rounded-full text-[7px] font-extrabold font-mono-num flex items-center justify-center shadow ${slot.badge}`}
+                        className={`absolute -bottom-1 left-1/2 -translate-x-1/2 min-w-[10px] h-[10px] px-0.5 rounded-full text-[6.5px] font-extrabold font-mono-num flex items-center justify-center shadow ${slot.badge}`}
                       >
                         {slot.rank}
                       </span>
@@ -3297,9 +3650,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 onClick={onMinimize}
                 title="Keep in Mini-Player (Browse app while staying live)"
                 aria-label="Minimize room to mini-player"
-                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-[#F5C451]/35 text-[#F5C451] hover:bg-[#F5C451]/20 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+                className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-black/40 backdrop-blur-md border border-[#F5C451]/35 text-[#F5C451] hover:bg-[#F5C451]/20 flex items-center justify-center cursor-pointer transition-colors shrink-0"
               >
-                <Minimize2 className="w-4 h-4" />
+                <Minimize2 className="w-3.5 h-3.5" />
               </button>
             )}
 
@@ -3309,9 +3662,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               onClick={() => void handleLaunchPip()}
               title="Picture-in-Picture (Keep running over other apps)"
               aria-label="Open floating Picture-in-Picture window"
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-[#E9D5FF] hover:bg-[#9B5CFF]/30 hover:border-[#C084FC]/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-[#E9D5FF] hover:bg-[#9B5CFF]/30 hover:border-[#C084FC]/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
-              <PictureInPicture2 className="w-4 h-4" />
+              <PictureInPicture2 className="w-3.5 h-3.5" />
             </button>
 
             <button
@@ -3326,28 +3679,55 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 }
               }}
               aria-label={isHost ? 'End or leave live room' : 'Exit live room'}
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-white hover:bg-rose-500/35 hover:border-rose-400/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-white hover:bg-rose-500/35 hover:border-rose-400/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
-              <X className="w-4 h-4" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         </header>
 
-        {/* Room Title & Optional Host Broadcast Notice (Ultra-compact 1 line) */}
-        {(room.roomNotice || room.type === 'party') && (
-          <div className="shrink-0 px-3 pb-0.5 flex items-center justify-between gap-2">
-            <p className="text-[11px] font-bold text-white/95 truncate drop-shadow flex items-center gap-1.5">
-              <span className="text-[#F5C451]">{room.title}</span>
-              {room.seatsLocked && room.type === 'party' && (
-                <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-amber-500/25 border border-amber-400/40 text-[9px] text-amber-200 font-semibold">
-                  <Lock className="w-2.5 h-2.5" />
-                  Seats Locked
-                </span>
+        {/* Sub-Row Directly Beneath Host Pill: Relocated Staff/Admin Button (Left) + Room Title & Coins */}
+        {(hasAnyModPower || room.roomNotice || room.type === 'party') && (
+          <div className="shrink-0 px-2.5 sm:px-3.5 pb-0.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {hasAnyModPower && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModActionReason('');
+                    setModPanelOpen(true);
+                  }}
+                  title="Angel Live Staff Controls"
+                  aria-label="Open Staff Moderation Controls"
+                  className={`h-6 px-2 rounded-lg hover:brightness-110 border flex items-center gap-1 text-[9.5px] font-extrabold cursor-pointer shrink-0 ${
+                    isAngelAdmin
+                      ? 'bg-gradient-to-r from-[#4C1D95]/95 to-[#B45309]/90 border-[#F5C451]/80 text-[#FFFBEB] shadow-[0_0_10px_rgba(245,196,81,0.4)]'
+                      : isAngelOfficial
+                      ? 'bg-gradient-to-r from-[#0369A1]/95 to-[#B45309]/85 border-sky-300/80 text-white shadow-[0_0_10px_rgba(56,189,248,0.4)]'
+                      : 'bg-gradient-to-r from-emerald-700/90 to-amber-700/85 border-emerald-400/70 text-[#ECFDF5] shadow-[0_0_10px_rgba(16,185,129,0.35)]'
+                  }`}
+                >
+                  <ShieldCheck className="w-3 h-3 text-[#FDE68A]" />
+                  <span>{staffButtonLabel}</span>
+                </button>
               )}
-            </p>
-            <span className="text-[10px] font-mono-num font-bold text-[#F5C451] bg-black/35 backdrop-blur-sm px-2 py-0.5 rounded-lg border border-white/10 shrink-0">
-              {privateUser.coins.toLocaleString()} Coins
-            </span>
+              {(room.roomNotice || room.type === 'party') && (
+                <p className="text-[10.5px] font-bold text-white/95 truncate drop-shadow flex items-center gap-1.5 min-w-0">
+                  <span className="text-[#F5C451] truncate">{room.title}</span>
+                  {room.seatsLocked && room.type === 'party' && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-amber-500/25 border border-amber-400/40 text-[8.5px] text-amber-200 font-semibold shrink-0">
+                      <Lock className="w-2.5 h-2.5" />
+                      Locked
+                    </span>
+                  )}
+                </p>
+              )}
+            </div>
+            {room.type === 'party' && (
+              <span className="text-[9.5px] font-mono-num font-bold text-[#F5C451] bg-black/35 backdrop-blur-sm px-2 py-0.5 rounded-lg border border-white/10 shrink-0">
+                {privateUser.coins.toLocaleString()} Coins
+              </span>
+            )}
           </div>
         )}
 
@@ -3670,14 +4050,14 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           </div>
         )}
 
-        {/* UPPER ~55% PARTY STAGE: Starts Immediately Below Top Nav (Host Centered Top + Left Gift Banner + 8 or 16 Seats Underneath) */}
+        {/* UPPER ~55% PARTY STAGE: Top Row (Host + Dedicated VIP Seat Side-by-Side) + Normal Guest Seats Grid */}
         {room.type === 'party' && (
           <section className="shrink-0 max-h-[55%] overflow-y-auto px-2 sm:px-4 pt-1 pb-1">
-            <div className="w-full max-w-xl mx-auto">
-              {/* Row 1: Left-of-Host Gift Banner | Centered Host Seat | Balancing Right Spacer */}
-              <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 sm:gap-2.5 mb-1.5">
-                {/* LEFT OF HOST DP: Party Gift Send Banner (Replaces bottom gift pill & comment spam) */}
-                <div className="min-w-0 flex justify-end items-center">
+            <div className="w-full max-w-xl mx-auto space-y-1.5">
+              {/* Row 1: Host Seat (Left-Center) + Dedicated VIP Seat (Right-Center) + Floating Gift Burst */}
+              <div className="relative flex items-start justify-center pt-1 pb-0.5">
+                {/* Floating Party Gift Send Banner (Never squeezes Host & VIP seats on narrow phones) */}
+                <div className="pointer-events-none absolute top-0 left-0 z-20 max-w-[175px] sm:max-w-[220px]">
                   <AnimatePresence mode="wait">
                     {activeGiftBurst && (
                       <motion.button
@@ -3690,16 +4070,16 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                         onClick={() =>
                           activeGiftBurst.senderUid && openRoomUserCard(activeGiftBurst.senderUid)
                         }
-                        className="w-full max-w-[168px] sm:max-w-[220px] text-left rounded-2xl bg-gradient-to-r from-[#1A1130]/92 via-[#2B194D]/92 to-[#D99B26]/35 backdrop-blur-md border border-[#F5C451]/60 px-2 py-1.5 shadow-[0_6px_22px_rgba(245,196,81,0.35)] flex items-center gap-1.5 cursor-pointer"
+                        className="pointer-events-auto w-full text-left rounded-2xl bg-gradient-to-r from-[#1A1130]/94 via-[#2B194D]/94 to-[#D99B26]/38 backdrop-blur-md border border-[#F5C451]/65 px-2 py-1.5 shadow-[0_6px_22px_rgba(245,196,81,0.35)] flex items-center gap-1.5 cursor-pointer"
                       >
                         <GiftThumbnail
                           gift={activeGiftBurst.gift}
-                          sizeClass="w-8 h-8 sm:w-9 sm:h-9 shrink-0"
-                          iconClass="w-4 h-4"
+                          sizeClass="w-7 h-7 sm:w-8 sm:h-8 shrink-0"
+                          iconClass="w-3.5 h-3.5"
                         />
                         <div className="min-w-0 flex-1 leading-tight">
                           <div className="flex items-center gap-1 min-w-0">
-                            <span className="text-[10px] font-extrabold text-[#F5C451] truncate">
+                            <span className="text-[9.5px] font-extrabold text-[#F5C451] truncate">
                               {activeGiftBurst.senderName}
                             </span>
                             {(activeGiftBurst.comboCount || 1) > 1 && (
@@ -3708,11 +4088,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                               </span>
                             )}
                           </div>
-                          <p className="text-[9px] text-white/95 font-semibold line-clamp-2 break-words">
+                          <p className="text-[8.5px] text-white/95 font-semibold line-clamp-2 break-words">
                             sent <span className="text-[#FDE047]">{activeGiftBurst.gift.name}</span>
-                            {typeof activeGiftBurst.coins === 'number' && activeGiftBurst.coins > 0
-                              ? ` (${activeGiftBurst.coins.toLocaleString()} Coins)`
-                              : ''}
                             {activeGiftBurst.recipientName
                               ? ` to ${activeGiftBurst.recipientName}`
                               : ''}
@@ -3723,115 +4100,303 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   </AnimatePresence>
                 </div>
 
-                {/* CENTER: Host Seat */}
-                <div className="flex flex-col items-center">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (isHost) {
-                        void togglePartySeat(room, 0);
-                      } else {
-                        openRoomUserCard(hostSeatData.uid);
-                      }
-                    }}
-                    className="relative group cursor-pointer"
-                    aria-label={
-                      isHost
-                        ? 'Toggle Host microphone'
-                        : `View Host ${hostSeatData.displayName} options`
-                    }
-                  >
-                    <span className="absolute -top-2 left-1/2 -translate-x-1/2 z-10 px-1.5 py-[1px] rounded-md bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[8px] font-extrabold uppercase tracking-wider flex items-center gap-0.5 shadow whitespace-nowrap">
-                      <Crown className="w-2.5 h-2.5" />
-                      Host
-                    </span>
-
-                    <div
-                      className={`rounded-full transition-all ${
-                        speakingUids.has(hostSeatData.uid) && !hostSeatData.isMuted
-                          ? 'ring-3 ring-emerald-400/80 shadow-[0_0_26px_rgba(52,211,153,0.65)] scale-[1.03]'
-                          : ''
-                      }`}
-                    >
-                      <AngelAvatar
-                        src={hostProfile?.avatarUrl || hostSeatData.avatarUrl}
-                        name={hostSeatData.displayName}
-                        size={isSixteenSeats ? 'sm' : 'md'}
-                        frameId={hostProfile?.activeFrameId}
-                        showBlueTick={hasEffectiveBlueTick(hostProfile)}
-                      />
-                    </div>
-
-                    <span className="absolute -bottom-0.5 -left-0.5 z-30 w-5 h-5 rounded-full bg-[#120C21]/95 border border-[#F5C451]/60 flex items-center justify-center shadow">
-                      {hostSeatData.isMuted ? (
-                        <MicOff className="w-2.5 h-2.5 text-rose-400" />
-                      ) : (
-                        <Mic className="w-2.5 h-2.5 text-[#F5C451]" />
-                      )}
-                    </span>
-                  </button>
-
-                  <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[160px]">
-                    <span className="text-[10px] font-bold text-white truncate drop-shadow">
-                      {hostSeatData.displayName}
-                    </span>
+                {/* CENTER PAIR: Host Seat (Left-Center) + Dedicated Host-Assigned VIP Seat (Right-Center) */}
+                <div className="flex items-start justify-center gap-6 sm:gap-10">
+                  {/* Host Seat (seatIndex 0) */}
+                  <div className="flex flex-col items-center">
                     <button
                       type="button"
-                      onClick={() => openPartyGiftFor(hostSeatData.uid)}
-                      className="px-1.5 py-[1px] rounded-md bg-black/45 backdrop-blur-sm border border-[#F5C451]/45 flex items-center gap-0.5 text-[9px] font-mono-num font-bold text-[#F5C451] cursor-pointer shrink-0"
+                      onClick={() => {
+                        if (isHost) {
+                          void togglePartySeat(room, 0);
+                        } else {
+                          openRoomUserCard(hostSeatData.uid);
+                        }
+                      }}
+                      className="relative group cursor-pointer"
+                      aria-label={
+                        isHost
+                          ? 'Toggle Host microphone'
+                          : `View Host ${hostSeatData.displayName} options`
+                      }
                     >
-                      <Gift className="w-2.5 h-2.5" />
-                      <span>{formatCompactNumber(hostSeatData.giftsReceived || 0)}</span>
+                      <span className="absolute -top-2 left-1/2 -translate-x-1/2 z-10 px-1.5 py-[1px] rounded-md bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[8px] font-extrabold uppercase tracking-wider flex items-center gap-0.5 shadow whitespace-nowrap">
+                        <Crown className="w-2.5 h-2.5" />
+                        Host
+                      </span>
+
+                      <div
+                        data-seat-uid={hostSeatData.uid}
+                        className={`rounded-full transition-all ${
+                          speakingUids.has(hostSeatData.uid) && !hostSeatData.isMuted
+                            ? 'ring-3 ring-emerald-400/80 shadow-[0_0_26px_rgba(52,211,153,0.65)] scale-[1.03]'
+                            : ''
+                        }`}
+                      >
+                        <AngelAvatar
+                          src={hostProfile?.avatarUrl || hostSeatData.avatarUrl}
+                          name={hostSeatData.displayName}
+                          size={isSixteenSeats ? 'sm' : 'md'}
+                          frameId={hostProfile?.activeFrameId}
+                          showBlueTick={hasEffectiveBlueTick(hostProfile)}
+                        />
+                      </div>
+
+                      <span className="absolute -bottom-0.5 -left-0.5 z-30 w-5 h-5 rounded-full bg-[#120C21]/95 border border-[#F5C451]/60 flex items-center justify-center shadow">
+                        {hostSeatData.isMuted ? (
+                          <MicOff className="w-2.5 h-2.5 text-rose-400" />
+                        ) : (
+                          <Mic className="w-2.5 h-2.5 text-[#F5C451]" />
+                        )}
+                      </span>
+                    </button>
+
+                    <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[116px]">
+                      <span className="text-[10px] font-bold text-white truncate drop-shadow">
+                        {hostSeatData.displayName}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openPartyGiftFor(hostSeatData.uid)}
+                        className="px-1.5 py-[1px] rounded-md bg-black/45 backdrop-blur-sm border border-[#F5C451]/45 flex items-center gap-0.5 text-[9px] font-mono-num font-bold text-[#F5C451] cursor-pointer shrink-0"
+                      >
+                        <Gift className="w-2.5 h-2.5" />
+                        <span>{formatCompactNumber(hostSeatData.giftsReceived || 0)}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Dedicated Top VIP Seat (seatIndex 17 — Host-Assigned Only, Nobody Can Self-Sit) */}
+                  {(() => {
+                    const vipOccupant = vipSeatData;
+                    const isMyVipSeat = vipOccupant?.uid === currentUser.uid;
+                    const vipProfile = vipOccupant ? userProfileById.get(vipOccupant.uid) : undefined;
+                    const vipAvatar = vipProfile?.avatarUrl || vipOccupant?.avatarUrl || '';
+                    const vipName = vipProfile?.displayName || vipOccupant?.displayName || '';
+                    return (
+                      <div className="flex flex-col items-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isHost) {
+                              if (vipOccupant) {
+                                openRoomUserCard(vipOccupant.uid);
+                              } else {
+                                openHostControls('vip');
+                              }
+                              return;
+                            }
+                            if (isMyVipSeat) {
+                              void togglePartySeat(room, VIP_SEAT_INDEX);
+                            } else if (vipOccupant) {
+                              openRoomUserCard(vipOccupant.uid);
+                            } else {
+                              showToast(
+                                'VIP Seat is Host-assigned only — only the Host can seat someone here',
+                                'info'
+                              );
+                            }
+                          }}
+                          className="relative group cursor-pointer"
+                          aria-label={
+                            vipOccupant
+                              ? `VIP Seat: ${vipName}`
+                              : isHost
+                              ? 'Assign VIP Seat'
+                              : 'VIP Seat (Host assigned only)'
+                          }
+                        >
+                          <span className="absolute -top-2 left-1/2 -translate-x-1/2 z-10 px-1.5 py-[1px] rounded-md bg-gradient-to-r from-[#9B5CFF] via-[#F5C451] to-[#D99B26] text-[#140D04] text-[8px] font-extrabold uppercase tracking-wider flex items-center gap-0.5 shadow whitespace-nowrap">
+                            <Crown className="w-2.5 h-2.5" />
+                            VIP Seat
+                          </span>
+
+                          {vipOccupant ? (
+                            <div
+                              data-seat-uid={vipOccupant.uid}
+                              className={`rounded-full transition-all ${
+                                speakingUids.has(vipOccupant.uid) && !vipOccupant.isMuted
+                                  ? 'ring-3 ring-emerald-400/80 shadow-[0_0_24px_rgba(52,211,153,0.65)] scale-[1.03]'
+                                  : 'ring-2 ring-[#F5C451]/75 shadow-[0_0_18px_rgba(245,196,81,0.4)]'
+                              }`}
+                            >
+                              <AngelAvatar
+                                src={vipAvatar}
+                                name={vipName}
+                                size={isSixteenSeats ? 'sm' : 'md'}
+                                frameId={vipProfile?.activeFrameId}
+                                showBlueTick={hasEffectiveBlueTick(vipProfile)}
+                              />
+                            </div>
+                          ) : (
+                            <div
+                              className={`rounded-full bg-gradient-to-br from-[#231342]/80 via-[#150C2B]/85 to-[#3D2512]/70 backdrop-blur-md border-2 border-[#F5C451]/70 group-hover:border-[#F5C451] shadow-[0_0_20px_rgba(245,196,81,0.28)] flex flex-col items-center justify-center text-[#F5C451] transition-all ${
+                                isSixteenSeats
+                                  ? 'w-11 h-11 sm:w-12 sm:h-12'
+                                  : 'w-14 h-14 sm:w-16 sm:h-16'
+                              }`}
+                            >
+                              {isHost ? (
+                                <Crown className="w-4 h-4 sm:w-5 sm:h-5 text-[#F5C451]" />
+                              ) : (
+                                <Lock className="w-4 h-4 sm:w-5 sm:h-5 text-[#F5C451]/90" />
+                              )}
+                              <span className="text-[7.5px] font-extrabold uppercase tracking-wider mt-0.5 text-[#FDE047]">
+                                {isHost ? 'Assign' : 'VIP'}
+                              </span>
+                            </div>
+                          )}
+
+                          {vipOccupant && (
+                            <span className="absolute -bottom-0.5 -right-0.5 z-30 w-5 h-5 rounded-full bg-[#120C21]/95 border border-[#F5C451]/60 flex items-center justify-center shadow">
+                              {vipOccupant.isMuted ? (
+                                <MicOff className="w-2.5 h-2.5 text-rose-400" />
+                              ) : (
+                                <Mic className="w-2.5 h-2.5 text-[#F5C451]" />
+                              )}
+                            </span>
+                          )}
+                        </button>
+
+                        {vipOccupant ? (
+                          <div className="mt-0.5 flex items-center justify-center gap-1 max-w-[116px]">
+                            <span className="text-[10px] font-bold text-[#FDE047] truncate drop-shadow">
+                              {isMyVipSeat ? `${vipName.split(' ')[0]} (You)` : vipName}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => openPartyGiftFor(vipOccupant.uid)}
+                              className="px-1.5 py-[1px] rounded-md bg-black/45 backdrop-blur-sm border border-[#F5C451]/45 flex items-center gap-0.5 text-[9px] font-mono-num font-bold text-[#F5C451] cursor-pointer shrink-0"
+                            >
+                              <Gift className="w-2.5 h-2.5" />
+                              <span>{formatCompactNumber(vipOccupant.giftsReceived || 0)}</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="mt-0.5 text-[9.5px] font-semibold text-[#F5C451] drop-shadow">
+                            {isHost ? 'Tap to Assign' : 'Host VIP Only'}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+
+              {/* Host Incoming Seat Request Live Notification Bar */}
+              {isHost && seatRequests.length > 0 && (
+                <div className="rounded-2xl bg-gradient-to-r from-[#D99B26]/30 via-[#1B1133]/90 to-[#9B5CFF]/30 backdrop-blur-md border border-[#F5C451]/60 px-2.5 py-1.5 flex items-center justify-between gap-2 shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => openHostControls('invite')}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    <AngelAvatar
+                      src={
+                        userProfileById.get(seatRequests[0].uid)?.avatarUrl ||
+                        seatRequests[0].avatarUrl ||
+                        ''
+                      }
+                      name={seatRequests[0].displayName}
+                      size="xs"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-[10.5px] font-bold text-white truncate">
+                        <span className="text-[#F5C451]">
+                          {userProfileById.get(seatRequests[0].uid)?.displayName ||
+                            seatRequests[0].displayName}
+                        </span>{' '}
+                        requested{' '}
+                        {seatRequests[0].preferredSeatIndex &&
+                        seatRequests[0].preferredSeatIndex > 0
+                          ? `Seat #${seatRequests[0].preferredSeatIndex}`
+                          : 'a seat'}
+                      </p>
+                      {seatRequests.length > 1 && (
+                        <p className="text-[9px] text-[#E5D4FF]">
+                          +{seatRequests.length - 1} more waiting · Tap to view all
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={seatActionBusy}
+                      onClick={() => void handleHostApproveSeatRequest(seatRequests[0])}
+                      className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[10px] font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      Accept
+                    </button>
+                    <button
+                      type="button"
+                      disabled={seatActionBusy}
+                      onClick={() => void handleHostRejectSeatRequest(seatRequests[0].uid)}
+                      className="px-2 py-1 rounded-lg bg-white/15 hover:bg-rose-500/35 text-white text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      Reject
                     </button>
                   </div>
                 </div>
+              )}
 
-                {/* RIGHT: Balancing Spacer so Host DP stays centered */}
-                <div aria-hidden="true" />
-              </div>
-
-              {/* Guest Seats Grid: 4 Columns, Tightly Sized for Both 8 and 16 Seats */}
+              {/* Guest Seats Grid: 4 Columns, All Normal Seats #1..#8 or #1..#16 */}
               <div
                 className={`grid grid-cols-4 ${
-                  isSixteenSeats ? 'gap-x-1 gap-y-1 sm:gap-x-2 sm:gap-y-1.5' : 'gap-x-1.5 gap-y-2 sm:gap-x-3 sm:gap-y-2.5'
+                  isSixteenSeats
+                    ? 'gap-x-1 gap-y-1 sm:gap-x-2 sm:gap-y-1.5'
+                    : 'gap-x-1.5 gap-y-2 sm:gap-x-3 sm:gap-y-2.5'
                 }`}
               >
                 {Array.from({ length: partyGuestCapacity }).map((_, offset) => {
                   const seatNumber = offset + 1;
-                  const isVipSeat = seatNumber === 1;
                   const occupant = room.seats.find((s) => s.seatIndex === seatNumber);
                   const isMySeat = occupant?.uid === currentUser.uid;
-                  const seatLabel = isVipSeat ? 'VIP Seat' : `Seat ${seatNumber}`;
-                  const vipReservedForOther =
-                    isVipSeat &&
+                  const isSeatLocked = Boolean(
+                    room.seatsLocked || lockedSeatIndices.includes(seatNumber)
+                  );
+                  const hasMyRequestHere =
                     !occupant &&
-                    room.vipSeatAssigneeUid !== currentUser.uid;
+                    !isHost &&
+                    myPendingSeatRequest?.preferredSeatIndex === seatNumber;
+                  const seatLabel = `Seat ${seatNumber}`;
 
                   return (
                     <div key={seatNumber} className="flex flex-col items-center min-w-0">
                       <button
                         type="button"
                         onClick={() => {
-                          if (isHost && isVipSeat && !occupant) {
-                            openHostControls('vip');
+                          if (isHost) {
+                            setHostSeatMenuIndex(seatNumber);
                             return;
                           }
-                          if (occupant && !isMySeat) {
-                            openRoomUserCard(occupant.uid);
-                          } else {
+                          if (isMySeat) {
                             void togglePartySeat(room, seatNumber);
+                            return;
+                          }
+                          if (occupant) {
+                            openRoomUserCard(occupant.uid);
+                            return;
+                          }
+                          if (isSeatLocked) {
+                            showToast(
+                              room.seatsLocked
+                                ? 'All seats are locked by Host'
+                                : `Seat ${seatNumber} is locked by Host`,
+                              'info'
+                            );
+                            return;
+                          }
+                          if (hasMyRequestHere) {
+                            void cancelPartySeatRequest(room);
+                          } else {
+                            void requestPartySeat(room, seatNumber);
                           }
                         }}
                         className="relative group cursor-pointer"
                       >
-                        {isVipSeat && (
-                          <span className="absolute -top-2 left-1/2 -translate-x-1/2 z-10 px-1.5 py-[1px] rounded-md bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[7px] font-extrabold uppercase tracking-wider flex items-center gap-0.5 shadow whitespace-nowrap">
-                            <Crown className="w-2 h-2" />
-                            VIP
-                          </span>
-                        )}
-
                         <div
+                          data-seat-uid={occupant?.uid}
                           className={`relative rounded-full flex items-center justify-center transition-all ${
                             isSixteenSeats
                               ? 'w-10 h-10 sm:w-12 sm:h-12'
@@ -3840,11 +4405,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                             occupant
                               ? speakingUids.has(occupant.uid) && !occupant.isMuted
                                 ? 'p-[2px] bg-gradient-to-tr from-emerald-400 via-[#F5C451] to-emerald-400 ring-2 ring-emerald-400/75 shadow-[0_0_20px_rgba(52,211,153,0.6)] scale-[1.03]'
-                                : isVipSeat
-                                ? 'p-[2px] bg-gradient-to-tr from-[#F5C451] via-[#C084FC] to-[#F5C451] shadow-[0_0_16px_rgba(245,196,81,0.45)]'
                                 : 'p-[2px] bg-gradient-to-tr from-[#9B5CFF] to-[#F5C451]/80'
-                              : isVipSeat
-                              ? 'bg-black/42 backdrop-blur-sm border border-[#F5C451]/70 hover:border-[#F5C451]'
+                              : isSeatLocked
+                              ? 'bg-black/48 backdrop-blur-sm border border-amber-400/55 text-amber-200'
+                              : hasMyRequestHere
+                              ? 'bg-[#F5C451]/20 backdrop-blur-sm border-2 border-[#F5C451] shadow-[0_0_14px_rgba(245,196,81,0.4)]'
                               : 'bg-black/38 backdrop-blur-sm border border-dashed border-white/30 hover:border-[#F5C451]/60'
                           }`}
                         >
@@ -3882,36 +4447,36 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           ) : (
                             <div
                               className={`flex flex-col items-center ${
-                                isVipSeat
+                                isSeatLocked
+                                  ? 'text-amber-300'
+                                  : hasMyRequestHere
                                   ? 'text-[#F5C451]'
                                   : 'text-white/80 group-hover:text-[#F5C451]'
                               }`}
                             >
-                              {isVipSeat ? (
-                                vipReservedForOther ? (
-                                  <Lock className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Crown className="w-3.5 h-3.5" />
-                                )
-                              ) : room.seatsLocked ? (
-                                <Lock className="w-3 h-3 opacity-80" />
+                              {isSeatLocked ? (
+                                <Lock className="w-3.5 h-3.5 opacity-90" />
+                              ) : hasMyRequestHere ? (
+                                <Hand className="w-3.5 h-3.5 animate-pulse" />
                               ) : (
                                 <Mic className="w-3.5 h-3.5 opacity-85" />
                               )}
                               <span className="text-[8px] font-bold leading-none mt-0.5">
-                                {isVipSeat ? 'VIP' : seatNumber}
+                                {seatNumber}
                               </span>
                             </div>
                           )}
                         </div>
                       </button>
 
-                      {/* Occupant Name or VIP Assignee / Seat Label */}
+                      {/* Occupant Name or Seat Label */}
                       <span
                         className={`mt-0.5 text-[9px] sm:text-[10px] font-semibold truncate max-w-[70px] drop-shadow ${
                           occupant
                             ? 'text-white'
-                            : isVipSeat
+                            : isSeatLocked
+                            ? 'text-amber-200/90'
+                            : hasMyRequestHere
                             ? 'text-[#F5C451]'
                             : 'text-white/85'
                         }`}
@@ -3920,8 +4485,6 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           ? isMySeat
                             ? `${occupant.displayName.split(' ')[0]} (You)`
                             : occupant.displayName
-                          : isVipSeat && room.vipSeatAssigneeName
-                          ? room.vipSeatAssigneeName
                           : seatLabel}
                       </span>
 
@@ -3936,16 +4499,22 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           <span>{formatCompactNumber(occupant.giftsReceived || 0)}</span>
                         </button>
                       ) : !isSixteenSeats ? (
-                        <span className="text-[8px] text-white/65 leading-none">
-                          {isVipSeat
-                            ? room.vipSeatAssigneeName
-                              ? 'VIP Assigned'
-                              : isHost
-                              ? 'Tap Assign'
-                              : 'Host VIP'
-                            : room.seatsLocked
+                        <span
+                          className={`text-[8px] leading-none ${
+                            isSeatLocked
+                              ? 'text-amber-300/90'
+                              : hasMyRequestHere
+                              ? 'text-[#F5C451] font-bold'
+                              : 'text-white/65'
+                          }`}
+                        >
+                          {isSeatLocked
                             ? 'Locked'
-                            : 'Open'}
+                            : hasMyRequestHere
+                            ? 'Requested'
+                            : isHost
+                            ? 'Tap Manage'
+                            : 'Request'}
                         </span>
                       ) : null}
                     </div>
@@ -4022,8 +4591,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   <p className="text-[11px] font-bold text-white truncate">
                     Host invited you to{' '}
                     <span className="text-[#F5C451]">
-                      {myPendingInvite.seatIndex === 1
-                        ? 'VIP Seat #1'
+                      {myPendingInvite.seatIndex === VIP_SEAT_INDEX
+                        ? 'Top VIP Seat'
                         : myPendingInvite.seatIndex === 0
                         ? 'an Open Seat'
                         : `Seat #${myPendingInvite.seatIndex}`}
@@ -4347,37 +4916,56 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               <span className="hidden sm:inline text-[11px] font-semibold">Share</span>
             </button>
 
-            {/* 3. Gift Box (+ Floating Rapid Stage Combo Button right above when active) */}
+            {/* 3. Gift Box (+ Floating Circular Rapid Stage Combo Button up to ×1000) */}
             <div className="relative shrink-0">
               <AnimatePresence>
-                {stageCombo && privateUser.coins >= stageCombo.gift.price && (
-                  <motion.button
-                    key="stage-combo-btn"
-                    type="button"
-                    initial={{ opacity: 0, scale: 0.7, y: 12 }}
-                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.7, y: 12 }}
-                    whileTap={{ scale: 0.9 }}
-                    onClick={handleStageComboTap}
-                    title={`Rapid Combo ${stageCombo.gift.name} (${stageCombo.gift.price.toLocaleString()} Coins)`}
-                    className="absolute bottom-[calc(100%+10px)] right-0 z-30 flex items-center gap-1.5 pl-1.5 pr-3 py-1.5 rounded-2xl bg-gradient-to-r from-[#7C3AED] via-[#A855F7] to-[#F5C451] text-white shadow-[0_6px_26px_rgba(168,85,247,0.6)] border border-[#F5C451]/70 cursor-pointer whitespace-nowrap"
-                  >
-                    <GiftThumbnail
-                      gift={stageCombo.gift}
-                      sizeClass="w-7 h-7 shrink-0"
-                      iconClass="w-3.5 h-3.5"
-                    />
-                    <div className="text-left leading-tight">
-                      <div className="flex items-center gap-0.5 text-[11px] font-black tracking-wide">
-                        <Zap className="w-3 h-3 fill-current text-[#FEF08A]" />
-                        <span>COMBO ×{stageCombo.count}</span>
-                      </div>
-                      <p className="text-[9px] font-mono-num font-bold text-[#FEF08A]">
-                        {stageCombo.gift.price.toLocaleString()} Coins
-                      </p>
-                    </div>
-                  </motion.button>
-                )}
+                {stageCombo &&
+                  stageCombo.count < 1000 &&
+                  privateUser.coins >=
+                    stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length) && (
+                    <motion.button
+                      key="stage-combo-btn"
+                      type="button"
+                      initial={{ opacity: 0, scale: 0.65, y: 14 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      exit={{ opacity: 0, scale: 0.65, y: 14 }}
+                      whileTap={{ scale: 0.88 }}
+                      onClick={handleStageComboTap}
+                      title={`Rapid Combo ${stageCombo.gift.name} (Up to ×1000)`}
+                      className="absolute bottom-[calc(100%+12px)] right-0 z-30 w-16 h-16 rounded-full bg-gradient-to-br from-[#7C3AED] via-[#C026D3] to-[#F5C451] text-white shadow-[0_0_28px_rgba(245,196,81,0.7)] border-2 border-[#FEF08A] flex flex-col items-center justify-center cursor-pointer select-none"
+                    >
+                      <svg
+                        key={stageCombo.count}
+                        className="absolute -inset-[3px] w-[calc(100%+6px)] h-[calc(100%+6px)] -rotate-90 pointer-events-none"
+                        viewBox="0 0 68 68"
+                      >
+                        <motion.circle
+                          cx="34"
+                          cy="34"
+                          r="31"
+                          fill="none"
+                          stroke="#FEF08A"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeDasharray={195}
+                          initial={{ strokeDashoffset: 0 }}
+                          animate={{ strokeDashoffset: 195 }}
+                          transition={{ duration: 5.5, ease: 'linear' }}
+                        />
+                      </svg>
+                      <span className="text-[9px] font-black uppercase tracking-wider text-[#FEF08A] leading-none">
+                        COMBO
+                      </span>
+                      <span className="font-mono-num text-sm font-black text-white leading-tight drop-shadow">
+                        ×{stageCombo.count}
+                      </span>
+                      <span className="font-mono-num text-[8px] font-bold text-[#FEF08A] leading-none">
+                        {(
+                          stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length)
+                        ).toLocaleString()}
+                      </span>
+                    </motion.button>
+                  )}
               </AnimatePresence>
 
               <button
@@ -4450,9 +5038,55 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             {speakerOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
           </button>
 
-          {/* 4, 5, 6. Host Party Buttons: Mute All, Music, Cover Photo */}
+          {/* Viewer Seat Request Button (Party Viewers Not Seated Yet) */}
+          {room.type === 'party' && !isHost && !myPartySeat && (
+            <button
+              type="button"
+              onClick={() => {
+                if (myPendingSeatRequest) {
+                  void cancelPartySeatRequest(room);
+                } else {
+                  void requestPartySeat(room, 0);
+                }
+              }}
+              title={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
+              aria-label={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
+              className={`relative h-[34px] min-[390px]:h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                myPendingSeatRequest
+                  ? 'bg-[#F5C451]/28 border-[#F5C451] text-[#FDE047]'
+                  : 'bg-[#9B5CFF]/30 border-[#C084FC]/60 hover:border-[#F5C451] text-white'
+              }`}
+            >
+              <Hand className={`w-3.5 h-3.5 ${myPendingSeatRequest ? 'animate-pulse' : ''}`} />
+              <span className="text-[10.5px] sm:text-[11px] font-bold whitespace-nowrap">
+                {myPendingSeatRequest ? 'Requested' : 'Request'}
+              </span>
+            </button>
+          )}
+
+          {/* 4, 5, 6. Host Party Buttons: Invite/Requests, Mute All, Music, Cover Photo */}
           {room.type === 'party' && isHost && (
             <>
+              <button
+                type="button"
+                onClick={() => openHostControls('invite')}
+                title="Invite Viewers & Seat Requests"
+                aria-label="Invite Viewers and Seat Requests"
+                className={`relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                  seatRequests.length > 0
+                    ? 'bg-[#F5C451]/28 border-[#F5C451] text-[#FDE047]'
+                    : 'bg-black/42 border-white/18 text-emerald-300 hover:border-emerald-400/60'
+                }`}
+              >
+                <UserPlus className="w-4 h-4" />
+                <span className="hidden sm:inline text-[11px] font-bold text-white">Invite</span>
+                {seatRequests.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold font-mono-num flex items-center justify-center shadow">
+                    {seatRequests.length}
+                  </span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => void toggleMuteAllPartyGuests(room)}
@@ -4603,37 +5237,56 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </button>
           )}
 
-          {/* 9. Send Gift (+ Floating Rapid Stage Combo Button right above when active) */}
+          {/* 9. Send Gift (+ Floating Circular Rapid Stage Combo Button up to ×1000) */}
           <div className="relative shrink-0">
             <AnimatePresence>
-              {stageCombo && privateUser.coins >= stageCombo.gift.price && (
-                <motion.button
-                  key="stage-combo-btn"
-                  type="button"
-                  initial={{ opacity: 0, scale: 0.7, y: 12 }}
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.7, y: 12 }}
-                  whileTap={{ scale: 0.9 }}
-                  onClick={handleStageComboTap}
-                  title={`Rapid Combo ${stageCombo.gift.name} (${stageCombo.gift.price.toLocaleString()} Coins)`}
-                  className="absolute bottom-[calc(100%+10px)] right-0 z-30 flex items-center gap-1.5 pl-1.5 pr-3 py-1.5 rounded-2xl bg-gradient-to-r from-[#7C3AED] via-[#A855F7] to-[#F5C451] text-white shadow-[0_6px_26px_rgba(168,85,247,0.6)] border border-[#F5C451]/70 cursor-pointer whitespace-nowrap"
-                >
-                  <GiftThumbnail
-                    gift={stageCombo.gift}
-                    sizeClass="w-7 h-7 shrink-0"
-                    iconClass="w-3.5 h-3.5"
-                  />
-                  <div className="text-left leading-tight">
-                    <div className="flex items-center gap-0.5 text-[11px] font-black tracking-wide">
-                      <Zap className="w-3 h-3 fill-current text-[#FEF08A]" />
-                      <span>COMBO ×{stageCombo.count}</span>
-                    </div>
-                    <p className="text-[9px] font-mono-num font-bold text-[#FEF08A]">
-                      {stageCombo.gift.price.toLocaleString()} Coins
-                    </p>
-                  </div>
-                </motion.button>
-              )}
+              {stageCombo &&
+                stageCombo.count < 1000 &&
+                privateUser.coins >=
+                  stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length) && (
+                  <motion.button
+                    key="stage-combo-btn"
+                    type="button"
+                    initial={{ opacity: 0, scale: 0.65, y: 14 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.65, y: 14 }}
+                    whileTap={{ scale: 0.88 }}
+                    onClick={handleStageComboTap}
+                    title={`Rapid Combo ${stageCombo.gift.name} (Up to ×1000)`}
+                    className="absolute bottom-[calc(100%+12px)] right-0 z-30 w-16 h-16 rounded-full bg-gradient-to-br from-[#7C3AED] via-[#C026D3] to-[#F5C451] text-white shadow-[0_0_28px_rgba(245,196,81,0.7)] border-2 border-[#FEF08A] flex flex-col items-center justify-center cursor-pointer select-none"
+                  >
+                    <svg
+                      key={stageCombo.count}
+                      className="absolute -inset-[3px] w-[calc(100%+6px)] h-[calc(100%+6px)] -rotate-90 pointer-events-none"
+                      viewBox="0 0 68 68"
+                    >
+                      <motion.circle
+                        cx="34"
+                        cy="34"
+                        r="31"
+                        fill="none"
+                        stroke="#FEF08A"
+                        strokeWidth="3"
+                        strokeLinecap="round"
+                        strokeDasharray={195}
+                        initial={{ strokeDashoffset: 0 }}
+                        animate={{ strokeDashoffset: 195 }}
+                        transition={{ duration: 5.5, ease: 'linear' }}
+                      />
+                    </svg>
+                    <span className="text-[9px] font-black uppercase tracking-wider text-[#FEF08A] leading-none">
+                      COMBO
+                    </span>
+                    <span className="font-mono-num text-sm font-black text-white leading-tight drop-shadow">
+                      ×{stageCombo.count}
+                    </span>
+                    <span className="font-mono-num text-[8px] font-bold text-[#FEF08A] leading-none">
+                      {(
+                        stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length)
+                      ).toLocaleString()}
+                    </span>
+                  </motion.button>
+                )}
             </AnimatePresence>
 
             <button
@@ -4655,12 +5308,16 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       {isHost && (
         <PartyHostControlsModal
           open={hostControlsOpen}
-          onClose={() => setHostControlsOpen(false)}
+          onClose={() => {
+            setHostControlsOpen(false);
+            setHostControlsInviteSeat(null);
+          }}
           room={room}
           allUsers={allUsers}
           roomViewers={roomViewers}
           messages={messages}
           initialTab={hostControlsTab}
+          initialInviteSeatIndex={hostControlsInviteSeat}
           focusUserUid={hostControlsFocusUid}
           allGuestsMuted={allGuestsMuted}
           onToggleMuteAll={() => void toggleMuteAllPartyGuests(room)}
@@ -4670,6 +5327,176 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           onClearedHistory={() => setMessages([])}
           showToast={showToast}
         />
+      )}
+
+      {/* Host Direct-Tap Seat Quick Action Sheet (Lock / Unlock Seat, Invite Viewer, Mute / Unseat, Lock All) */}
+      {isHost && hostSeatMenuIndex !== null && (
+        (() => {
+          const seatNum = hostSeatMenuIndex;
+          const occ = room.seats.find((s) => s.seatIndex === seatNum) || null;
+          const isLocked = Boolean(room.seatsLocked || lockedSeatIndices.includes(seatNum));
+          const occProf = occ ? userProfileById.get(occ.uid) : undefined;
+          return (
+            <div
+              className="fixed inset-0 z-[73] flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4"
+              onClick={() => setHostSeatMenuIndex(null)}
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="w-full max-w-sm rounded-3xl bg-[#161028] border border-white/15 p-4 sm:p-5 space-y-3 shadow-2xl"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {occ ? (
+                      <AngelAvatar
+                        src={occProf?.avatarUrl || occ.avatarUrl}
+                        name={occProf?.displayName || occ.displayName}
+                        size="sm"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-2xl bg-[#F5C451]/15 border border-[#F5C451]/45 flex items-center justify-center text-[#F5C451] shrink-0">
+                        {isLocked ? <Lock className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <h3 className="font-display text-sm font-bold text-white truncate">
+                        Seat #{seatNum}{' '}
+                        {occ
+                          ? `· ${occProf?.displayName || occ.displayName}`
+                          : isLocked
+                          ? '· Locked'
+                          : '· Empty'}
+                      </h3>
+                      <p className="text-[11px] text-[#9B8FC0]">
+                        Host Seat Management
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setHostSeatMenuIndex(null)}
+                    aria-label="Close seat menu"
+                    className="w-8 h-8 rounded-xl bg-white/8 hover:bg-white/15 text-white flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="space-y-2">
+                  {occ ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          disabled={seatActionBusy}
+                          onClick={() => void handleHostToggleSeatOccupantMute(seatNum)}
+                          className="min-h-[42px] px-3 rounded-xl bg-white/8 hover:bg-white/14 border border-white/12 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          {occ.isMuted ? (
+                            <>
+                              <Mic className="w-3.5 h-3.5 text-emerald-300" />
+                              Unmute Mic
+                            </>
+                          ) : (
+                            <>
+                              <MicOff className="w-3.5 h-3.5 text-rose-400" />
+                              Mute Mic
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={seatActionBusy}
+                          onClick={() => void handleHostUnseatByNumber(seatNum)}
+                          className="min-h-[42px] px-3 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <UserMinus className="w-3.5 h-3.5" />
+                          Remove Seat
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const targetUid = occ.uid;
+                          setHostSeatMenuIndex(null);
+                          openRoomUserCard(targetUid);
+                        }}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#9B5CFF]/22 hover:bg-[#9B5CFF]/35 border border-[#C084FC]/45 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 text-[#C084FC]" />
+                        Open Profile / VIP / Kick
+                      </button>
+                      <button
+                        type="button"
+                        disabled={seatActionBusy}
+                        onClick={() => void handleHostToggleSingleSeatLock(seatNum)}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/45 text-rose-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Lock className="w-3.5 h-3.5" />
+                        Lock Seat #{seatNum} (Unseat &amp; Lock)
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHostSeatMenuIndex(null);
+                          openHostControls('invite', null, seatNum);
+                        }}
+                        className="w-full min-h-[44px] px-3 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                        Invite Live Viewer to Seat #{seatNum}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={seatActionBusy}
+                        onClick={() => void handleHostToggleSingleSeatLock(seatNum)}
+                        className={`w-full min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
+                          isLocked
+                            ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/45 text-emerald-200'
+                            : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/45 text-amber-200'
+                        }`}
+                      >
+                        {isLocked ? (
+                          <>
+                            <Unlock className="w-3.5 h-3.5" />
+                            Unlock Seat #{seatNum}
+                          </>
+                        ) : (
+                          <>
+                            <Lock className="w-3.5 h-3.5" />
+                            Lock Seat #{seatNum}
+                          </>
+                        )}
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={seatActionBusy}
+                    onClick={() => void handleHostToggleAllSeatsLock()}
+                    className="w-full min-h-[40px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/12 text-[#D7CEF0] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {room.seatsLocked ? (
+                      <>
+                        <Unlock className="w-3.5 h-3.5 text-emerald-300" />
+                        Unlock All Seats
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5 text-amber-300" />
+                        Lock All Seats
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()
       )}
 
       {/* Live Viewers Sheet (Lists everyone currently inside THIS broadcast) */}
@@ -4710,8 +5537,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               {liveParticipants.map((p) => {
                 const roleLabel = p.isHostUser
                   ? 'Host'
-                  : p.seatIndex === 1
-                  ? 'VIP #1'
+                  : p.seatIndex === VIP_SEAT_INDEX
+                  ? 'VIP Seat'
                   : p.seatIndex !== null
                   ? `Seat #${p.seatIndex}`
                   : 'Viewer';
@@ -4762,7 +5589,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                       className={`px-2 py-0.5 rounded-lg text-[10px] font-bold shrink-0 ${
                         p.isHostUser
                           ? 'bg-[#F5C451]/25 text-[#F5C451] border border-[#F5C451]/45'
-                          : p.seatIndex === 1
+                          : p.seatIndex === VIP_SEAT_INDEX
                           ? 'bg-amber-500/25 text-amber-200 border border-amber-400/45'
                           : p.seatIndex !== null
                           ? 'bg-[#9B5CFF]/25 text-[#E9D5FF] border border-[#C084FC]/40'
@@ -4828,8 +5655,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                       {selectedRoomUser.isTargetHost
                         ? 'Room Host'
                         : selectedRoomUser.seat
-                        ? selectedRoomUser.seat.seatIndex === 1
-                          ? 'VIP Seat #1'
+                        ? selectedRoomUser.seat.seatIndex === VIP_SEAT_INDEX
+                          ? 'Top VIP Seat'
                           : `Seat #${selectedRoomUser.seat.seatIndex}`
                         : 'Live Viewer'}
                     </span>
@@ -4943,7 +5770,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 <div className="grid grid-cols-2 gap-2">
                   {room.type === 'party' && selectedRoomUser.seat ? (
                     <>
-                      {selectedRoomUser.seat.seatIndex !== 1 && (
+                      {selectedRoomUser.seat.seatIndex !== VIP_SEAT_INDEX && (
                         <button
                           type="button"
                           disabled={cardBusy}
@@ -4951,7 +5778,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           className="min-h-[40px] px-2.5 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
                         >
                           <Crown className="w-3.5 h-3.5" />
-                          Assign VIP #1
+                          Assign VIP Seat
                         </button>
                       )}
                       <button
@@ -4959,7 +5786,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                         disabled={cardBusy}
                         onClick={() => void handleCardUnseat(selectedRoomUser)}
                         className={`min-h-[40px] px-2.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-amber-200 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 ${
-                          selectedRoomUser.seat.seatIndex === 1 ? 'col-span-2' : ''
+                          selectedRoomUser.seat.seatIndex === VIP_SEAT_INDEX ? 'col-span-2' : ''
                         }`}
                       >
                         <UserMinus className="w-3.5 h-3.5" />
@@ -4967,15 +5794,26 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                       </button>
                     </>
                   ) : room.type === 'party' ? (
-                    <button
-                      type="button"
-                      disabled={cardBusy}
-                      onClick={() => void handleCardInviteToSeat(selectedRoomUser)}
-                      className="col-span-2 min-h-[40px] px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <UserPlus className="w-3.5 h-3.5" />
-                      Invite to Seat
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={cardBusy}
+                        onClick={() => void handleCardAssignVipSeat(selectedRoomUser)}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <Crown className="w-3.5 h-3.5" />
+                        Assign VIP Seat
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cardBusy}
+                        onClick={() => void handleCardInviteToSeat(selectedRoomUser)}
+                        className="min-h-[40px] px-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" />
+                        Invite Seat
+                      </button>
+                    </>
                   ) : null}
 
                   {isProtectedStaffProfile(selectedRoomUser.profile) ? (
@@ -5770,11 +6608,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         recipientName={
           room.type === 'pk' && pkSide === 'challenger'
             ? room.pkChallengerName
+            : room.type === 'party' && partyGiftTargetUids.length > 1
+            ? `${partyGiftTargetUids.length} Seated Participants`
             : room.type === 'party' && activePartyRecipient
             ? `${activePartyRecipient.displayName} (${activePartyRecipient.seatLabel})`
             : room.hostName
         }
-        onSend={(gift) => handleSendGift(gift)}
+        onSend={(gift, targetUids) => handleSendGift(gift, targetUids)}
         onComboSend={(gift, comboCount) => handleComboSendGift(gift, comboCount)}
         pkMode={room.type === 'pk'}
         pkSide={pkSide}
@@ -5784,6 +6624,8 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         partyRecipients={partyRecipients}
         selectedPartyUid={activePartyRecipient?.uid || room.hostId}
         onSelectPartyUid={setPartyGiftTargetUid}
+        selectedPartyUids={partyGiftTargetUids}
+        onChangeSelectedPartyUids={setPartyGiftTargetUids}
       />
       </div>
     </>

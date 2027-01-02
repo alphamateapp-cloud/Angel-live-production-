@@ -714,6 +714,8 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
         if (typeof item.liveHeightPercent === 'number') {
           payload.liveHeightPercent = item.liveHeightPercent;
         }
+        if (item.giftSection) payload.giftSection = item.giftSection;
+        if (item.giftEffectMode) payload.giftEffectMode = item.giftEffectMode;
       }
       await setDoc(doc(db, 'admin_store_items', item.id), payload);
       await logAdminAction(

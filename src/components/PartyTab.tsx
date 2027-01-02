@@ -7,7 +7,9 @@ import {
   Crown,
   Eye,
   Gift,
+  Globe,
   Image as ImageIcon,
+  KeyRound,
   Link2,
   Lock,
   Mic,
@@ -80,6 +82,8 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
   const [createOpen, setCreateOpen] = useState(false);
   const [roomTitle, setRoomTitle] = useState('');
   const [seatCapacity, setSeatCapacity] = useState<8 | 16>(8);
+  const [isPrivateParty, setIsPrivateParty] = useState(false);
+  const [partyPinCode, setPartyPinCode] = useState('');
   const [coverUrl, setCoverUrl] = useState<string>(PARTY_COVER_THEMES[0].url);
   const [localCoverPreviewUrl, setLocalCoverPreviewUrl] = useState<string>('');
   const [selectedCoverFile, setSelectedCoverFile] = useState<File | null>(null);
@@ -123,6 +127,8 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
         type: 'party',
         coverUrl: myActivePartyRoom.coverUrl || PARTY_COVER_THEMES[0].url,
         seatCapacity: myActivePartyRoom.seatCapacity === 16 ? 16 : 8,
+        isPrivate: Boolean(myActivePartyRoom.isPrivate),
+        pinCode: myActivePartyRoom.pinCode || '',
       });
       return;
     }
@@ -222,6 +228,13 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
     const initialCoverUrl = coverUrl || PARTY_COVER_THEMES[0].url;
     const targetTitle = roomTitle.trim() || `${currentUser.displayName}'s Royal Party Room`;
     const targetCapacity = seatCapacity === 16 && isSixteenUnlocked ? 16 : 8;
+    const cleanPin = isPrivateParty ? partyPinCode.replace(/\D/g, '').slice(0, 6) : '';
+
+    if (isPrivateParty && cleanPin.length < 4) {
+      setCreating(false);
+      showToast('Enter a 4 to 6 digit PIN code for your Private Party', 'error');
+      return;
+    }
 
     try {
       const created = await createLiveRoom({
@@ -230,10 +243,14 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
         coverUrl: initialCoverUrl,
         seatCapacity: targetCapacity,
         localCoverPreviewUrl: pendingPreviewUrl,
+        isPrivate: isPrivateParty,
+        pinCode: cleanPin,
       });
 
       setRoomTitle('');
       setSeatCapacity(8);
+      setIsPrivateParty(false);
+      setPartyPinCode('');
       setCustomCoverUrl('');
       setLocalCoverPreviewUrl('');
       setSelectedCoverFile(null);
@@ -368,12 +385,20 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
 
                   {/* Rank + Viewership & Gifts */}
                   <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-                    <span
-                      className={`px-2.5 py-1 rounded-lg font-display text-xs font-bold flex items-center gap-1 shadow-md ${slot.badge}`}
-                    >
-                      <Crown className="w-3.5 h-3.5" />
-                      {slot.label}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`px-2.5 py-1 rounded-lg font-display text-xs font-bold flex items-center gap-1 shadow-md ${slot.badge}`}
+                      >
+                        <Crown className="w-3.5 h-3.5" />
+                        {slot.label}
+                      </span>
+                      {room.isPrivate && room.pinCode && (
+                        <span className="px-2 py-1 rounded-lg bg-[#1A102B]/85 backdrop-blur-md border border-[#F5C451]/45 text-[10px] font-bold text-[#F5C451] flex items-center gap-1">
+                          <Lock className="w-3 h-3" />
+                          Private
+                        </span>
+                      )}
+                    </div>
                     <div className="flex items-center gap-1.5">
                       {totalGifts > 0 && (
                         <span className="px-2 py-1 rounded-lg bg-black/65 backdrop-blur-md text-[11px] font-mono-num font-bold text-[#F5C451] flex items-center gap-1">
@@ -440,7 +465,7 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
           {partyRooms.map((room, idx) => {
             const host = getHostMeta(room);
             const guestCapacity = room.seatCapacity === 16 ? 16 : 8;
-            const totalSeatSlots = guestCapacity + 1;
+            const totalSeatSlots = guestCapacity + 2;
             const viewers = getRoomEffectiveViewers(room);
             const totalGifts = getRoomTotalGifts(room);
 
@@ -466,21 +491,29 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
 
                   {/* Top Row: Live Voice Indicator & Total Viewership / Gifts */}
                   <div className="absolute top-2 left-2 right-2 flex items-start justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0B0814]/80 backdrop-blur-md border border-[#9B5CFF]/35">
-                      <div className="flex items-end gap-[2px] h-3" aria-hidden="true">
-                        <span className="w-[2.5px] h-full bg-[#F5C451] rounded-full animate-audio-bar" />
-                        <span
-                          style={{ animationDelay: '0.2s' }}
-                          className="w-[2.5px] h-full bg-[#C084FC] rounded-full animate-audio-bar"
-                        />
-                        <span
-                          style={{ animationDelay: '0.45s' }}
-                          className="w-[2.5px] h-full bg-[#F5C451] rounded-full animate-audio-bar"
-                        />
+                    <div className="flex flex-col items-start gap-1">
+                      <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#0B0814]/80 backdrop-blur-md border border-[#9B5CFF]/35">
+                        <div className="flex items-end gap-[2px] h-3" aria-hidden="true">
+                          <span className="w-[2.5px] h-full bg-[#F5C451] rounded-full animate-audio-bar" />
+                          <span
+                            style={{ animationDelay: '0.2s' }}
+                            className="w-[2.5px] h-full bg-[#C084FC] rounded-full animate-audio-bar"
+                          />
+                          <span
+                            style={{ animationDelay: '0.45s' }}
+                            className="w-[2.5px] h-full bg-[#F5C451] rounded-full animate-audio-bar"
+                          />
+                        </div>
+                        <span className="text-[10px] font-bold text-white whitespace-nowrap">
+                          VIP+{guestCapacity}
+                        </span>
                       </div>
-                      <span className="text-[10px] font-bold text-white whitespace-nowrap">
-                        1+{guestCapacity}
-                      </span>
+                      {room.isPrivate && room.pinCode && (
+                        <span className="px-2 py-0.5 rounded-lg bg-[#1A102B]/85 backdrop-blur-md border border-[#F5C451]/45 text-[9.5px] font-bold text-[#F5C451] flex items-center gap-1">
+                          <Lock className="w-2.5 h-2.5" />
+                          Private
+                        </span>
+                      )}
                     </div>
 
                     <div className="flex flex-col items-end gap-1">
@@ -715,7 +748,7 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
                   </div>
                   <p className="text-[11px] text-[#F5C451] mt-1 font-medium">Available for All</p>
                   <p className="text-[10px] text-[#9B8FC0] mt-0.5">
-                    Top Host + VIP Seat + 7 Seats
+                    Top Host + VIP Seat + 8 Seats
                   </p>
                 </button>
 
@@ -759,10 +792,96 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
                     {isSixteenUnlocked ? 'Unlocked (Lv.15+)' : 'Unlocks at Level 15'}
                   </p>
                   <p className="text-[10px] text-[#9B8FC0] mt-0.5">
-                    Top Host + VIP Seat + 15 Seats
+                    Top Host + VIP Seat + 16 Seats
                   </p>
                 </button>
               </div>
+            </div>
+
+            {/* Room Privacy: Public vs Private Party with PIN Code */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-[#C8BEE3]">Room Access</label>
+                <span className="text-[11px] text-[#9B8FC0]">
+                  {isPrivateParty ? 'PIN Protected' : 'Open to Everyone'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setIsPrivateParty(false)}
+                  className={`rounded-2xl p-3 text-left border transition-all cursor-pointer ${
+                    !isPrivateParty
+                      ? 'bg-emerald-500/15 border-emerald-400/75 text-white'
+                      : 'bg-[#0D0918] border-white/10 text-[#C8BEE3] hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Globe className="w-3.5 h-3.5 text-emerald-300" />
+                      Public Party
+                    </span>
+                    {!isPrivateParty && (
+                      <span className="w-5 h-5 rounded-full bg-emerald-400 text-[#071A12] flex items-center justify-center shrink-0">
+                        <Check className="w-3 h-3" />
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#9B8FC0] mt-1">
+                    Anyone can enter directly
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setIsPrivateParty(true)}
+                  className={`rounded-2xl p-3 text-left border transition-all cursor-pointer ${
+                    isPrivateParty
+                      ? 'bg-[#F5C451]/15 border-[#F5C451] text-white'
+                      : 'bg-[#0D0918] border-white/10 text-[#C8BEE3] hover:border-white/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-[#F5C451]" />
+                      Private Party
+                    </span>
+                    {isPrivateParty && (
+                      <span className="w-5 h-5 rounded-full bg-[#F5C451] text-[#140D04] flex items-center justify-center shrink-0">
+                        <Check className="w-3 h-3" />
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[10px] text-[#9B8FC0] mt-1">
+                    PIN required to enter
+                  </p>
+                </button>
+              </div>
+
+              {isPrivateParty && (
+                <div className="rounded-2xl bg-[#0D0918] border border-[#F5C451]/35 p-3 space-y-1.5">
+                  <label className="text-[11px] font-semibold text-[#F5C451] flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Set Party PIN Code (4–6 digits)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    pattern="[0-9]*"
+                    required={isPrivateParty}
+                    minLength={4}
+                    maxLength={6}
+                    value={partyPinCode}
+                    onChange={(e) => setPartyPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="Enter 4–6 digit PIN (e.g. 2580)"
+                    className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#151024] border border-white/12 text-sm font-mono-num tracking-[0.25em] text-white placeholder:tracking-normal placeholder:text-[#7E72A3] focus:outline-none focus:border-[#F5C451]"
+                  />
+                  <p className="text-[10px] text-[#9B8FC0]">
+                    Share this PIN only with invited friends. Others cannot enter without it.
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* 6 Cover Themes + Custom Device Photo / URL */}

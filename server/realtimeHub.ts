@@ -881,10 +881,16 @@ export function attachRealtimeWebSocketServer(
           const giftId = clampStr(msg.giftId, 64);
           const giftName = clampStr(msg.giftName, 64) || 'Stage Gift';
           const replayKey = clampStr(msg.replayKey, 128) || `wsgift_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          const comboCount = clampNum(msg.comboCount, 1, 999, 1);
+          const comboCount = clampNum(msg.comboCount, 1, 1000, 1);
           const coins = clampNum(msg.coins, 0, 100_000_000, 0);
           const charmValue = clampNum(msg.charmValue, 0, 100_000_000, coins);
           const recipientUid = clampStr(msg.recipientUid, 128) || room.hostId;
+          const recipientUids = Array.isArray(msg.recipientUids)
+            ? msg.recipientUids
+                .slice(0, 20)
+                .map((u: unknown) => clampStr(u, 128))
+                .filter(Boolean)
+            : [recipientUid];
           const recipientName = clampStr(msg.recipientName, 60) || room.hostName;
 
           // STRICT GIFT ISOLATION: Broadcast gift visual ONLY to this room (NEVER to partner Co-Host room!)
@@ -899,6 +905,7 @@ export function attachRealtimeWebSocketServer(
               senderName: clampStr(msg.senderName, 60) || conn.profile.displayName,
               senderAvatar: clampStr(msg.senderAvatar, 500) || conn.profile.avatarUrl,
               recipientUid,
+              recipientUids,
               recipientName,
               coins,
               charmValue,

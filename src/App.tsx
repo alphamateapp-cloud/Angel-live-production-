@@ -4,6 +4,8 @@ import {
   Ban,
   Bell,
   Home,
+  KeyRound,
+  Lock,
   LogOut,
   Megaphone,
   MessageCircle,
@@ -112,12 +114,54 @@ const AngelLiveShell: React.FC = () => {
   const [viewedProfile, setViewedProfile] = useState<PublicProfile | null>(null);
   const [targetReelId, setTargetReelId] = useState<string | null>(null);
   const [targetChatId, setTargetChatId] = useState<string | null>(null);
+  const [pinPromptRoom, setPinPromptRoom] = useState<LiveRoom | null>(null);
+  const [pinInput, setPinInput] = useState('');
+  const [pinError, setPinError] = useState('');
+  const unlockedPrivateRoomIdsRef = useRef<Set<string>>(new Set());
   const handledProfileLinkRef = useRef(false);
   const lastBackExitPromptRef = useRef<number>(0);
-  const handleOpenRoom = useCallback((room: LiveRoom) => {
-    setActiveRoom(room);
-    setIsRoomMinimized(false);
-  }, []);
+  const handleOpenRoom = useCallback(
+    (room: LiveRoom) => {
+      const latestRoom = rooms.find((r) => r.id === room.id) || room;
+      const requiresPin =
+        latestRoom.type === 'party' &&
+        Boolean(latestRoom.isPrivate) &&
+        Boolean(latestRoom.pinCode) &&
+        latestRoom.hostId !== currentUser.uid &&
+        !unlockedPrivateRoomIdsRef.current.has(latestRoom.id);
+
+      if (requiresPin) {
+        setPinPromptRoom(latestRoom);
+        setPinInput('');
+        setPinError('');
+        return;
+      }
+
+      setActiveRoom(latestRoom);
+      setIsRoomMinimized(false);
+    },
+    [rooms, currentUser.uid]
+  );
+  const handleSubmitPrivatePin = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!pinPromptRoom) return;
+      const latestRoom = rooms.find((r) => r.id === pinPromptRoom.id) || pinPromptRoom;
+      const expectedPin = (latestRoom.pinCode || '').trim();
+      const enteredPin = pinInput.replace(/\D/g, '').trim();
+      if (!expectedPin || enteredPin === expectedPin) {
+        unlockedPrivateRoomIdsRef.current.add(latestRoom.id);
+        setPinPromptRoom(null);
+        setPinInput('');
+        setPinError('');
+        setActiveRoom(latestRoom);
+        setIsRoomMinimized(false);
+        return;
+      }
+      setPinError('Incorrect PIN code. Please enter the valid Party PIN.');
+    },
+    [pinPromptRoom, pinInput, rooms]
+  );
   const handleCloseRoom = useCallback(() => {
     setIsRoomMinimized(false);
     setActiveRoom(null);
@@ -139,6 +183,12 @@ const AngelLiveShell: React.FC = () => {
   // Device-friendly Android swipe-back gesture & hardware back button navigation
   useEffect(() => {
     const unsubOverlays = registerNativeBackHandler(() => {
+      if (pinPromptRoom) {
+        setPinPromptRoom(null);
+        setPinInput('');
+        setPinError('');
+        return true;
+      }
       if (publicPolicyId) {
         if (typeof window !== 'undefined') {
           window.history.replaceState({}, '', '/');
@@ -197,6 +247,7 @@ const AngelLiveShell: React.FC = () => {
     };
   }, [
     publicPolicyId,
+    pinPromptRoom,
     viewedProfile,
     activeRoom,
     isRoomMinimized,
@@ -912,6 +963,98 @@ const AngelLiveShell: React.FC = () => {
               onMessageUser={(p) => void handleMessageUser(p)}
             />
           </div>
+        </div>
+      )}
+
+      {/* Private Party PIN Entry Modal */}
+      {pinPromptRoom && (
+        <div
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/80 backdrop-blur-md p-4"
+          onClick={() => {
+            setPinPromptRoom(null);
+            setPinInput('');
+            setPinError('');
+          }}
+        >
+          <form
+            onSubmit={handleSubmitPrivatePin}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-sm rounded-3xl bg-[#151024] border border-[#F5C451]/40 p-6 space-y-4 shadow-[0_24px_64px_rgba(0,0,0,0.8)]"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#F5C451]/15 border border-[#F5C451]/45 flex items-center justify-center text-[#F5C451] shrink-0">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display text-base font-bold text-white truncate">
+                    Private Party Room
+                  </h3>
+                  <p className="text-[11px] text-[#9B8FC0] truncate">
+                    {pinPromptRoom.title}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPinPromptRoom(null);
+                  setPinInput('');
+                  setPinError('');
+                }}
+                aria-label="Close PIN modal"
+                className="min-h-[36px] min-w-[36px] rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-[#B8AED1] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[#C8BEE3] flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-[#F5C451]" />
+                Enter Room PIN Code
+              </label>
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                maxLength={6}
+                value={pinInput}
+                onChange={(e) => {
+                  setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (pinError) setPinError('');
+                }}
+                placeholder="4–6 digit PIN"
+                className="w-full min-h-[46px] px-4 rounded-xl bg-[#0D0918] border border-white/15 text-center text-lg font-mono-num tracking-[0.35em] text-white placeholder:tracking-normal placeholder:text-sm placeholder:text-[#7E72A3] focus:outline-none focus:border-[#F5C451]"
+              />
+              {pinError && (
+                <p className="text-xs font-semibold text-rose-400 text-center pt-0.5">
+                  {pinError}
+                </p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setPinPromptRoom(null);
+                  setPinInput('');
+                  setPinError('');
+                }}
+                className="min-h-[44px] rounded-xl bg-white/8 hover:bg-white/12 text-xs font-bold text-[#C8BEE3] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pinInput.length < 4}
+                className="min-h-[44px] rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-xs font-extrabold disabled:opacity-45 cursor-pointer"
+              >
+                Unlock &amp; Enter
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

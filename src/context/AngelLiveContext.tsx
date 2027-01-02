@@ -116,6 +116,7 @@ import {
 import {
   CP_COST_BESTIE,
   CP_COST_COUPLE,
+  VIP_SEAT_INDEX,
   type AdminStoreItemOverride,
   type Agency,
   type AppNotification,
@@ -133,6 +134,7 @@ import {
   PrivateUser,
   PublicProfile,
   Reel,
+  type RoomSeatRequest,
   RoomContributor,
   RoomSeat,
   RoomType,
@@ -312,6 +314,8 @@ interface AngelLiveContextValue {
     challenger?: PublicProfile | null;
     seatCapacity?: 8 | 16;
     localCoverPreviewUrl?: string;
+    isPrivate?: boolean;
+    pinCode?: string;
   }) => Promise<LiveRoom>;
   updateRoomCover: (roomId: string, coverUrl: string, localPreviewUrl?: string) => Promise<void>;
   endLiveRoom: (roomId: string, silent?: boolean) => Promise<void>;
@@ -335,6 +339,8 @@ interface AngelLiveContextValue {
     seatIndex: number,
     options?: { fromInvite?: boolean }
   ) => Promise<void>;
+  requestPartySeat: (room: LiveRoom, preferredSeatIndex?: number) => Promise<void>;
+  cancelPartySeatRequest: (room: LiveRoom) => Promise<void>;
   toggleMySeatMic: (room: LiveRoom) => Promise<void>;
   toggleMuteAllPartyGuests: (room: LiveRoom) => Promise<void>;
   sessionCoverMap: Record<string, string>;
@@ -1534,6 +1540,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           blendMode: ov.blendMode || 'normal',
           partyHeightPercent: ov.partyHeightPercent ?? 60,
           liveHeightPercent: ov.liveHeightPercent ?? 50,
+          giftSection: ov.giftSection,
+          giftEffectMode: ov.giftEffectMode,
         });
       } else {
         merged.push(base);
@@ -1561,6 +1569,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         blendMode: ov.blendMode || 'normal',
         partyHeightPercent: ov.partyHeightPercent ?? 60,
         liveHeightPercent: ov.liveHeightPercent ?? 50,
+        giftSection: ov.giftSection || 'custom',
+        giftEffectMode: ov.giftEffectMode,
       });
     });
     return merged;
@@ -3826,6 +3836,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     challenger?: PublicProfile | null;
     seatCapacity?: 8 | 16;
     localCoverPreviewUrl?: string;
+    isPrivate?: boolean;
+    pinCode?: string;
   }): Promise<LiveRoom> => {
     if (!isSuperAdmin) {
       // Enforce 24-hour Live / Party Ban
@@ -3856,6 +3868,11 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const requestedCapacity: 8 | 16 = params.seatCapacity === 16 ? 16 : 8;
     const resolvedCapacity: 8 | 16 =
       requestedCapacity === 16 && currentUser.level >= 15 ? 16 : 8;
+    const cleanPin =
+      params.type === 'party' && params.isPrivate
+        ? clampString((params.pinCode || '').replace(/\D/g, ''), 6)
+        : '';
+    const resolvedPrivate = Boolean(params.type === 'party' && params.isPrivate && cleanPin.length >= 4);
 
     const safeHostName = clampString(currentUser.displayName, 60) || 'Angel Host';
     const compactMyAvatar = toCompactAvatarUrl(currentUser.avatarUrl);
@@ -3924,8 +3941,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const guestSeats = primaryRoom.seats.filter(
           (s) =>
             s.uid !== currentUser.uid &&
-            s.seatIndex >= 1 &&
-            s.seatIndex <= resolvedCapacity
+            ((s.seatIndex >= 1 && s.seatIndex <= resolvedCapacity) ||
+              s.seatIndex === VIP_SEAT_INDEX)
         );
         const refreshedSeats: RoomSeat[] = [
           {
@@ -3949,6 +3966,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           coverUrl: nextCover,
           seatCapacity: resolvedCapacity,
           seats: refreshedSeats,
+          isPrivate: resolvedPrivate,
+          pinCode: cleanPin,
         };
 
         // Optimistically update local rooms list so UI reflects changes immediately
@@ -3960,6 +3979,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
           coverUrl: nextCover,
           seatCapacity: resolvedCapacity,
           seats: refreshedSeats,
+          isPrivate: resolvedPrivate,
+          pinCode: cleanPin,
           updatedAt: serverTimestamp(),
         }).catch(() => {
           // If room ended in the exact same millisecond, silently ignore; LiveRoomOverlay handles ended rooms
@@ -3971,7 +3992,10 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         ]);
 
         cleanupExtraServerDuplicates(primaryRoom.id);
-        showToast('Entered your Party Room', 'gold');
+        showToast(
+          resolvedPrivate ? 'Entered your Private Party Room' : 'Entered your Party Room',
+          'gold'
+        );
         return refreshedRoom;
       }
 
@@ -4005,6 +4029,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         seats: params.type === 'party' ? [hostSeat] : [],
         seatCapacity: resolvedCapacity,
         contributors: [],
+        ...(params.type === 'party'
+          ? {
+              isPrivate: resolvedPrivate,
+              pinCode: cleanPin,
+              lockedSeatIndices: [],
+              seatRequests: [],
+            }
+          : {}),
       };
 
       if (params.localCoverPreviewUrl) {
@@ -4114,7 +4146,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
 
     const price = Math.max(0, Math.round(Number(gift.price || 0)));
-    const safeCombo = Math.max(1, Math.min(999, Math.floor(Number(comboCount || 1))));
+    const safeCombo = Math.max(1, Math.min(1000, Math.floor(Number(comboCount || 1))));
     const availableNow =
       inFlightGiftCountRef.current > 0 ? effectiveCoinsRef.current : privateUser.coins;
 
@@ -4491,18 +4523,94 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return true;
   };
 
+  const requestPartySeat = async (room: LiveRoom, preferredSeatIndex = 0) => {
+    if (room.type !== 'party') return;
+    if (room.hostId === currentUser.uid) {
+      showToast('As Room Host, your seat is at the top', 'info');
+      return;
+    }
+    if (preferredSeatIndex === VIP_SEAT_INDEX) {
+      showToast('VIP Seat is Host-assigned only', 'info');
+      return;
+    }
+
+    const capacity = room.seatCapacity === 16 ? 16 : 8;
+    const validPreferred =
+      preferredSeatIndex >= 1 && preferredSeatIndex <= capacity ? preferredSeatIndex : 0;
+
+    const lockedSeats = Array.isArray(room.lockedSeatIndices) ? room.lockedSeatIndices : [];
+    if (room.seatsLocked) {
+      showToast('All seats are locked by Host — wait for an invite', 'info');
+      return;
+    }
+    if (validPreferred > 0 && lockedSeats.includes(validPreferred)) {
+      showToast(`Seat ${validPreferred} is locked by Host`, 'info');
+      return;
+    }
+
+    const alreadySeated = room.seats.find((s) => s.uid === currentUser.uid);
+    if (alreadySeated) {
+      showToast('You are already seated on stage', 'info');
+      return;
+    }
+
+    const existingRequests = Array.isArray(room.seatRequests) ? room.seatRequests : [];
+    const nextRequest: RoomSeatRequest = {
+      uid: currentUser.uid,
+      displayName: clampString(currentUser.displayName, 60) || 'Guest',
+      avatarUrl: toCompactAvatarUrl(currentUser.avatarUrl),
+      preferredSeatIndex: validPreferred,
+      requestedAt: new Date().toISOString(),
+    };
+    const nextRequests = clampArray(
+      [...existingRequests.filter((r) => r.uid !== currentUser.uid), nextRequest],
+      30
+    );
+
+    try {
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seatRequests: nextRequests,
+        updatedAt: serverTimestamp(),
+      });
+      showToast(
+        validPreferred > 0
+          ? `Seat #${validPreferred} request sent to Host`
+          : 'Seat request sent to Host',
+        'gold'
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    }
+  };
+
+  const cancelPartySeatRequest = async (room: LiveRoom) => {
+    if (room.type !== 'party') return;
+    const existingRequests = Array.isArray(room.seatRequests) ? room.seatRequests : [];
+    if (!existingRequests.some((r) => r.uid === currentUser.uid)) return;
+    try {
+      await updateDoc(doc(db, 'rooms', room.id), {
+        seatRequests: existingRequests.filter((r) => r.uid !== currentUser.uid),
+        updatedAt: serverTimestamp(),
+      });
+      showToast('Seat request cancelled', 'info');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `rooms/${room.id}`);
+    }
+  };
+
   const togglePartySeat = async (
     room: LiveRoom,
     seatIndex: number,
     options?: { fromInvite?: boolean }
   ) => {
     const capacity = room.seatCapacity === 16 ? 16 : 8;
-    if (seatIndex < 0 || seatIndex > capacity) return;
+    const isVipSeat = seatIndex === VIP_SEAT_INDEX;
+    if (!isVipSeat && (seatIndex < 0 || seatIndex > capacity)) return;
 
     // Seat 0 is exclusively reserved for the room Host
     if (seatIndex === 0) {
       if (room.hostId !== currentUser.uid) {
-        showToast('Top seat is reserved for the Room Host', 'info');
+        showToast('Top Host seat is reserved for the Room Host', 'info');
         return;
       }
       const hostOnSeat = room.seats.find((s) => s.seatIndex === 0);
@@ -4523,15 +4631,17 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       }
     }
 
-    // Prevent the Host from abandoning Seat 0 for a guest seat
+    // Prevent the Host from abandoning Seat 0 for a guest/VIP seat
     if (room.hostId === currentUser.uid && seatIndex > 0) {
-      showToast('As Room Host, your seat is centered at the top', 'info');
+      showToast('As Room Host, your seat is at the top', 'info');
       return;
     }
 
     const existingSeat = room.seats.find((s) => s.seatIndex === seatIndex);
     const myPreviousSeat = room.seats.find((s) => s.uid === currentUser.uid);
     const activeInvites = Array.isArray(room.seatInvites) ? room.seatInvites : [];
+    const activeRequests = Array.isArray(room.seatRequests) ? room.seatRequests : [];
+    const lockedSeats = Array.isArray(room.lockedSeatIndices) ? room.lockedSeatIndices : [];
     const myInvite = activeInvites.find((inv) => inv.uid === currentUser.uid);
     const isInvitedHere =
       Boolean(options?.fromInvite) ||
@@ -4540,33 +4650,46 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     let nextSeats: RoomSeat[];
 
     if (existingSeat && existingSeat.uid === currentUser.uid) {
+      // Stepping off own seat is always allowed
       nextSeats = room.seats.filter((s) => s.seatIndex !== seatIndex);
     } else if (existingSeat) {
-      const seatLabel = seatIndex === 1 ? 'VIP Seat' : `Seat ${seatIndex}`;
+      const seatLabel = isVipSeat ? 'VIP Seat' : `Seat ${seatIndex}`;
       showToast(`${seatLabel} is occupied by ${existingSeat.displayName}`, 'info');
       return;
     } else {
-      // VIP Seat #1 can ONLY be occupied by the user explicitly assigned or invited by the Host
-      if (seatIndex === 1) {
+      // Dedicated Top VIP Seat (#17) can ONLY be assigned by the Host — no self-sit or self-request
+      if (isVipSeat) {
         const isAssignedVip = room.vipSeatAssigneeUid === currentUser.uid;
         const isInvitedVip = Boolean(
-          options?.fromInvite || (myInvite && myInvite.seatIndex === 1)
+          options?.fromInvite || (myInvite && myInvite.seatIndex === VIP_SEAT_INDEX)
         );
         if (!isAssignedVip && !isInvitedVip) {
           showToast(
             room.vipSeatAssigneeName
-              ? `VIP Seat #1 is reserved for ${room.vipSeatAssigneeName}`
-              : 'VIP Seat #1 is reserved — only the Host can assign a user here',
+              ? `VIP Seat is reserved for ${room.vipSeatAssigneeName}`
+              : 'VIP Seat is Host-assigned only',
             'info'
           );
           return;
         }
-      }
+      } else {
+        // Check lock on all seats or this specific seat
+        const isSeatLocked = Boolean(room.seatsLocked || lockedSeats.includes(seatIndex));
+        if (isSeatLocked && !isInvitedHere) {
+          showToast(
+            room.seatsLocked
+              ? 'All seats are locked by Host — wait for an invite'
+              : `Seat ${seatIndex} is locked by Host`,
+            'info'
+          );
+          return;
+        }
 
-      // Enforce Host guest seat lock unless user holds an active invite
-      if (room.seatsLocked && !isInvitedHere) {
-        showToast('Guest seats are locked by Host — wait for a seat invite', 'info');
-        return;
+        // Direct self-joining is disabled: viewers must request seat approval from Host (or accept an invite)
+        if (!isInvitedHere) {
+          await requestPartySeat(room, seatIndex);
+          return;
+        }
       }
 
       const withoutMe = room.seats.filter((s) => s.uid !== currentUser.uid);
@@ -4583,7 +4706,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
             giftsReceived: myPreviousSeat?.giftsReceived || 0,
           },
         ],
-        17
+        18
       );
     }
 
@@ -4594,6 +4717,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       };
       if (myInvite) {
         payload.seatInvites = activeInvites.filter((inv) => inv.uid !== currentUser.uid);
+      }
+      if (activeRequests.some((r) => r.uid === currentUser.uid)) {
+        payload.seatRequests = activeRequests.filter((r) => r.uid !== currentUser.uid);
       }
       await updateDoc(doc(db, 'rooms', room.id), payload);
     } catch (error) {
@@ -5394,6 +5520,8 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         clearStuckPartyRooms,
         sendGiftInRoom,
         togglePartySeat,
+        requestPartySeat,
+        cancelPartySeatRequest,
         toggleMySeatMic,
         toggleMuteAllPartyGuests,
         sessionCoverMap,

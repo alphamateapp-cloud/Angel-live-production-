@@ -13,6 +13,7 @@ import {
   Lock,
   Send,
   Sparkles,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -27,7 +28,7 @@ import {
   isVideoGiftFormat,
   resolveGiftMediaUrl,
 } from '../utils/giftMedia';
-import type { StoreGiftItem } from '../types/angel';
+import type { GiftDrawerTab, GiftSection, StoreGiftItem } from '../types/angel';
 
 export const GiftSymbolIcon: React.FC<{ symbol: StoreGiftItem['symbol']; className?: string }> = ({
   symbol,
@@ -594,7 +595,7 @@ interface GiftTrayModalProps {
   onClose: () => void;
   coins: number;
   recipientName: string;
-  onSend: (gift: StoreGiftItem) => void | Promise<boolean | void>;
+  onSend: (gift: StoreGiftItem, targetUids?: string[]) => void | Promise<boolean | void>;
   onComboSend?: (gift: StoreGiftItem, comboCount: number) => void | Promise<boolean | void>;
   pkMode?: boolean;
   pkSide?: 'host' | 'challenger';
@@ -604,7 +605,126 @@ interface GiftTrayModalProps {
   partyRecipients?: PartyGiftRecipient[];
   selectedPartyUid?: string;
   onSelectPartyUid?: (uid: string) => void;
+  selectedPartyUids?: string[];
+  onChangeSelectedPartyUids?: (uids: string[]) => void;
 }
+
+export const GIFT_DRAWER_TABS: Array<{ id: GiftDrawerTab; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'custom', label: 'Custom' },
+  { id: 'events', label: 'Events' },
+  { id: 'special', label: 'Special' },
+  { id: 'cp', label: 'CP' },
+  { id: 'lucky', label: 'Lucky' },
+];
+
+export function resolveGiftSection(gift: StoreGiftItem): GiftSection {
+  if (gift.giftSection) return gift.giftSection;
+  if (gift.id.startsWith('gift_custom_')) return 'custom';
+  if (gift.category === 'romantic') return 'cp';
+  if (gift.category === 'pk') return 'events';
+  if (gift.price <= 100 && !gift.animationUrl) return 'lucky';
+  return 'special';
+}
+
+export function isFlyingStickerGift(gift: StoreGiftItem): boolean {
+  if (gift.giftEffectMode === 'flying_sticker') return true;
+  if (gift.giftEffectMode === 'stage') return false;
+  return resolveGiftSection(gift) === 'lucky' && !gift.animationUrl;
+}
+
+export interface FlyingGiftParticle {
+  id: string;
+  gift: StoreGiftItem;
+  fromX: number;
+  fromY: number;
+  toX: number;
+  toY: number;
+  delayMs?: number;
+  comboCount?: number;
+}
+
+export const FlyingGiftOverlay: React.FC<{ particles: FlyingGiftParticle[] }> = ({ particles }) => {
+  if (particles.length === 0) return null;
+
+  return (
+    <div className="fixed inset-0 z-[58] pointer-events-none overflow-hidden" aria-hidden="true">
+      <AnimatePresence>
+        {particles.map((p) => {
+          const midX = (p.fromX + p.toX) / 2 + (p.toX >= p.fromX ? -18 : 18);
+          const midY = Math.min(p.fromY, p.toY) - 48;
+          const delaySec = (p.delayMs || 0) / 1000;
+
+          return (
+            <React.Fragment key={p.id}>
+              {/* Flying Gift Sticker Projectile (Sender DP → Recipient DP) */}
+              <motion.div
+                initial={{
+                  x: p.fromX - 24,
+                  y: p.fromY - 24,
+                  scale: 0.48,
+                  opacity: 0,
+                  rotate: -14,
+                }}
+                animate={{
+                  x: [p.fromX - 24, midX - 24, p.toX - 24],
+                  y: [p.fromY - 24, midY - 24, p.toY - 24],
+                  scale: [0.55, 1.18, 0.92, 1.15, 0.25],
+                  opacity: [0, 1, 1, 1, 0],
+                  rotate: [-14, 10, -4, 8, 0],
+                }}
+                exit={{ opacity: 0, scale: 0.2 }}
+                transition={{
+                  duration: 0.88,
+                  delay: delaySec,
+                  ease: [0.22, 1, 0.36, 1],
+                  times: [0, 0.42, 0.78, 0.92, 1],
+                }}
+                className="fixed top-0 left-0 w-12 h-12 flex items-center justify-center will-change-transform"
+              >
+                {p.gift.thumbnailUrl ? (
+                  <img
+                    src={p.gift.thumbnailUrl}
+                    alt={p.gift.name}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 object-contain drop-shadow-[0_4px_14px_rgba(245,196,81,0.75)]"
+                  />
+                ) : (
+                  <div
+                    className={`w-10 h-10 rounded-full bg-gradient-to-tr ${p.gift.accentGradient} flex items-center justify-center text-[#140D04] shadow-[0_0_20px_rgba(245,196,81,0.8)]`}
+                  >
+                    <GiftSymbolIcon symbol={p.gift.symbol} className="w-5 h-5" />
+                  </div>
+                )}
+              </motion.div>
+
+              {/* Arrival Sparkle Ring Burst right on Recipient DP */}
+              <motion.div
+                initial={{
+                  x: p.toX - 28,
+                  y: p.toY - 28,
+                  scale: 0.3,
+                  opacity: 0,
+                }}
+                animate={{
+                  scale: [0.3, 1.35, 1.65],
+                  opacity: [0, 0.95, 0],
+                }}
+                exit={{ opacity: 0 }}
+                transition={{
+                  duration: 0.42,
+                  delay: delaySec + 0.68,
+                  ease: 'easeOut',
+                }}
+                className="fixed top-0 left-0 w-14 h-14 rounded-full border-2 border-[#F5C451] shadow-[0_0_24px_rgba(245,196,81,0.9)] will-change-transform"
+              />
+            </React.Fragment>
+          );
+        })}
+      </AnimatePresence>
+    </div>
+  );
+};
 
 export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
   open,
@@ -612,7 +732,6 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
   coins,
   recipientName,
   onSend,
-  onComboSend,
   pkMode = false,
   pkSide = 'host',
   onChangePkSide,
@@ -621,62 +740,116 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
   partyRecipients,
   selectedPartyUid,
   onSelectPartyUid,
+  selectedPartyUids,
+  onChangeSelectedPartyUids,
 }) => {
   const { storeGifts } = useAngelLive();
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [activeTab, setActiveTab] = useState<GiftDrawerTab>('all');
   const [selectedGiftId, setSelectedGiftId] = useState<string | null>(null);
-  const [comboCount, setComboCount] = useState<number>(0);
   const [sendingSingle, setSendingSingle] = useState<boolean>(false);
 
-  const sortedGifts = useMemo(() => {
-    return [...storeGifts].sort((a, b) => {
+  // Resolve effective multi-select recipient UIDs in Party rooms
+  const hasPartyRecipients = Boolean(partyRecipients && partyRecipients.length > 0);
+  const effectiveSelectedUids = useMemo(() => {
+    if (!hasPartyRecipients || !partyRecipients) return [];
+    const validSet = new Set(partyRecipients.map((r) => r.uid));
+    if (selectedPartyUids && selectedPartyUids.length > 0) {
+      const filtered = selectedPartyUids.filter((u) => validSet.has(u));
+      if (filtered.length > 0) return filtered;
+    }
+    if (selectedPartyUid && validSet.has(selectedPartyUid)) {
+      return [selectedPartyUid];
+    }
+    return [partyRecipients[0].uid];
+  }, [hasPartyRecipients, partyRecipients, selectedPartyUids, selectedPartyUid]);
+
+  const allPartySelected =
+    hasPartyRecipients &&
+    Boolean(partyRecipients) &&
+    effectiveSelectedUids.length === (partyRecipients?.length || 0);
+
+  const recipientCount = hasPartyRecipients ? Math.max(1, effectiveSelectedUids.length) : 1;
+
+  const updateSelectedUids = (nextUids: string[]) => {
+    if (!partyRecipients || partyRecipients.length === 0) return;
+    const safe = nextUids.length > 0 ? nextUids : [partyRecipients[0].uid];
+    if (onChangeSelectedPartyUids) {
+      onChangeSelectedPartyUids(safe);
+    }
+    if (onSelectPartyUid) {
+      onSelectPartyUid(safe[0]);
+    }
+  };
+
+  const handleToggleAllParty = () => {
+    if (!partyRecipients || partyRecipients.length === 0) return;
+    if (allPartySelected) {
+      updateSelectedUids([partyRecipients[0].uid]);
+    } else {
+      updateSelectedUids(partyRecipients.map((r) => r.uid));
+    }
+  };
+
+  const handleToggleSinglePartyUid = (uid: string) => {
+    if (!partyRecipients || partyRecipients.length === 0) return;
+    const exists = effectiveSelectedUids.includes(uid);
+    if (exists) {
+      if (effectiveSelectedUids.length === 1) return; // Always keep at least 1 target selected
+      updateSelectedUids(effectiveSelectedUids.filter((u) => u !== uid));
+    } else {
+      updateSelectedUids([...effectiveSelectedUids, uid]);
+    }
+  };
+
+  const filteredAndSortedGifts = useMemo(() => {
+    const filtered =
+      activeTab === 'all'
+        ? storeGifts
+        : storeGifts.filter((g) => resolveGiftSection(g) === activeTab);
+    return [...filtered].sort((a, b) => {
       const diff = sortOrder === 'asc' ? a.price - b.price : b.price - a.price;
       if (diff !== 0) return diff;
       return a.name.localeCompare(b.name);
     });
-  }, [storeGifts, sortOrder]);
-
-  const affordableCount = useMemo(
-    () => sortedGifts.filter((g) => coins >= g.price).length,
-    [sortedGifts, coins]
-  );
+  }, [storeGifts, activeTab, sortOrder]);
 
   const selectedGift = useMemo(() => {
     if (!selectedGiftId) return null;
-    const found = sortedGifts.find((g) => g.id === selectedGiftId) || null;
-    if (!found || coins < found.price) return null;
+    const found = filteredAndSortedGifts.find((g) => g.id === selectedGiftId) || null;
+    if (!found) return null;
+    if (coins < found.price * recipientCount) return null;
     return found;
-  }, [selectedGiftId, sortedGifts, coins]);
+  }, [selectedGiftId, filteredAndSortedGifts, coins, recipientCount]);
 
-  // Reset combo session whenever modal closes or target changes
   useEffect(() => {
     if (!open) {
-      setComboCount(0);
       setSendingSingle(false);
     }
   }, [open]);
 
-  useEffect(() => {
-    setComboCount(0);
-  }, [selectedGiftId, selectedPartyUid, pkSide]);
-
-  // Auto-select the first affordable gift when opening or if current selection becomes unaffordable
+  // Auto-select first affordable gift in current section
   useEffect(() => {
     if (!open) return;
-    if (selectedGift && coins >= selectedGift.price) return;
-    const firstAffordable = sortedGifts.find((g) => coins >= g.price) || null;
+    if (selectedGift && coins >= selectedGift.price * recipientCount) return;
+    const firstAffordable =
+      filteredAndSortedGifts.find((g) => coins >= g.price * recipientCount) || null;
     setSelectedGiftId(firstAffordable ? firstAffordable.id : null);
-  }, [open, coins, sortedGifts, selectedGift]);
+  }, [open, coins, filteredAndSortedGifts, selectedGift, recipientCount]);
 
   if (!open) return null;
 
-  const canSendSelected = Boolean(selectedGift && coins >= selectedGift.price);
+  const totalSendCost = selectedGift ? selectedGift.price * recipientCount : 0;
+  const canSendSelected = Boolean(selectedGift && coins >= totalSendCost);
 
   const handleSendSingleClick = async () => {
-    if (!selectedGift || coins < selectedGift.price || sendingSingle) return;
+    if (!selectedGift || coins < totalSendCost || sendingSingle) return;
     setSendingSingle(true);
     try {
-      const result = await onSend(selectedGift);
+      const result = await onSend(
+        selectedGift,
+        hasPartyRecipients ? effectiveSelectedUids : undefined
+      );
       if (result !== false) {
         onClose();
       }
@@ -685,130 +858,60 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
     }
   };
 
-  const handleComboClick = () => {
-    if (!selectedGift || !onComboSend || coins < selectedGift.price) return;
-    const nextCombo = comboCount + 1;
-    setComboCount(nextCombo);
-    void onComboSend(selectedGift, nextCombo);
-  };
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 backdrop-blur-sm p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/25"
       onClick={onClose}
     >
       <motion.div
-        initial={{ y: 80, opacity: 0 }}
+        initial={{ y: '100%', opacity: 0.6 }}
         animate={{ y: 0, opacity: 1 }}
-        exit={{ y: 80, opacity: 0 }}
+        exit={{ y: '100%', opacity: 0 }}
         transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:max-w-lg max-h-[88vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#130D22] border border-white/12 shadow-[0_-12px_48px_rgba(0,0,0,0.65)] overflow-hidden"
+        className="w-full h-[50dvh] min-h-[300px] max-h-[54dvh] flex flex-col rounded-t-2xl bg-[#10091E]/78 backdrop-blur-md border-t border-white/15 shadow-[0_-10px_42px_rgba(0,0,0,0.55)] overflow-hidden"
       >
-        {/* Top Handle + Header */}
-        <div className="shrink-0 px-4 pt-3 pb-3 border-b border-white/8 space-y-3 bg-[#17102B]/90">
-          <div className="w-10 h-1 rounded-full bg-white/20 mx-auto sm:hidden" />
+        {/* PINNED TOP ~12% CONTROL HEADER ("Zip" Bar: Recipients / Select All / Sort / Coins / Send / Sections) */}
+        <div className="shrink-0 bg-[#150C28]/85 border-b border-white/12 px-2.5 sm:px-3.5 pt-2 pb-1.5 space-y-1.5">
+          {/* Row 1: Seated Multi-Select (Party) OR PK/Recipient Target + Sort Up/Down + Close */}
+          <div className="flex items-center justify-between gap-1.5">
+            {hasPartyRecipients && partyRecipients ? (
+              <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar py-0.5">
+                <button
+                  type="button"
+                  onClick={handleToggleAllParty}
+                  className={`shrink-0 h-7 px-2 rounded-lg text-[10px] font-extrabold uppercase tracking-wide flex items-center gap-1 border transition-all cursor-pointer ${
+                    allPartySelected
+                      ? 'bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] border-[#F5C451] shadow-sm'
+                      : 'bg-white/10 text-white border-white/20 hover:bg-white/15'
+                  }`}
+                >
+                  <Users className="w-3 h-3" />
+                  <span>{allPartySelected ? `All (${partyRecipients.length})` : 'Select All'}</span>
+                </button>
 
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="font-display text-base sm:text-lg font-bold text-white leading-tight">
-                Send Stage Gift
-              </h3>
-              <p className="text-[11px] text-[#B8AED1] truncate mt-0.5">
-                To <span className="text-white font-semibold">{recipientName}</span>
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close gift tray"
-              className="min-h-[38px] min-w-[38px] rounded-xl bg-white/6 hover:bg-white/12 border border-white/10 flex items-center justify-center text-[#C8BEE3] cursor-pointer shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          {/* Live Wallet Balance + Price Sort Arrows (Low → High / High → Low) */}
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#0D0819] border border-[#F5C451]/35 shadow-inner">
-              <span className="w-6 h-6 rounded-lg bg-gradient-to-tr from-[#D99B26] to-[#F5C451] flex items-center justify-center text-[#140D04] shrink-0">
-                <Coins className="w-3.5 h-3.5" />
-              </span>
-              <div className="leading-tight">
-                <p className="text-[9px] uppercase tracking-wider text-[#A99DC9] font-semibold">
-                  Wallet Balance
-                </p>
-                <p className="font-mono-num text-xs sm:text-sm font-extrabold text-[#F5C451]">
-                  {coins.toLocaleString()}{' '}
-                  <span className="text-[10px] font-semibold text-[#E8D59E]">Coins</span>
-                </p>
-              </div>
-              <span className="ml-1 pl-2 border-l border-white/10 text-[10px] font-mono-num text-[#B8AED1]">
-                {affordableCount}/{sortedGifts.length}
-              </span>
-            </div>
-
-            {/* Two Explicit Price Sort Arrow Controls */}
-            <div
-              className="flex items-center gap-1 p-1 rounded-xl bg-[#0D0819] border border-white/10"
-              role="group"
-              aria-label="Sort gifts by price"
-            >
-              <button
-                type="button"
-                onClick={() => setSortOrder('asc')}
-                title="Sort price Low to High"
-                aria-label="Sort price Low to High"
-                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
-                  sortOrder === 'asc'
-                    ? 'bg-[#F5C451] text-[#140D04] shadow-sm'
-                    : 'text-[#B8AED1] hover:text-white hover:bg-white/5'
-                }`}
-              >
-                <ArrowUp className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>Low</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSortOrder('desc')}
-                title="Sort price High to Low"
-                aria-label="Sort price High to Low"
-                className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
-                  sortOrder === 'desc'
-                    ? 'bg-[#F5C451] text-[#140D04] shadow-sm'
-                    : 'text-[#B8AED1] hover:text-white hover:bg-white/5'
-                }`}
-              >
-                <ArrowDown className="w-3.5 h-3.5 stroke-[2.5]" />
-                <span>High</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Party Room Seated Recipients Strip */}
-          {partyRecipients && partyRecipients.length > 0 && onSelectPartyUid && (
-            <div className="space-y-1">
-              <p className="text-[10px] font-semibold uppercase tracking-wider text-[#9B8FC0]">
-                Seated Recipient
-              </p>
-              <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-                {partyRecipients.map((seat) => {
-                  const selected = seat.uid === selectedPartyUid;
+                {partyRecipients.map((seat, idx) => {
+                  const isPicked = effectiveSelectedUids.includes(seat.uid);
                   const initials = seat.displayName
                     .split(' ')
                     .map((p) => p[0])
                     .join('')
                     .slice(0, 2)
                     .toUpperCase();
+                  const seatBadge = seat.seatLabel.toLowerCase().includes('host')
+                    ? 'H'
+                    : seat.seatLabel.replace(/[^0-9]/g, '') || String(idx);
+
                   return (
                     <button
                       key={seat.uid}
                       type="button"
-                      onClick={() => onSelectPartyUid(seat.uid)}
-                      className={`shrink-0 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border transition-all cursor-pointer ${
-                        selected
-                          ? 'bg-[#F5C451]/18 border-[#F5C451] text-white'
-                          : 'bg-[#0D0918] border-white/10 text-[#C8BEE3] hover:border-white/25'
+                      onClick={() => handleToggleSinglePartyUid(seat.uid)}
+                      title={`${seat.displayName} (${seat.seatLabel})`}
+                      className={`relative shrink-0 w-7 h-7 rounded-full transition-all cursor-pointer ${
+                        isPicked
+                          ? 'ring-2 ring-[#F5C451] shadow-[0_0_10px_rgba(245,196,81,0.6)] scale-105'
+                          : 'opacity-55 hover:opacity-90 ring-1 ring-white/20'
                       }`}
                     >
                       {seat.avatarUrl ? (
@@ -816,70 +919,177 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                           src={seat.avatarUrl}
                           alt={seat.displayName}
                           referrerPolicy="no-referrer"
-                          className="w-6 h-6 rounded-full object-cover"
+                          className="w-full h-full rounded-full object-cover"
                         />
                       ) : (
-                        <span className="w-6 h-6 rounded-full bg-[#241A42] flex items-center justify-center text-[10px] font-bold text-[#F5C451]">
+                        <span className="w-full h-full rounded-full bg-[#241A42] flex items-center justify-center text-[9px] font-bold text-[#F5C451]">
                           {initials || 'A'}
                         </span>
                       )}
-                      <div className="text-left">
-                        <p className="text-[11px] font-bold leading-tight max-w-[80px] truncate">
-                          {seat.displayName}
-                        </p>
-                        <p className="text-[9px] text-[#F5C451] font-mono-num leading-tight">
-                          {seat.seatLabel} · {seat.giftsReceived.toLocaleString()}
-                        </p>
-                      </div>
+                      <span
+                        className={`absolute -bottom-0.5 -right-0.5 min-w-[13px] h-[13px] px-0.5 rounded-full text-[8px] font-black flex items-center justify-center border border-[#10091E] ${
+                          isPicked
+                            ? 'bg-[#F5C451] text-[#140D04]'
+                            : 'bg-[#1F1638] text-white/90'
+                        }`}
+                      >
+                        {isPicked ? <Check className="w-2 h-2 stroke-[3.5]" /> : seatBadge}
+                      </span>
                     </button>
                   );
                 })}
               </div>
-            </div>
-          )}
+            ) : pkMode && onChangePkSide ? (
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-black/35 border border-white/12 flex-1 max-w-[260px]">
+                <button
+                  type="button"
+                  onClick={() => onChangePkSide('host')}
+                  className={`flex-1 h-6 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
+                    pkSide === 'host'
+                      ? 'bg-[#F5C451] text-[#140D04]'
+                      : 'text-[#C8BEE3] hover:text-white'
+                  }`}
+                >
+                  {hostName || 'Host'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePkSide('challenger')}
+                  className={`flex-1 h-6 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
+                    pkSide === 'challenger'
+                      ? 'bg-[#9B5CFF] text-white'
+                      : 'text-[#C8BEE3] hover:text-white'
+                  }`}
+                >
+                  {challengerName || 'Challenger'}
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <span className="text-[10px] uppercase tracking-wider text-[#B8AED1] font-semibold">
+                  To:
+                </span>
+                <span className="text-xs font-extrabold text-white truncate">{recipientName}</span>
+              </div>
+            )}
 
-          {/* PK Target Toggle */}
-          {pkMode && onChangePkSide && (
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-[#0D0918] border border-white/10">
+            {/* Price Sort Up/Down Toggle + Close */}
+            <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                onClick={() => onChangePkSide('host')}
-                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap px-3 truncate ${
-                  pkSide === 'host'
-                    ? 'bg-[#F5C451] text-[#140D04]'
-                    : 'text-[#B8AED1] hover:text-white'
-                }`}
+                onClick={() => setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                title={sortOrder === 'asc' ? 'Low to High (Tap for High to Low)' : 'High to Low (Tap for Low to High)'}
+                aria-label="Toggle gift price sort order"
+                className="h-7 px-2 rounded-lg bg-white/10 hover:bg-white/18 border border-white/15 text-[#F5C451] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer"
               >
-                Boost {hostName || 'Host'}
+                {sortOrder === 'asc' ? (
+                  <>
+                    <ArrowUp className="w-3 h-3 stroke-[2.75]" />
+                    <span>Low</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowDown className="w-3 h-3 stroke-[2.75]" />
+                    <span>High</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"
-                onClick={() => onChangePkSide('challenger')}
-                className={`min-h-[38px] rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap px-3 truncate ${
-                  pkSide === 'challenger'
-                    ? 'bg-[#9B5CFF] text-white'
-                    : 'text-[#B8AED1] hover:text-white'
-                }`}
+                onClick={onClose}
+                aria-label="Close gift tray"
+                className="w-7 h-7 rounded-lg bg-white/8 hover:bg-white/16 border border-white/12 flex items-center justify-center text-[#D8D0EC] cursor-pointer"
               >
-                Boost {challengerName || 'Challenger'}
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
-          )}
+          </div>
+
+          {/* Row 2: Coins Balance + Selected Cost Summary + Primary Send Gift Button */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <div className="flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-[#F5C451]/35 shrink-0">
+                <Coins className="w-3.5 h-3.5 text-[#F5C451]" />
+                <span className="font-mono-num text-xs font-extrabold text-[#F5C451]">
+                  {coins.toLocaleString()}
+                </span>
+              </div>
+              {selectedGift ? (
+                <span className="text-[10px] text-[#E6DEF8] truncate font-semibold">
+                  {selectedGift.name}
+                  {recipientCount > 1 ? (
+                    <span className="text-[#F5C451] font-mono-num font-bold">
+                      {' '}
+                      ×{recipientCount} ({totalSendCost.toLocaleString()})
+                    </span>
+                  ) : null}
+                </span>
+              ) : (
+                <span className="text-[10px] text-rose-300 font-semibold truncate">
+                  Low Coins
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={!canSendSelected || sendingSingle}
+              onClick={() => void handleSendSingleClick()}
+              className={`h-8 px-3.5 rounded-xl font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition-all shrink-0 ${
+                canSendSelected && !sendingSingle
+                  ? 'bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] shadow-[0_2px_14px_rgba(245,196,81,0.45)] hover:brightness-110 active:scale-95 cursor-pointer'
+                  : 'bg-white/8 border border-white/10 text-[#7B7199] cursor-not-allowed'
+              }`}
+            >
+              <Send className="w-3 h-3" />
+              <span>
+                {sendingSingle
+                  ? 'Sending...'
+                  : recipientCount > 1
+                  ? `Send (${recipientCount})`
+                  : 'Send Gift'}
+              </span>
+            </button>
+          </div>
+
+          {/* Row 3: 6 Gift Drawer Section Tabs (All / Custom / Events / Special / CP / Lucky) */}
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-0.5">
+            {GIFT_DRAWER_TABS.map((tab) => {
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`shrink-0 h-6 px-2.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                    isActive
+                      ? 'bg-[#F5C451] text-[#140D04] shadow-sm'
+                      : 'bg-white/6 text-[#C8BEE3] hover:text-white hover:bg-white/12'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
-        {/* Scrollable Sorted Gift Grid (Select-First; Unaffordable Gifts Strictly Disabled) */}
-        <div className="flex-1 overflow-y-auto px-4 py-3.5">
-          {sortedGifts.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[#9B8FC0]">
-              No gifts available right now.
+        {/* SCROLLABLE COMPACT GIFT GRID (4-col mobile, 5-col sm, 6-col md — Supports 50–100+ Gifts Smoothly) */}
+        <div className="flex-1 overflow-y-auto px-2 sm:px-3 py-2">
+          {filteredAndSortedGifts.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
+              <Sparkles className="w-5 h-5 text-[#F5C451]/70 mb-1.5" />
+              <p className="text-xs font-semibold text-[#C8BEE3]">
+                No gifts in {GIFT_DRAWER_TABS.find((t) => t.id === activeTab)?.label} yet.
+              </p>
             </div>
           ) : (
-            <div className="grid grid-cols-3 gap-2.5">
-              {sortedGifts.map((gift) => {
-                const hasAnim = Boolean(gift.animationUrl);
-                const isFull = gift.displayMode === 'full_screen';
-                const canAfford = coins >= gift.price;
+            <div className="grid grid-cols-4 sm:grid-cols-5 md:grid-cols-6 gap-1.5 sm:gap-2 pb-2">
+              {filteredAndSortedGifts.map((gift) => {
+                const giftCost = gift.price * recipientCount;
+                const canAfford = coins >= giftCost;
                 const isSelected = canAfford && selectedGift?.id === gift.id;
+                const isFly = isFlyingStickerGift(gift);
 
                 return (
                   <button
@@ -891,134 +1101,68 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                       if (!canAfford) return;
                       setSelectedGiftId(gift.id);
                     }}
-                    className={`relative group rounded-2xl p-2.5 flex flex-col items-center text-center transition-all border ${
+                    className={`relative group rounded-xl p-1 flex flex-col items-center text-center transition-all border ${
                       !canAfford
-                        ? 'bg-[#120D20] border-white/5 opacity-40 grayscale cursor-not-allowed'
+                        ? 'bg-black/30 border-white/5 opacity-40 grayscale cursor-not-allowed'
                         : isSelected
-                        ? 'bg-[#281E46] border-[#F5C451] ring-2 ring-[#F5C451]/40 shadow-[0_0_24px_rgba(245,196,81,0.25)] scale-[1.01] cursor-pointer'
-                        : 'bg-[#1B1430] hover:bg-[#241B3E] border-white/10 hover:border-[#F5C451]/45 active:scale-[0.98] cursor-pointer'
+                        ? 'bg-[#2A1E4D]/90 border-[#F5C451] ring-1 ring-[#F5C451]/60 shadow-[0_0_16px_rgba(245,196,81,0.3)] cursor-pointer'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 hover:border-[#F5C451]/45 active:scale-[0.97] cursor-pointer'
                     }`}
                   >
-                    {/* Selected Check Badge or Lock Badge */}
+                    {/* Tiny corner indicator */}
                     {isSelected ? (
-                      <span className="absolute top-1.5 left-1.5 w-4 h-4 rounded-full bg-[#F5C451] text-[#140D04] flex items-center justify-center shadow">
-                        <Check className="w-2.5 h-2.5 stroke-[3]" />
+                      <span className="absolute top-1 left-1 z-10 w-3.5 h-3.5 rounded-full bg-[#F5C451] text-[#140D04] flex items-center justify-center shadow">
+                        <Check className="w-2 h-2 stroke-[3.5]" />
                       </span>
                     ) : !canAfford ? (
-                      <span
-                        title={`Need ${gift.price.toLocaleString()} Coins`}
-                        className="absolute top-1.5 left-1.5 w-4 h-4 rounded-full bg-black/70 border border-white/15 text-[#B8AED1] flex items-center justify-center"
-                      >
-                        <Lock className="w-2.5 h-2.5" />
+                      <span className="absolute top-1 left-1 z-10 w-3.5 h-3.5 rounded-full bg-black/70 text-[#B8AED1] flex items-center justify-center">
+                        <Lock className="w-2 h-2" />
                       </span>
                     ) : null}
 
-                    {/* Animation Format Tag */}
-                    {hasAnim && (
-                      <span className="absolute top-1.5 right-1.5 px-1.5 py-[1px] rounded bg-[#F5C451]/20 border border-[#F5C451]/45 text-[8px] font-extrabold uppercase text-[#F5C451]">
-                        {isFull ? 'FULL' : (gift.animationFormat || 'FX').toUpperCase()}
+                    {isFly && (
+                      <span className="absolute top-1 right-1 z-10 px-1 py-[0.5px] rounded bg-fuchsia-500/35 border border-fuchsia-300/45 text-[7px] font-black uppercase text-fuchsia-100">
+                        FLY
                       </span>
                     )}
 
-                    <div
-                      className={`mt-1 transition-transform ${
-                        canAfford ? 'group-hover:scale-105' : ''
-                      }`}
-                    >
-                      <GiftThumbnail gift={gift} sizeClass="w-12 h-12" iconClass="w-6 h-6" />
+                    {/* Full-Fill PNG / SVG Sticker Box */}
+                    <div className="w-full aspect-square rounded-lg bg-black/20 flex items-center justify-center overflow-hidden p-0.5">
+                      {gift.thumbnailUrl ? (
+                        <img
+                          src={gift.thumbnailUrl}
+                          alt={gift.name}
+                          referrerPolicy="no-referrer"
+                          className={`w-full h-full object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.5)] transition-transform ${
+                            canAfford ? 'group-hover:scale-105' : ''
+                          }`}
+                        />
+                      ) : (
+                        <div
+                          className={`w-10 h-10 rounded-xl bg-gradient-to-tr ${gift.accentGradient} flex items-center justify-center text-[#140D04] shadow`}
+                        >
+                          <GiftSymbolIcon symbol={gift.symbol} className="w-5 h-5" />
+                        </div>
+                      )}
                     </div>
 
-                    <span className="mt-2 text-[11px] font-bold text-white truncate max-w-full">
+                    {/* Gift Name + Coin Price */}
+                    <span className="mt-1 text-[9.5px] font-bold text-white truncate w-full leading-tight px-0.5">
                       {gift.name}
                     </span>
-
                     <span
-                      className={`font-mono-num text-[11px] font-bold mt-0.5 ${
+                      className={`font-mono-num text-[9.5px] font-extrabold leading-tight flex items-center justify-center gap-0.5 mt-0.5 ${
                         canAfford ? 'text-[#F5C451]' : 'text-[#8E83AC]'
                       }`}
                     >
-                      {gift.price.toLocaleString()} Coins
+                      <Coins className="w-2.5 h-2.5 shrink-0" />
+                      <span>{gift.price.toLocaleString()}</span>
                     </span>
-
-                    {!canAfford && (
-                      <span className="mt-1 text-[9px] font-semibold text-rose-300/90">
-                        Low Coins
-                      </span>
-                    )}
                   </button>
                 );
               })}
             </div>
           )}
-        </div>
-
-        {/* Sticky Bottom Action Footer: Selected Preview + Combo Button + Send Button */}
-        <div className="shrink-0 px-4 py-3 border-t border-white/10 bg-[#0E091B]/95 backdrop-blur-md flex items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            {selectedGift ? (
-              <>
-                <GiftThumbnail
-                  gift={selectedGift}
-                  sizeClass="w-10 h-10 shrink-0"
-                  iconClass="w-5 h-5"
-                />
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-white truncate">{selectedGift.name}</p>
-                  <p className="font-mono-num text-[11px] font-bold text-[#F5C451]">
-                    {selectedGift.price.toLocaleString()} Coins
-                  </p>
-                </div>
-              </>
-            ) : (
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="w-9 h-9 rounded-xl bg-rose-500/15 border border-rose-400/30 flex items-center justify-center text-rose-300 shrink-0">
-                  <Lock className="w-4 h-4" />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-xs font-bold text-rose-200 truncate">
-                    Insufficient Coins
-                  </p>
-                  <p className="text-[10px] text-[#9B8FC0] truncate">
-                    Recharge wallet to unlock gifts
-                  </p>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {onComboSend && (
-              <motion.button
-                type="button"
-                whileTap={canSendSelected ? { scale: 0.92 } : undefined}
-                disabled={!canSendSelected}
-                onClick={handleComboClick}
-                title="Rapid-send Combo without closing drawer"
-                className={`min-h-[42px] px-3.5 rounded-xl font-extrabold text-xs flex items-center justify-center gap-1.5 transition-all ${
-                  canSendSelected
-                    ? 'bg-gradient-to-r from-[#7C3AED] via-[#A855F7] to-[#EC4899] text-white shadow-[0_4px_18px_rgba(168,85,247,0.45)] hover:brightness-110 cursor-pointer'
-                    : 'bg-white/6 border border-white/10 text-[#6F658E] cursor-not-allowed'
-                }`}
-              >
-                <Zap className="w-3.5 h-3.5 fill-current" />
-                <span>{comboCount > 0 ? `Combo ×${comboCount}` : 'Combo'}</span>
-              </motion.button>
-            )}
-
-            <button
-              type="button"
-              disabled={!canSendSelected || sendingSingle}
-              onClick={() => void handleSendSingleClick()}
-              className={`min-h-[42px] px-4 rounded-xl font-extrabold text-xs flex items-center justify-center gap-1.5 transition-all ${
-                canSendSelected && !sendingSingle
-                  ? 'bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] shadow-[0_4px_18px_rgba(245,196,81,0.45)] hover:brightness-110 active:scale-95 cursor-pointer'
-                  : 'bg-white/6 border border-white/10 text-[#6F658E] cursor-not-allowed'
-              }`}
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>{sendingSingle ? 'Sending...' : 'Send'}</span>
-            </button>
-          </div>
         </div>
       </motion.div>
     </div>

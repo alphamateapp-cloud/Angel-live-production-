@@ -490,7 +490,7 @@ service cloud.firestore {
           'vipRequired', 'category', 'symbol', 'gradient', 'enabled', 'deleted',
           'thumbnailUrl', 'animationUrl', 'animationFormat', 'animationDurationSec',
           'opacity', 'edgeBlurPx', 'displayMode', 'layerMode', 'blendMode',
-          'partyHeightPercent', 'liveHeightPercent', 'updatedAt'
+          'partyHeightPercent', 'liveHeightPercent', 'giftSection', 'giftEffectMode', 'updatedAt'
         ])
         && isValidId(data.id)
         && (data.itemType == 'gift' || data.itemType == 'frame' || data.itemType == 'tag')
@@ -515,6 +515,8 @@ service cloud.firestore {
         && (!('blendMode' in data) || (data.blendMode == 'normal' || data.blendMode == 'screen'))
         && (!('partyHeightPercent' in data) || (data.partyHeightPercent is number && data.partyHeightPercent >= 25 && data.partyHeightPercent <= 100))
         && (!('liveHeightPercent' in data) || (data.liveHeightPercent is number && data.liveHeightPercent >= 25 && data.liveHeightPercent <= 100))
+        && (!('giftSection' in data) || (data.giftSection == 'custom' || data.giftSection == 'events' || data.giftSection == 'special' || data.giftSection == 'cp' || data.giftSection == 'lucky'))
+        && (!('giftEffectMode' in data) || (data.giftEffectMode == 'stage' || data.giftEffectMode == 'flying_sticker'))
         && data.updatedAt is timestamp;
     }
 
@@ -804,7 +806,8 @@ service cloud.firestore {
           'coverUrl', 'agencyName', 'status', 'viewerCount', 'pkChallengerId',
           'pkChallengerName', 'pkChallengerAvatar', 'pkHostScore', 'pkChallengerScore',
           'seats', 'seatCapacity', 'contributors',
-          'vipSeatAssigneeUid', 'vipSeatAssigneeName', 'seatInvites',
+          'vipSeatAssigneeUid', 'vipSeatAssigneeName', 'seatInvites', 'seatRequests',
+          'lockedSeatIndices', 'isPrivate', 'pinCode',
           'kickedUids', 'blockedUids', 'seatsLocked', 'chatLocked', 'roomNotice',
           'createdAt', 'updatedAt'
         ])
@@ -824,12 +827,16 @@ service cloud.firestore {
         && isShortString(data.pkChallengerAvatar, 500)
         && data.pkHostScore is number && data.pkHostScore >= 0
         && data.pkChallengerScore is number && data.pkChallengerScore >= 0
-        && data.seats is list && data.seats.size() <= 17 && (data.seats.size() == 0 || data.seats[0] is map)
+        && data.seats is list && data.seats.size() <= 18 && (data.seats.size() == 0 || data.seats[0] is map)
         && (!('seatCapacity' in data) || (data.seatCapacity is number && (data.seatCapacity == 8 || data.seatCapacity == 16)))
         && (!('contributors' in data) || (data.contributors is list && data.contributors.size() <= 20 && (data.contributors.size() == 0 || data.contributors[0] is map)))
         && (!('vipSeatAssigneeUid' in data) || isShortString(data.vipSeatAssigneeUid, 128))
         && (!('vipSeatAssigneeName' in data) || isShortString(data.vipSeatAssigneeName, 60))
         && (!('seatInvites' in data) || (data.seatInvites is list && data.seatInvites.size() <= 16 && (data.seatInvites.size() == 0 || data.seatInvites[0] is map)))
+        && (!('seatRequests' in data) || (data.seatRequests is list && data.seatRequests.size() <= 30 && (data.seatRequests.size() == 0 || data.seatRequests[0] is map)))
+        && (!('lockedSeatIndices' in data) || (data.lockedSeatIndices is list && data.lockedSeatIndices.size() <= 16 && (data.lockedSeatIndices.size() == 0 || data.lockedSeatIndices[0] is number)))
+        && (!('isPrivate' in data) || data.isPrivate is bool)
+        && (!('pinCode' in data) || isShortString(data.pinCode, 12))
         && (!('kickedUids' in data) || (data.kickedUids is list && data.kickedUids.size() <= 100 && (data.kickedUids.size() == 0 || data.kickedUids[0] is string)))
         && (!('blockedUids' in data) || (data.blockedUids is list && data.blockedUids.size() <= 200 && (data.blockedUids.size() == 0 || data.blockedUids[0] is string)))
         && (!('seatsLocked' in data) || data.seatsLocked is bool)
@@ -1904,6 +1911,7 @@ service cloud.firestore {
             && incoming().status == 'live'
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'seats', 'seatCapacity', 'vipSeatAssigneeUid', 'vipSeatAssigneeName', 'seatInvites',
+              'seatRequests', 'lockedSeatIndices', 'isPrivate', 'pinCode',
               'kickedUids', 'blockedUids', 'seatsLocked', 'chatLocked', 'roomNotice',
               'coverUrl', 'title', 'updatedAt'
             ]))
@@ -1914,7 +1922,7 @@ service cloud.firestore {
           ||
           (existing().type == 'party'
             && incoming().status == 'live'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['seats', 'contributors', 'seatInvites', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['seats', 'contributors', 'seatInvites', 'seatRequests', 'updatedAt']))
           ||
           (existing().type != 'party'
             && incoming().status == 'ended'

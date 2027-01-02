@@ -38,7 +38,9 @@ import type {
   GiftAnimationFormat,
   GiftBlendMode,
   GiftDisplayMode,
+  GiftEffectMode,
   GiftLayerMode,
+  GiftSection,
   StoreGiftItem,
 } from '../types/angel';
 
@@ -105,6 +107,12 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
   const [liveHeightPercent, setLiveHeightPercent] = useState<number>(
     initialItem?.liveHeightPercent ?? 50
   );
+  const [giftSection, setGiftSection] = useState<GiftSection>(
+    initialItem?.giftSection || 'custom'
+  );
+  const [giftEffectMode, setGiftEffectMode] = useState<GiftEffectMode>(
+    initialItem?.giftEffectMode || 'stage'
+  );
 
   // Upload & Preview Simulator State
   const [uploadingThumb, setUploadingThumb] = useState(false);
@@ -139,6 +147,8 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
       blendMode,
       partyHeightPercent,
       liveHeightPercent,
+      giftSection,
+      giftEffectMode,
     }),
     [
       initialItem?.id,
@@ -160,6 +170,8 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
       blendMode,
       partyHeightPercent,
       liveHeightPercent,
+      giftSection,
+      giftEffectMode,
     ]
   );
 
@@ -168,13 +180,16 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
     e.target.value = '';
     if (!file) return;
 
+    const lower = file.name.toLowerCase();
+    const isSvg = file.type === 'image/svg+xml' || lower.endsWith('.svg');
     const isPng =
       file.type === 'image/png' ||
       file.type === 'image/webp' ||
-      file.name.toLowerCase().endsWith('.png') ||
-      file.name.toLowerCase().endsWith('.webp');
+      lower.endsWith('.png') ||
+      lower.endsWith('.webp') ||
+      isSvg;
     if (!isPng) {
-      showToast('Please upload a PNG thumbnail image (.png)', 'error');
+      showToast('Please upload a PNG, WebP, or SVG gift sticker', 'error');
       return;
     }
 
@@ -183,7 +198,17 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
       const r2 = await uploadMediaToR2(file, 'gifts');
       if (r2.uploaded && r2.publicUrl) {
         setThumbnailUrl(r2.publicUrl);
-        showToast('PNG gift thumbnail uploaded to cloud!', 'gold');
+        showToast('Gift sticker thumbnail uploaded to cloud!', 'gold');
+        return;
+      }
+      if (isSvg) {
+        const svgUrl = await fileToDataUrl(file);
+        if (svgUrl.length > 250000) {
+          showToast('SVG file is too large — please use a smaller SVG or PNG.', 'error');
+          return;
+        }
+        setThumbnailUrl(svgUrl);
+        showToast('SVG sticker thumbnail ready!', 'gold');
         return;
       }
       // Graceful alpha-preserving PNG fallback when R2 is not configured yet
@@ -377,13 +402,15 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
         blendMode,
         partyHeightPercent: safePartyPct,
         liveHeightPercent: safeLivePct,
+        giftSection,
+        giftEffectMode,
         updatedAt: serverTimestamp(),
       });
 
       await logAdminAction(
         'SAVE_GIFT_STUDIO',
         id,
-        `Saved gift "${cleanName}" (${price} Coins · ${resolvedFormat.toUpperCase()} · ${safeDuration}s · ${displayMode} · ${layerMode} · Party ${safePartyPct}% / Live ${safeLivePct}%)`
+        `Saved gift "${cleanName}" (${price} Coins · ${giftSection.toUpperCase()} · ${giftEffectMode} · ${resolvedFormat.toUpperCase()} · ${safeDuration}s)`
       );
       showToast(`Gift "${cleanName}" saved & live in all rooms!`, 'gold');
       onSaved();
@@ -537,16 +564,45 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
                 <option value="castle">Castle</option>
               </select>
             </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-[#F5C451]">
+                Gift Drawer Section
+              </label>
+              <select
+                value={giftSection}
+                onChange={(e) => setGiftSection(e.target.value as GiftSection)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-[#F5C451]/35 text-xs font-semibold text-white"
+              >
+                <option value="custom">Custom</option>
+                <option value="events">Events</option>
+                <option value="special">Special</option>
+                <option value="cp">CP</option>
+                <option value="lucky">Lucky</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold uppercase tracking-wider text-[#C084FC]">
+                Gift Effect Mode
+              </label>
+              <select
+                value={giftEffectMode}
+                onChange={(e) => setGiftEffectMode(e.target.value as GiftEffectMode)}
+                className="w-full min-h-[40px] px-3 rounded-xl bg-[#0B0814] border border-[#9B5CFF]/40 text-xs font-semibold text-white"
+              >
+                <option value="stage">Stage Animation (Video / Banner)</option>
+                <option value="flying_sticker">Flying Sticker (Sender DP → Recipient DP)</option>
+              </select>
+            </div>
           </div>
 
           {/* PNG Thumbnail & Animation File Uploads */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {/* PNG Thumbnail Box */}
+            {/* PNG / SVG Sticker Thumbnail Box */}
             <div className="rounded-2xl bg-[#0D0919] border border-white/10 p-3 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-white flex items-center gap-1.5">
                   <ImageIcon className="w-3.5 h-3.5 text-[#F5C451]" />
-                  Gift Thumbnail (PNG)
+                  Gift Picture / Sticker (PNG / SVG)
                 </span>
                 {thumbnailUrl && (
                   <button
@@ -565,7 +621,7 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
                   <input
                     ref={pngInputRef}
                     type="file"
-                    accept="image/png,.png,image/webp,.webp"
+                    accept="image/png,.png,image/webp,.webp,image/svg+xml,.svg"
                     onChange={(e) => void handleUploadPngThumb(e)}
                     className="hidden"
                   />
@@ -576,7 +632,7 @@ export const SuperAdminGiftStudio: React.FC<SuperAdminGiftStudioProps> = ({
                     className="w-full min-h-[36px] px-3 rounded-xl bg-[#F5C451]/18 hover:bg-[#F5C451]/28 border border-[#F5C451]/45 text-[#F5C451] text-[11px] font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    {uploadingThumb ? 'Uploading PNG...' : 'Upload PNG Picture'}
+                    {uploadingThumb ? 'Uploading Sticker...' : 'Upload PNG / SVG Sticker'}
                   </button>
                   <input
                     type="url"

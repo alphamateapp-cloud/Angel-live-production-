@@ -261,12 +261,22 @@ export interface RoomContributor {
   totalCoins: number;
 }
 
+export const VIP_SEAT_INDEX = 17;
+
 export interface RoomSeatInvite {
   uid: string;
   displayName: string;
   avatarUrl?: string;
-  seatIndex: number; // 0 = next open guest seat, 1 = VIP seat, 2..16 = specific guest seat
+  seatIndex: number; // 0 = next open guest seat, 1..16 = specific guest seat, 17 = Top VIP seat
   invitedAt: string;
+}
+
+export interface RoomSeatRequest {
+  uid: string;
+  displayName: string;
+  avatarUrl?: string;
+  preferredSeatIndex?: number; // 1..16 or 0 (any open seat)
+  requestedAt: string;
 }
 
 export interface LiveRoom {
@@ -292,6 +302,10 @@ export interface LiveRoom {
   vipSeatAssigneeUid?: string;
   vipSeatAssigneeName?: string;
   seatInvites?: RoomSeatInvite[];
+  seatRequests?: RoomSeatRequest[];
+  lockedSeatIndices?: number[];
+  isPrivate?: boolean;
+  pinCode?: string;
   kickedUids?: string[];
   blockedUids?: string[];
   seatsLocked?: boolean;
@@ -487,6 +501,9 @@ export type GiftAnimationFormat =
 export type GiftDisplayMode = 'half_screen' | 'full_screen';
 export type GiftLayerMode = 'above_seats' | 'behind_seats';
 export type GiftBlendMode = 'normal' | 'screen';
+export type GiftSection = 'custom' | 'events' | 'special' | 'cp' | 'lucky';
+export type GiftDrawerTab = 'all' | GiftSection;
+export type GiftEffectMode = 'stage' | 'flying_sticker';
 
 export interface StoreGiftItem {
   id: string;
@@ -508,6 +525,8 @@ export interface StoreGiftItem {
   blendMode?: GiftBlendMode;
   partyHeightPercent?: number;
   liveHeightPercent?: number;
+  giftSection?: GiftSection;
+  giftEffectMode?: GiftEffectMode;
 }
 
 export interface StoreTagItem {
@@ -624,6 +643,8 @@ export interface AdminStoreItemOverride {
   blendMode?: GiftBlendMode;
   partyHeightPercent?: number;
   liveHeightPercent?: number;
+  giftSection?: GiftSection;
+  giftEffectMode?: GiftEffectMode;
   updatedAt?: unknown;
 }
 

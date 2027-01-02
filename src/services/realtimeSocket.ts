@@ -158,6 +158,7 @@ export interface WsGiftBroadcast {
   senderName: string;
   senderAvatar: string;
   recipientUid: string;
+  recipientUids?: string[];
   recipientName: string;
   coins: number;
   charmValue: number;
@@ -557,6 +558,7 @@ class RealtimeSocketClient {
     senderName: string;
     senderAvatar?: string;
     recipientUid: string;
+    recipientUids?: string[];
     recipientName: string;
     coins: number;
     charmValue?: number;
