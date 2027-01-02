@@ -580,7 +580,11 @@ service cloud.firestore {
           'coinPricePkrPer100k', 'hostGiftSharePercent', 'minWithdrawalDiamonds',
           'requireKycForWithdrawal', 'allowNewSignups', 'allowLiveStreaming',
           'allowPartyRooms', 'allowVideoUploads',
-          'liveStreamEngine', 'partyStreamEngine', 'updatedBy', 'updatedAt'
+          'liveStreamEngine', 'partyStreamEngine',
+          'latestWebVersion', 'forceWebUpdate',
+          'latestAndroidVersion', 'latestAndroidVersionCode',
+          'forceAndroidUpdate', 'playStoreUrl', 'updateReleaseNotes',
+          'updatedBy', 'updatedAt'
         ])
         && data.id == 'global'
         && data.maintenanceMode is bool
@@ -596,6 +600,13 @@ service cloud.firestore {
         && data.allowVideoUploads is bool
         && (!('liveStreamEngine' in data) || (data.liveStreamEngine == 'webrtc' || data.liveStreamEngine == 'cloudflare_sfu'))
         && (!('partyStreamEngine' in data) || (data.partyStreamEngine == 'webrtc' || data.partyStreamEngine == 'cloudflare_sfu'))
+        && (!('latestWebVersion' in data) || isShortString(data.latestWebVersion, 24))
+        && (!('forceWebUpdate' in data) || data.forceWebUpdate is bool)
+        && (!('latestAndroidVersion' in data) || isShortString(data.latestAndroidVersion, 24))
+        && (!('latestAndroidVersionCode' in data) || (data.latestAndroidVersionCode is int && data.latestAndroidVersionCode >= 1 && data.latestAndroidVersionCode <= 100000))
+        && (!('forceAndroidUpdate' in data) || data.forceAndroidUpdate is bool)
+        && (!('playStoreUrl' in data) || isShortString(data.playStoreUrl, 300))
+        && (!('updateReleaseNotes' in data) || isShortString(data.updateReleaseNotes, 400))
         && isShortString(data.updatedBy, 160)
         && data.updatedAt is timestamp;
     }
@@ -1566,9 +1577,9 @@ service cloud.firestore {
       allow delete: if hasAdminPerm('moderation.reports') && isValidId(reportId);
     }
 
-    // Global App Settings (Single doc: /app_settings/global)
+    // Global App Settings (Single doc: /app_settings/global — public non-PII platform config)
     match /app_settings/{settingId} {
-      allow get: if isSignedIn() && settingId == 'global';
+      allow get: if settingId == 'global';
       allow list: if isAnyAdmin();
       allow create, update: if (hasAdminPerm('settings.general') || hasAdminPerm('settings.economy') || hasAdminPerm('rtc.live') || hasAdminPerm('rtc.party'))
         && settingId == 'global'

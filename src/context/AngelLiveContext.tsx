@@ -31,6 +31,7 @@ import {
   type QuerySnapshot,
 } from 'firebase/firestore';
 import { apiUrl, resolveServerMediaUrl } from '../config/api';
+import { APP_VERSION, APP_VERSION_CODE, DEFAULT_PLAY_STORE_URL } from '../config/appVersion';
 import { realtimeSocket } from '../services/realtimeSocket';
 import {
   activeSlotIndex,
@@ -435,6 +436,13 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   allowVideoUploads: true,
   liveStreamEngine: 'webrtc',
   partyStreamEngine: 'webrtc',
+  latestWebVersion: APP_VERSION,
+  forceWebUpdate: false,
+  latestAndroidVersion: APP_VERSION,
+  latestAndroidVersionCode: APP_VERSION_CODE,
+  forceAndroidUpdate: true,
+  playStoreUrl: DEFAULT_PLAY_STORE_URL,
+  updateReleaseNotes: '',
   updatedBy: '',
 };
 
@@ -1331,23 +1339,6 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       (err) => handleSnapshotError(err, OperationType.LIST, `users/${uid}/withdrawals`)
     );
 
-    const unsubSettings = onSnapshot(
-      doc(db, 'app_settings', 'global'),
-      (snap) => {
-        if (snap.exists()) {
-          setAppSettings({
-            ...DEFAULT_APP_SETTINGS,
-            ...(snap.data() as AppSettings),
-          });
-        } else {
-          setAppSettings(DEFAULT_APP_SETTINGS);
-        }
-      },
-      () => {
-        // Default settings remain active if document has not been created yet
-      }
-    );
-
     const unsubStoreOverrides = onSnapshot(
       query(collection(db, 'admin_store_items'), limit(200)),
       (snap) => {
@@ -1470,7 +1461,6 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       unsubChats();
       unsubEarnings();
       unsubWithdrawals();
-      unsubSettings();
       unsubStoreOverrides();
       unsubDeviceBan();
       unsubMyKyc();
@@ -1480,6 +1470,30 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       unsubIncomingCoinTx();
     };
   }, [authReady, firebaseUser?.uid, profileLoaded, deviceId]);
+
+  // Always-on public listener for /app_settings/global so Web & Play Store update gates
+  // activate immediately upon opening the app (even before sign-in).
+  useEffect(() => {
+    const unsubGlobalSettings = onSnapshot(
+      doc(db, 'app_settings', 'global'),
+      (snap) => {
+        if (snap.exists()) {
+          setAppSettings({
+            ...DEFAULT_APP_SETTINGS,
+            ...(snap.data() as AppSettings),
+          });
+        } else {
+          setAppSettings(DEFAULT_APP_SETTINGS);
+        }
+      },
+      () => {
+        // Keep defaults if offline or not yet initialized
+      }
+    );
+    return () => {
+      unsubGlobalSettings();
+    };
+  }, []);
 
   // Keep currently signed-in account synced in its Multi-Account slot (up to 5 slots, zero passwords stored)
   useEffect(() => {

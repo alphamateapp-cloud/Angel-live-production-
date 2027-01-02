@@ -140,7 +140,7 @@ export const SuperAdminEngineSwitcher: React.FC<SuperAdminEngineSwitcherProps> =
         partyStreamEngine: nextPartyEngine,
         updatedBy: clampString(firebaseUser?.email || 'Super Admin', 160),
         updatedAt: serverTimestamp(),
-      });
+      }, { merge: true });
       onSyncedDraft?.({ partyStreamEngine: nextPartyEngine, liveStreamEngine: nextLiveEngine });
       await logAdminAction(
         'SWITCH_STREAM_ENGINES',

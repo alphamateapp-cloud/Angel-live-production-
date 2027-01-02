@@ -22,6 +22,7 @@ import { AngelLiveProvider, useAngelLive } from './context/AngelLiveContext';
 import { ANGEL_LOGO_URL } from './data/angelCatalog';
 import { AccountSettingsModal } from './components/AccountSettingsModal';
 import { AngelAvatar } from './components/AngelAvatar';
+import { AppUpdateGate } from './components/AppUpdateGate';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatTab } from './components/ChatTab';
 import { DeactivatedAccountGate } from './components/DeactivatedAccountGate';
@@ -1132,6 +1133,7 @@ export default function App() {
     <ErrorBoundary>
       <AngelLiveProvider>
         <AngelLiveShell />
+        <AppUpdateGate />
       </AngelLiveProvider>
     </ErrorBoundary>
   );

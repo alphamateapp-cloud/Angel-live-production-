@@ -677,6 +677,13 @@ export interface AppSettings {
   allowVideoUploads: boolean;
   liveStreamEngine?: StreamEngineType;
   partyStreamEngine?: StreamEngineType;
+  latestWebVersion?: string;
+  forceWebUpdate?: boolean;
+  latestAndroidVersion?: string;
+  latestAndroidVersionCode?: number;
+  forceAndroidUpdate?: boolean;
+  playStoreUrl?: string;
+  updateReleaseNotes?: string;
   updatedBy: string;
   updatedAt?: unknown;
 }

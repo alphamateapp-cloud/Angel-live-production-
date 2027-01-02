@@ -670,6 +670,13 @@
         "allowVideoUploads": { "type": "boolean" },
         "liveStreamEngine": { "type": "string", "enum": ["webrtc", "cloudflare_sfu"] },
         "partyStreamEngine": { "type": "string", "enum": ["webrtc", "cloudflare_sfu"] },
+        "latestWebVersion": { "type": "string", "maxLength": 24 },
+        "forceWebUpdate": { "type": "boolean" },
+        "latestAndroidVersion": { "type": "string", "maxLength": 24 },
+        "latestAndroidVersionCode": { "type": "integer", "minimum": 1, "maximum": 100000 },
+        "forceAndroidUpdate": { "type": "boolean" },
+        "playStoreUrl": { "type": "string", "maxLength": 300 },
+        "updateReleaseNotes": { "type": "string", "maxLength": 400 },
         "updatedBy": { "type": "string", "maxLength": 160 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

@@ -63,6 +63,12 @@ import {
   type QuerySnapshot,
 } from 'firebase/firestore';
 import { clampArray, clampString, db, sanitizeId } from '../firebase';
+import {
+  APP_VERSION,
+  APP_VERSION_CODE,
+  DEFAULT_PLAY_STORE_URL,
+  sanitizePlayStoreUrl,
+} from '../config/appVersion';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { STORE_FRAMES, STORE_GIFTS, STORE_TAGS } from '../data/angelCatalog';
 import {
@@ -900,13 +906,29 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
         allowVideoUploads: Boolean(settingsDraft.allowVideoUploads),
         liveStreamEngine: settingsDraft.liveStreamEngine || 'webrtc',
         partyStreamEngine: settingsDraft.partyStreamEngine || 'webrtc',
+        latestWebVersion: clampString(settingsDraft.latestWebVersion || APP_VERSION, 24),
+        forceWebUpdate: Boolean(settingsDraft.forceWebUpdate),
+        latestAndroidVersion: clampString(settingsDraft.latestAndroidVersion || APP_VERSION, 24),
+        latestAndroidVersionCode: Math.max(
+          1,
+          Math.min(
+            100000,
+            Math.floor(Number(settingsDraft.latestAndroidVersionCode) || APP_VERSION_CODE)
+          )
+        ),
+        forceAndroidUpdate: settingsDraft.forceAndroidUpdate !== false,
+        playStoreUrl: clampString(
+          sanitizePlayStoreUrl(settingsDraft.playStoreUrl || DEFAULT_PLAY_STORE_URL),
+          300
+        ),
+        updateReleaseNotes: clampString(settingsDraft.updateReleaseNotes || '', 400),
         updatedBy: clampString(firebaseUser?.email || 'Super Admin', 160),
         updatedAt: serverTimestamp(),
       });
       await logAdminAction(
         'UPDATE_APP_SETTINGS',
         'global',
-        `Maintenance: ${settingsDraft.maintenanceMode}, Engines: Party=${settingsDraft.partyStreamEngine || 'webrtc'}/Live=${settingsDraft.liveStreamEngine || 'webrtc'}, Rate: PKR ${settingsDraft.coinPricePkrPer100k}/100k`
+        `Maintenance: ${settingsDraft.maintenanceMode}, Web v${settingsDraft.latestWebVersion || APP_VERSION}, Play v${settingsDraft.latestAndroidVersion || APP_VERSION} (#${Math.floor(Number(settingsDraft.latestAndroidVersionCode) || APP_VERSION_CODE)}), Engines: Party=${settingsDraft.partyStreamEngine || 'webrtc'}/Live=${settingsDraft.liveStreamEngine || 'webrtc'}`
       );
       showToast('Global App Settings saved & live!', 'gold');
     } catch (err) {
@@ -3172,6 +3194,158 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                       />
                     </label>
                   ))}
+                </div>
+
+                {/* App Updates & Play Store Force-Update Control */}
+                <div className="rounded-2xl bg-[#0D0919] border border-[#F5C451]/30 p-4 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-[#F5C451] flex items-center gap-1.5">
+                        <RefreshCw className="w-3.5 h-3.5" /> App Updates &amp; Play Store Version Gate
+                      </h4>
+                      <p className="text-[11px] text-[#9B8FC0] mt-0.5">
+                        Current running build: <span className="font-mono-num font-bold text-white">v{APP_VERSION}</span> (Android Build <span className="font-mono-num font-bold text-emerald-300">#{APP_VERSION_CODE}</span>)
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettingsDraft((s) => ({
+                          ...s,
+                          latestWebVersion: APP_VERSION,
+                          latestAndroidVersion: APP_VERSION,
+                          latestAndroidVersionCode: APP_VERSION_CODE,
+                          playStoreUrl: s.playStoreUrl || DEFAULT_PLAY_STORE_URL,
+                        }))
+                      }
+                      className="min-h-[34px] px-3 rounded-xl bg-[#F5C451]/15 hover:bg-[#F5C451]/25 border border-[#F5C451]/35 text-[11px] font-bold text-[#F5C451] cursor-pointer"
+                    >
+                      Sync to v{APP_VERSION} (#{APP_VERSION_CODE})
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-[#C8BEE3]">
+                        Latest Web Version
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={24}
+                        value={settingsDraft.latestWebVersion ?? APP_VERSION}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, latestWebVersion: e.target.value }))
+                        }
+                        placeholder={APP_VERSION}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-[#F5C451]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-[#C8BEE3]">
+                        Play Store Live Version
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={24}
+                        value={settingsDraft.latestAndroidVersion ?? APP_VERSION}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, latestAndroidVersion: e.target.value }))
+                        }
+                        placeholder={APP_VERSION}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-emerald-300"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-[#C8BEE3]">
+                        Play Store Version Code
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={settingsDraft.latestAndroidVersionCode ?? APP_VERSION_CODE}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({
+                            ...s,
+                            latestAndroidVersionCode: Number(e.target.value) || APP_VERSION_CODE,
+                          }))
+                        }
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs font-mono-num text-emerald-300"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0814] border border-white/10 text-xs text-white cursor-pointer">
+                      <div>
+                        <span className="font-semibold block">Block Older Play Store Builds</span>
+                        <span className="text-[10px] text-[#9B8FC0]">
+                          Forces Android users to update on Play Store first
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settingsDraft.forceAndroidUpdate !== false}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, forceAndroidUpdate: e.target.checked }))
+                        }
+                        className="w-4 h-4 accent-[#F5C451] shrink-0"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0B0814] border border-white/10 text-xs text-white cursor-pointer">
+                      <div>
+                        <span className="font-semibold block">Force Web Refresh Window</span>
+                        <span className="text-[10px] text-[#9B8FC0]">
+                          Hides &quot;Later&quot; button on Web update popup
+                        </span>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(settingsDraft.forceWebUpdate)}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, forceWebUpdate: e.target.checked }))
+                        }
+                        className="w-4 h-4 accent-[#F5C451] shrink-0"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-[#C8BEE3]">
+                        Google Play Store App URL
+                      </label>
+                      <input
+                        type="url"
+                        maxLength={300}
+                        value={settingsDraft.playStoreUrl ?? DEFAULT_PLAY_STORE_URL}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, playStoreUrl: e.target.value }))
+                        }
+                        placeholder={DEFAULT_PLAY_STORE_URL}
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-semibold text-[#C8BEE3]">
+                        What&apos;s New / Release Notes (Shown in Update Window)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={400}
+                        value={settingsDraft.updateReleaseNotes ?? ''}
+                        onChange={(e) =>
+                          setSettingsDraft((s) => ({ ...s, updateReleaseNotes: e.target.value }))
+                        }
+                        placeholder="e.g. New Party VIP Seat, Private PIN Rooms & performance upgrades"
+                        className="w-full min-h-[42px] px-3 rounded-xl bg-[#0B0814] border border-white/12 text-xs text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <p className="text-[10px] text-[#9B8FC0] leading-relaxed">
+                    Raise <strong className="text-emerald-300">Play Store Live Version / Code</strong> after Google Play approves &amp; publishes your new release so older Play Store apps immediately prompt users to update first.
+                  </p>
                 </div>
 
                 <button

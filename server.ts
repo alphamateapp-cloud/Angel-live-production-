@@ -577,6 +577,51 @@ async function startServer() {
     next();
   });
 
+  const SERVER_BOOT_TIMESTAMP = new Date().toISOString();
+  const readAppReleaseMetadata = (): {
+    webVersion: string;
+    androidVersion: string;
+    androidVersionCode: number;
+    playStoreUrl: string;
+  } => {
+    let webVersion = '1.3.0';
+    let androidVersion = '1.3.0';
+    let androidVersionCode = 4;
+    try {
+      const pkgPath = path.resolve(process.cwd(), 'package.json');
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+      if (typeof pkg.version === 'string' && pkg.version.trim()) {
+        webVersion = pkg.version.trim();
+        androidVersion = webVersion;
+      }
+    } catch {
+      // Fallback to default version
+    }
+    try {
+      const propsPath = path.resolve(process.cwd(), 'android', 'version.properties');
+      if (fs.existsSync(propsPath)) {
+        const raw = fs.readFileSync(propsPath, 'utf8');
+        const nameMatch = raw.match(/^\s*VERSION_NAME\s*=\s*([^\r\n#]+)/m);
+        const codeMatch = raw.match(/^\s*VERSION_CODE\s*=\s*(\d+)/m);
+        if (nameMatch?.[1]?.trim()) androidVersion = nameMatch[1].trim();
+        if (codeMatch?.[1]) {
+          const parsedCode = Number.parseInt(codeMatch[1], 10);
+          if (Number.isFinite(parsedCode) && parsedCode > 0) {
+            androidVersionCode = parsedCode;
+          }
+        }
+      }
+    } catch {
+      // Fallback to package.json version
+    }
+    return {
+      webVersion,
+      androidVersion,
+      androidVersionCode,
+      playStoreUrl: 'https://play.google.com/store/apps/details?id=com.angellive.app',
+    };
+  };
+
   // Railway Healthcheck Endpoint (unauthenticated, zero secrets exposed)
   app.get('/api/health', (_req: Request, res: Response) => {
     const emailProvider =
@@ -585,11 +630,25 @@ async function startServer() {
         : cleanEnv('RESEND_API_KEY')
         ? 'resend'
         : 'none';
+    const release = readAppReleaseMetadata();
     res.status(200).json({
       status: 'ok',
       service: 'angel-live-backend',
+      version: release.webVersion,
       emailProvider,
       timestamp: new Date().toISOString(),
+    });
+  });
+
+  // Live App Version Endpoint (Web auto-update detection + Play Store metadata)
+  app.get('/api/version', (_req: Request, res: Response) => {
+    const release = readAppReleaseMetadata();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.status(200).json({
+      ...release,
+      buildTimestamp: SERVER_BOOT_TIMESTAMP,
     });
   });
 
