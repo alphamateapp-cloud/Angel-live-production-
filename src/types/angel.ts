@@ -108,6 +108,9 @@ export interface PrivateUser {
   updatedAt?: unknown;
 }
 
+export const CP_COST_BESTIE = 50_000;
+export const CP_COST_COUPLE = 100_000;
+
 export interface CpRequest {
   id: string;
   fromUid: string;
@@ -120,6 +123,8 @@ export interface CpRequest {
   status: 'pending' | 'accepted' | 'rejected' | 'cancelled' | 'broken';
   messagesCount: number;
   cpLevel: number;
+  costCoins?: number;
+  refunded?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

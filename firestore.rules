@@ -366,19 +366,21 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'fromUid', 'fromName', 'fromAvatar', 'toUid', 'toName', 'toAvatar',
-          'bondType', 'status', 'messagesCount', 'cpLevel', 'createdAt', 'updatedAt'
+          'bondType', 'status', 'messagesCount', 'cpLevel', 'costCoins', 'refunded', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidId(data.fromUid)
         && isNonEmptyString(data.fromName, 1, 60)
-        && isShortString(data.fromAvatar, 500)
+        && isShortString(data.fromAvatar, 32000)
         && isValidId(data.toUid)
         && isNonEmptyString(data.toName, 1, 60)
-        && isShortString(data.toAvatar, 500)
+        && isShortString(data.toAvatar, 32000)
         && (data.bondType == 'couple' || data.bondType == 'bestie')
         && (data.status == 'pending' || data.status == 'accepted' || data.status == 'rejected' || data.status == 'cancelled' || data.status == 'broken')
         && data.messagesCount is number && data.messagesCount >= 0 && data.messagesCount <= 100000000
         && data.cpLevel is number && data.cpLevel >= 0 && data.cpLevel <= 99
+        && (!('costCoins' in data) || (data.costCoins is number && data.costCoins >= 0 && data.costCoins <= 1000000))
+        && (!('refunded' in data) || data.refunded is bool)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1229,6 +1231,7 @@ service cloud.firestore {
             ])
             && (
               (incoming().cpPartnerId == request.auth.uid
+                && existing().get('cpPartnerId', '') == ''
                 && isValidId(incoming().cpBondId)
                 && exists(/databases/$(database)/documents/cp_requests/$(incoming().cpBondId))
                 && get(/databases/$(database)/documents/cp_requests/$(incoming().cpBondId)).data.fromUid == userId
@@ -1358,7 +1361,14 @@ service cloud.firestore {
           (existing().fromUid == request.auth.uid
             && existing().status == 'pending'
             && incoming().status == 'cancelled'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'refunded', 'updatedAt']))
+          ||
+          (existing().fromUid == request.auth.uid
+            && existing().status == 'rejected'
+            && existing().get('refunded', false) == false
+            && incoming().status == 'rejected'
+            && incoming().refunded == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['refunded', 'updatedAt']))
           ||
           ((existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid)
             && existing().status == 'accepted'
@@ -1905,6 +1915,11 @@ service cloud.firestore {
           (existing().type == 'party'
             && incoming().status == 'live'
             && incoming().diff(existing()).affectedKeys().hasOnly(['seats', 'contributors', 'seatInvites', 'updatedAt']))
+          ||
+          (existing().type != 'party'
+            && incoming().status == 'ended'
+            && request.time > existing().updatedAt + duration.value(90, 's')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
       allow delete: if hasAdminPerm('rooms.end') && isValidId(roomId);
 

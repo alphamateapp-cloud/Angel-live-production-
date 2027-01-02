@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   limit,
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -26,14 +28,17 @@ import {
   Heart,
   Image as ImageIcon,
   Lock,
+  Maximize2,
   Megaphone,
   MessageCircle,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   Music,
   Pause,
   Pencil,
+  PictureInPicture2,
   Play,
   Plus,
   Send,
@@ -58,6 +63,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { enterSystemPip, exitSystemPip } from '../utils/pipManager';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { clampArray, clampString, db, handleFirestoreError, OperationType, sanitizeId } from '../firebase';
 import { ASSETS, formatCompactNumber } from '../data/angelCatalog';
@@ -114,6 +120,9 @@ import type {
 
 interface LiveRoomOverlayProps {
   room: LiveRoom;
+  minimized?: boolean;
+  onMinimize?: () => void;
+  onExpand?: () => void;
   onClose: () => void;
   onVisitProfile: (profile: PublicProfile) => void;
   onMessageUser?: (profile: PublicProfile) => void;
@@ -194,6 +203,9 @@ const LiveVideoView: React.FC<{
 
 export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   room: initialRoom,
+  minimized = false,
+  onMinimize,
+  onExpand,
   onClose,
   onVisitProfile,
   onMessageUser,
@@ -246,7 +258,6 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   const wasInLiveRoomsRef = useRef<boolean>(Boolean(liveRoomMatch));
   const closingRoomRef = useRef<boolean>(false);
   const viewersLoadedRef = useRef<boolean>(false);
-  const hostMissingTimerRef = useRef<number | null>(null);
   const isHost = room.hostId === currentUser.uid;
   const isFollowingHost = currentUser.followingIds.includes(room.hostId);
   const partyGuestCapacity = room.seatCapacity === 16 ? 16 : 8;
@@ -436,11 +447,75 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     return invites.find((inv) => inv.uid === currentUser.uid) || null;
   }, [room.seatInvites, currentUser.uid]);
 
+  const [fetchedProfiles, setFetchedProfiles] = useState<Record<string, PublicProfile>>({});
+  const fetchedProfileUidsRef = useRef<Set<string>>(new Set());
+
   const userProfileById = useMemo(() => {
     const map = new Map<string, PublicProfile>();
     allUsers.forEach((u) => map.set(u.uid, u));
+    Object.values(fetchedProfiles).forEach((u) => map.set(u.uid, u));
     return map;
-  }, [allUsers]);
+  }, [allUsers, fetchedProfiles]);
+
+  // Auto-fetch live public_profiles for Host, all seated Party guests, contributors, and viewers missing from allUsers
+  // so real uploaded DPs ALWAYS show instead of 2-letter initials!
+  useEffect(() => {
+    const needed = new Set<string>();
+    const enqueue = (uid?: string) => {
+      if (!uid || userProfileById.has(uid) || fetchedProfileUidsRef.current.has(uid)) return;
+      needed.add(uid);
+    };
+    enqueue(room.hostId);
+    if (room.pkChallengerId) enqueue(room.pkChallengerId);
+    room.seats.forEach((s) => enqueue(s.uid));
+    (room.contributors || []).slice(0, 10).forEach((c) => enqueue(c.uid));
+    roomViewers.slice(0, 20).forEach((v) => enqueue(v.uid));
+
+    if (needed.size === 0) return;
+    let cancelled = false;
+    Array.from(needed)
+      .slice(0, 24)
+      .forEach((uid) => {
+        fetchedProfileUidsRef.current.add(uid);
+        void getDoc(doc(db, 'public_profiles', uid))
+          .then((snap) => {
+            if (!cancelled && snap.exists()) {
+              const p = snap.data() as PublicProfile;
+              setFetchedProfiles((prev) => ({ ...prev, [uid]: p }));
+            }
+          })
+          .catch(() => undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [room.hostId, room.pkChallengerId, room.seats, room.contributors, roomViewers, userProfileById]);
+
+  // Atomically remove current guest from their Party seat whenever they leave, get kicked, or close the tab
+  const removeMyPartySeat = useCallback(async () => {
+    if (room.type !== 'party' || !firebaseUser || !currentUser.uid) return;
+    const myUid = currentUser.uid;
+    try {
+      await runTransaction(db, async (tx) => {
+        const roomRef = doc(db, 'rooms', room.id);
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as LiveRoom;
+        if (data.status !== 'live' || data.type !== 'party') return;
+        const currentSeats = Array.isArray(data.seats) ? data.seats : [];
+        const hasMyGuestSeat = currentSeats.some((s) => s.uid === myUid && s.seatIndex >= 1);
+        if (!hasMyGuestSeat) return;
+        tx.update(roomRef, {
+          seats: currentSeats.filter((s) => !(s.uid === myUid && s.seatIndex >= 1)),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch {
+      // Non-fatal on exit
+    }
+  }, [room.type, room.id, firebaseUser, currentUser.uid]);
+  const removeMyPartySeatRef = useRef(removeMyPartySeat);
+  removeMyPartySeatRef.current = removeMyPartySeat;
 
   const onCloseRef = useRef(onClose);
   const showToastRef = useRef(showToast);
@@ -555,10 +630,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
 
     sendSoloHeartbeat();
-    const heartbeatInterval = window.setInterval(sendSoloHeartbeat, 25_000);
+    const heartbeatInterval = window.setInterval(sendSoloHeartbeat, 15_000);
 
     const handleHostPageExit = () => {
       closingRoomRef.current = true;
+      realtimeSocket.sendPartyForceClose(room.id);
       void endLiveRoom(room.id, true);
     };
     window.addEventListener('pagehide', handleHostPageExit);
@@ -574,37 +650,123 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, [isHost, firebaseUser, room.id, room.type, cancelHostRoomAutoClose, scheduleHostRoomAutoClose, endLiveRoom]);
 
-  // Viewer-side watchdog: ONLY for Solo/PK broadcasts — Party rooms stay open even if Host steps out!
+  // Host-side Ghost Seat Auto-Pruner for Party Rooms:
+  // If a seated guest disconnects or force-closes without firing leave, clear their seat within 6s automatically!
+  const seatMissingSinceRef = useRef<Map<string, number>>(new Map());
+  const pruningGhostSeatsRef = useRef(false);
   useEffect(() => {
-    if (isHost || room.type === 'party' || !firebaseUser || !viewersLoadedRef.current) return;
-    const hostPresent =
-      roomViewers.some((v) => v.uid === room.hostId) ||
-      wsRoomViewers.some((v) => v.uid === room.hostId);
-    if (hostPresent) {
-      if (hostMissingTimerRef.current !== null) {
-        window.clearTimeout(hostMissingTimerRef.current);
-        hostMissingTimerRef.current = null;
+    if (!isHost || room.type !== 'party' || !firebaseUser) return;
+    const activeViewerUids = new Set<string>();
+    roomViewers.forEach((v) => v.uid && activeViewerUids.add(v.uid));
+    wsRoomViewers.forEach((v) => v.uid && activeViewerUids.add(v.uid));
+
+    const guestSeats = room.seats.filter((s) => s.seatIndex >= 1 && s.uid && s.uid !== currentUser.uid);
+    const now = Date.now();
+    guestSeats.forEach((s) => {
+      if (activeViewerUids.has(s.uid)) {
+        seatMissingSinceRef.current.delete(s.uid);
+      } else if (!seatMissingSinceRef.current.has(s.uid)) {
+        seatMissingSinceRef.current.set(s.uid, now);
       }
-      return;
-    }
-    if (hostMissingTimerRef.current === null) {
-      hostMissingTimerRef.current = window.setTimeout(() => {
-        hostMissingTimerRef.current = null;
-        if (!closingRoomRef.current) {
-          closingRoomRef.current = true;
-          handleStopMusic();
-          showToastRef.current('Host left — broadcast ended', 'info');
-          onCloseRef.current();
+    });
+    // Clean up map entries for users no longer seated
+    const seatedSet = new Set(guestSeats.map((s) => s.uid));
+    Array.from(seatMissingSinceRef.current.keys()).forEach((uid) => {
+      if (!seatedSet.has(uid)) seatMissingSinceRef.current.delete(uid);
+    });
+  }, [isHost, room.type, firebaseUser, room.seats, roomViewers, wsRoomViewers, currentUser.uid]);
+
+  useEffect(() => {
+    if (!isHost || room.type !== 'party' || !firebaseUser) return;
+    const interval = window.setInterval(() => {
+      if (!viewersLoadedRef.current || pruningGhostSeatsRef.current || closingRoomRef.current) return;
+      const now = Date.now();
+      const staleUids: string[] = [];
+      seatMissingSinceRef.current.forEach((missingSince, uid) => {
+        if (now - missingSince >= 6000) {
+          staleUids.push(uid);
         }
-      }, 4500);
-    }
-    return () => {
-      if (hostMissingTimerRef.current !== null) {
-        window.clearTimeout(hostMissingTimerRef.current);
-        hostMissingTimerRef.current = null;
+      });
+      if (staleUids.length === 0) return;
+      pruningGhostSeatsRef.current = true;
+      const staleSet = new Set(staleUids);
+      void runTransaction(db, async (tx) => {
+        const roomRef = doc(db, 'rooms', room.id);
+        const snap = await tx.get(roomRef);
+        if (!snap.exists()) return;
+        const data = snap.data() as LiveRoom;
+        if (data.status !== 'live' || data.type !== 'party') return;
+        const prevSeats = Array.isArray(data.seats) ? data.seats : [];
+        const nextSeats = prevSeats.filter((s) => !(s.seatIndex >= 1 && staleSet.has(s.uid)));
+        if (nextSeats.length === prevSeats.length) return;
+        tx.update(roomRef, {
+          seats: nextSeats,
+          updatedAt: serverTimestamp(),
+        });
+      })
+        .catch(() => undefined)
+        .finally(() => {
+          staleUids.forEach((u) => seatMissingSinceRef.current.delete(u));
+          pruningGhostSeatsRef.current = false;
+        });
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [isHost, room.type, room.id, firebaseUser]);
+
+  // Viewer-side watchdog for Solo/PK broadcasts:
+  // NEVER kick viewers after 2-4s while host is actually live!
+  // Only close if room is truly stale (>85s without host heartbeat, no host presence, AND no live remote media).
+  const latestWatchdogStateRef = useRef({
+    hostInViewers: true,
+    hasActiveRemoteMedia: false,
+    lastActivityMs: Date.now(),
+  });
+  const roomLastActivityMs = useMemo(() => {
+    const parseTs = (val: unknown): number => {
+      if (!val) return 0;
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+      if (typeof val === 'object' && val !== null) {
+        const ts = val as { toMillis?: () => number; seconds?: number };
+        if (typeof ts.toMillis === 'function') return ts.toMillis();
+        if (typeof ts.seconds === 'number') return ts.seconds * 1000;
+      }
+      return 0;
+    };
+    return parseTs(room.updatedAt) || parseTs(room.createdAt) || 0;
+  }, [room.updatedAt, room.createdAt]);
+
+  latestWatchdogStateRef.current = {
+    hostInViewers:
+      roomViewers.some((v) => v.uid === room.hostId) ||
+      wsRoomViewers.some((v) => v.uid === room.hostId),
+    hasActiveRemoteMedia:
+      Object.keys(remoteVideoStreams).length > 0 || speakingUids.size > 0,
+    lastActivityMs: roomLastActivityMs,
+  };
+
+  useEffect(() => {
+    if (isHost || room.type === 'party' || !firebaseUser) return;
+    const checkStaleBroadcast = () => {
+      if (closingRoomRef.current) return;
+      const { hostInViewers, hasActiveRemoteMedia, lastActivityMs } =
+        latestWatchdogStateRef.current;
+      // If Host is in viewers, OR we are receiving live video/audio, broadcast is 100% LIVE
+      if (hostInViewers || hasActiveRemoteMedia) return;
+      if (lastActivityMs <= 0) return;
+      const ageMs = Date.now() - lastActivityMs;
+      if (ageMs >= 85_000) {
+        closingRoomRef.current = true;
+        handleStopMusic();
+        if (ageMs >= 92_000) {
+          void endLiveRoom(room.id, true);
+        }
+        showToastRef.current('This live broadcast has ended', 'info');
+        onCloseRef.current();
       }
     };
-  }, [isHost, room.type, firebaseUser, roomViewers, wsRoomViewers, room.hostId]);
+    const interval = window.setInterval(checkStaleBroadcast, 10_000);
+    return () => window.clearInterval(interval);
+  }, [isHost, room.type, room.id, firebaseUser, endLiveRoom]);
 
   // Automatically unlock remote WebRTC/SFU audio playback on any tap/gesture inside the room
   useEffect(() => {
@@ -633,6 +795,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       ejectedRef.current = true;
       closingRoomRef.current = true;
       void deleteDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid)).catch(() => undefined);
+      void removeMyPartySeatRef.current();
       handleStopMusic();
       showToast(
         blocked
@@ -732,16 +895,20 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
     const removeMyPresence = () => {
       void deleteDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid)).catch(() => undefined);
+      void removeMyPartySeatRef.current();
     };
     window.addEventListener('beforeunload', removeMyPresence);
+    window.addEventListener('pagehide', removeMyPresence);
     return () => {
       disposed = true;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       window.removeEventListener('beforeunload', removeMyPresence);
+      window.removeEventListener('pagehide', removeMyPresence);
       unsubViewers?.();
       removeMyPresence();
+      void exitSystemPip();
     };
-  }, [firebaseUser, currentUser.uid, room.id]);
+  }, [firebaseUser?.uid, currentUser.uid, room.id]);
 
   // Focus chat input when composer opens
   useEffect(() => {
@@ -1587,10 +1754,13 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, []);
 
+  const roomHostNameRef = useRef(room.hostName);
+  roomHostNameRef.current = room.hostName;
+
   // Subscribe to Firestore room messages (newest 80 in live order) so ALL participants
   // (Sender, Host, Seated Guests, Viewers, Listeners) receive every Gift Animation & Combo in real time
   useEffect(() => {
-    if (!firebaseUser) return;
+    if (!firebaseUser?.uid) return;
     let disposed = false;
     let unsubMessages: (() => void) | null = null;
     let retryTimer: number | null = null;
@@ -1695,7 +1865,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   symbol: 'crown',
                 };
               const recipientMatch = msg.text?.match(/\bto\s+(.+)$/i);
-              const recipientName = recipientMatch ? recipientMatch[1].trim() : room.hostName;
+              const recipientName = recipientMatch
+                ? recipientMatch[1].trim()
+                : roomHostNameRef.current;
               const coinsMatch = msg.text?.match(/\(([0-9,]+)\s*Coins?\)/i);
               const parsedCoins = coinsMatch
                 ? Number(coinsMatch[1].replace(/,/g, ''))
@@ -1731,7 +1903,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       unsubMessages?.();
     };
-  }, [firebaseUser, room.id, room.hostName]);
+  }, [firebaseUser?.uid, room.id]);
 
   // Auto-dismiss Special VIP/SVIP Entry Banner after 6.5s (5–10s transient ribbon)
   useEffect(() => {
@@ -1813,10 +1985,11 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     });
   }, [firebaseUser, room.id, currentUser]);
 
-  // Post a "left the room" notice & clear viewer presence when leaving
+  // Post a "left the room" notice, immediately release Party seat, & clear viewer presence when leaving
   const postLeaveNotice = () => {
     if (!firebaseUser || !currentUser.uid) return;
     void deleteDoc(doc(db, 'rooms', room.id, 'viewers', currentUser.uid)).catch(() => undefined);
+    void removeMyPartySeatRef.current();
     if (leavePostedRef.current || room.status !== 'live') {
       return;
     }
@@ -2653,11 +2826,178 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     showToast(`Share link: ${shareUrl}`, 'info');
   };
 
+  const activePreviewVideoStream = useMemo<MediaStream | null>(() => {
+    if (room.type === 'party') return null;
+    if (isHost || isPkChallenger) {
+      return localMediaStream;
+    }
+    return (
+      remoteVideoStreams[room.hostId] ||
+      Object.values(remoteVideoStreams)[0] ||
+      null
+    );
+  }, [room.type, room.hostId, isHost, isPkChallenger, localMediaStream, remoteVideoStreams]);
+
+  const handleLaunchPip = useCallback(async () => {
+    const res = await enterSystemPip({
+      videoStream: activePreviewVideoStream,
+      title: room.title || hostSeatData.displayName || 'Angel Live',
+      subtitle:
+        room.type === 'party'
+          ? `${hostSeatData.displayName} · Party Audio (${activeViewerCount} live)`
+          : `${hostSeatData.displayName} · ${activeViewerCount} watching`,
+      avatarUrl: hostProfile?.avatarUrl || hostSeatData.avatarUrl || '',
+      isParty: room.type === 'party',
+    });
+    if (res.ok) {
+      showToast('Floating Picture-in-Picture active', 'gold');
+    } else if (onMinimize) {
+      onMinimize();
+      showToast('Minimized into floating mini-player', 'gold');
+    } else if (res.reason) {
+      showToast(res.reason, 'info');
+    }
+  }, [
+    activePreviewVideoStream,
+    room.title,
+    room.type,
+    hostSeatData.displayName,
+    hostSeatData.avatarUrl,
+    hostProfile?.avatarUrl,
+    activeViewerCount,
+    onMinimize,
+    showToast,
+  ]);
+
   return (
-    <div
-      onPointerDown={handleStageTapHeart}
-      className="fixed inset-0 z-50 w-screen h-[100dvh] min-h-[100dvh] bg-[#090612] overflow-hidden select-none"
-    >
+    <>
+      {/* In-App Floating Mini-Player ("Keep") — lets user browse Wallet, Inbox, Profile, Store, Reels while staying LIVE / Seated */}
+      {minimized && (
+        <motion.div
+          drag
+          dragMomentum={false}
+          initial={{ opacity: 0, scale: 0.88, y: 16 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          className="fixed right-3 bottom-[84px] sm:right-5 sm:bottom-6 z-[72] w-[184px] sm:w-[216px] rounded-2xl bg-[#151026]/95 border border-[#F5C451]/55 shadow-[0_14px_38px_rgba(0,0,0,0.78)] backdrop-blur-xl overflow-hidden select-none"
+        >
+          {/* Clickable live visual preview (tap to expand back to full-screen) */}
+          <button
+            type="button"
+            onClick={() => onExpand?.()}
+            className="relative w-full h-[108px] sm:h-[124px] bg-gradient-to-br from-[#231444] via-[#170F2B] to-[#0B0814] flex flex-col items-center justify-center overflow-hidden cursor-pointer group"
+            aria-label="Expand live room"
+          >
+            {activePreviewVideoStream && room.type !== 'party' ? (
+              <LiveVideoView
+                stream={activePreviewVideoStream}
+                mirrored={(isHost || isPkChallenger) && cameraFacing === 'user'}
+                className="w-full h-full object-cover"
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center gap-1.5 px-2">
+                <div className="relative">
+                  <span
+                    aria-hidden="true"
+                    className="absolute -inset-1.5 rounded-full border-2 border-[#F5C451]/60 animate-ping opacity-40"
+                  />
+                  <AngelAvatar
+                    src={hostProfile?.avatarUrl || hostSeatData.avatarUrl}
+                    name={hostSeatData.displayName}
+                    size="sm"
+                    frameId={hostProfile?.activeFrameId}
+                    showBlueTick={hasEffectiveBlueTick(hostProfile)}
+                  />
+                </div>
+                <span className="text-[10px] font-bold text-white/95 truncate max-w-[160px]">
+                  {room.title}
+                </span>
+              </div>
+            )}
+
+            {/* Top LIVE/PARTY status pill */}
+            <div className="absolute top-1.5 left-1.5 flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/15">
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+              <span className="text-[9px] font-extrabold text-white uppercase tracking-wider">
+                {room.type === 'party' ? 'Party' : 'Live'}
+              </span>
+              <span className="text-[9px] font-mono-num text-[#F5C451] font-bold">
+                · {formatCompactNumber(activeViewerCount)}
+              </span>
+            </div>
+
+            {/* Expand indicator */}
+            <span className="absolute top-1.5 right-1.5 w-6 h-6 rounded-lg bg-black/60 border border-white/15 text-white flex items-center justify-center group-hover:bg-[#F5C451] group-hover:text-[#140D04] transition-colors">
+              <Maximize2 className="w-3 h-3" />
+            </span>
+          </button>
+
+          {/* Mini-Player Controls Bar */}
+          <div className="px-2 py-1.5 bg-[#0F0A1D] border-t border-white/10 flex items-center justify-between gap-1">
+            <span className="text-[10px] font-semibold text-[#D6CEEA] truncate flex-1">
+              {hostSeatData.displayName}
+            </span>
+
+            {(isHost || Boolean(myPartySeat)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (room.type === 'party' && myPartySeat) {
+                    void toggleMySeatMic(room);
+                  } else {
+                    setMicOn((prev) => !prev);
+                  }
+                }}
+                title={effectiveMicOn ? 'Mute Mic' : 'Unmute Mic'}
+                className={`w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer ${
+                  effectiveMicOn
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
+                    : 'bg-rose-500/20 text-rose-300 border border-rose-400/35'
+                }`}
+              >
+                {effectiveMicOn ? <Mic className="w-3 h-3" /> : <MicOff className="w-3 h-3" />}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void handleLaunchPip()}
+              title="Picture-in-Picture Floating Window"
+              className="w-6 h-6 rounded-lg bg-white/8 hover:bg-[#9B5CFF]/30 border border-white/12 text-[#E9D5FF] flex items-center justify-center cursor-pointer"
+            >
+              <PictureInPicture2 className="w-3 h-3" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (isHost) {
+                  onExpand?.();
+                  setHostExitOpen(true);
+                } else {
+                  postLeaveNotice();
+                  handleStopMusic();
+                  onClose();
+                }
+              }}
+              title={isHost ? 'End or Leave Room' : 'Leave Room'}
+              className="w-6 h-6 rounded-lg bg-rose-600/30 hover:bg-rose-600/55 border border-rose-400/40 text-rose-200 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        </motion.div>
+      )}
+
+      {/* Main Full-Screen Room Stage (stays mounted & playing audio/video silently underneath when minimized!) */}
+      <div
+        onPointerDown={minimized ? undefined : handleStageTapHeart}
+        aria-hidden={minimized ? true : undefined}
+        className={
+          minimized
+            ? 'fixed inset-0 -z-10 w-screen h-[100dvh] opacity-0 pointer-events-none overflow-hidden select-none'
+            : 'fixed inset-0 z-50 w-screen h-[100dvh] min-h-[100dvh] bg-[#090612] overflow-hidden select-none'
+        }
+      >
       {/* Floating Full-Screen Tap-Tap Hearts Layer */}
       {floatingTapHearts.length > 0 && (
         <div className="pointer-events-none fixed inset-0 z-30 overflow-hidden">
@@ -2908,22 +3248,29 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               >
                 {CONTRIBUTOR_RINGS.map((slot, idx) => {
                   const contributor = topThreeContributors[idx];
+                  const contributorProfile = contributor
+                    ? userProfileById.get(contributor.uid)
+                    : undefined;
+                  const contributorAvatar =
+                    contributorProfile?.avatarUrl || contributor?.avatarUrl || '';
+                  const contributorName =
+                    contributorProfile?.displayName || contributor?.displayName || '';
                   return (
                     <div key={slot.rank} className="relative">
                       <div
                         className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full p-[1.5px] bg-gradient-to-tr ${slot.ring}`}
                       >
                         {contributor ? (
-                          contributor.avatarUrl ? (
+                          contributorAvatar ? (
                             <img
-                              src={contributor.avatarUrl}
-                              alt={contributor.displayName}
+                              src={contributorAvatar}
+                              alt={contributorName}
                               referrerPolicy="no-referrer"
                               className="w-full h-full rounded-full object-cover border border-[#120C21]"
                             />
                           ) : (
                             <div className="w-full h-full rounded-full bg-[#241A42] border border-[#120C21] flex items-center justify-center text-[8px] font-bold text-[#F5C451]">
-                              {getInitials(contributor.displayName)}
+                              {getInitials(contributorName)}
                             </div>
                           )
                         ) : (
@@ -2943,6 +3290,30 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               </button>
             )}
 
+            {/* Keep / Minimize into Floating In-App Mini-Player */}
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={onMinimize}
+                title="Keep in Mini-Player (Browse app while staying live)"
+                aria-label="Minimize room to mini-player"
+                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-[#F5C451]/35 text-[#F5C451] hover:bg-[#F5C451]/20 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+              >
+                <Minimize2 className="w-4 h-4" />
+              </button>
+            )}
+
+            {/* System Floating Picture-in-Picture (PiP) Window */}
+            <button
+              type="button"
+              onClick={() => void handleLaunchPip()}
+              title="Picture-in-Picture (Keep running over other apps)"
+              aria-label="Open floating Picture-in-Picture window"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-[#E9D5FF] hover:bg-[#9B5CFF]/30 hover:border-[#C084FC]/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+            >
+              <PictureInPicture2 className="w-4 h-4" />
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -2955,7 +3326,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 }
               }}
               aria-label={isHost ? 'End or leave live room' : 'Exit live room'}
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-white hover:bg-rose-500/35 hover:border-rose-400/50 flex items-center justify-center cursor-pointer transition-colors"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-black/40 backdrop-blur-md border border-white/15 text-white hover:bg-rose-500/35 hover:border-rose-400/50 flex items-center justify-center cursor-pointer transition-colors shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -3478,27 +3849,36 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                           }`}
                         >
                           {occupant ? (
-                            <>
-                              {occupant.avatarUrl ? (
-                                <img
-                                  src={occupant.avatarUrl}
-                                  alt={occupant.displayName}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-full rounded-full object-cover border border-[#120C21]"
-                                />
-                              ) : (
-                                <div className="w-full h-full rounded-full bg-[#241A42] border border-[#120C21] flex items-center justify-center text-[10px] font-bold text-[#F5C451]">
-                                  {getInitials(occupant.displayName)}
-                                </div>
-                              )}
-                              <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#120C21] border border-white/25 flex items-center justify-center">
-                                {occupant.isMuted ? (
-                                  <MicOff className="w-2.5 h-2.5 text-rose-400" />
-                                ) : (
-                                  <Mic className="w-2.5 h-2.5 text-[#F5C451]" />
-                                )}
-                              </span>
-                            </>
+                            (() => {
+                              const occupantProfile = userProfileById.get(occupant.uid);
+                              const occupantAvatar =
+                                occupantProfile?.avatarUrl || occupant.avatarUrl || '';
+                              const occupantName =
+                                occupantProfile?.displayName || occupant.displayName;
+                              return (
+                                <>
+                                  {occupantAvatar ? (
+                                    <img
+                                      src={occupantAvatar}
+                                      alt={occupantName}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full rounded-full object-cover border border-[#120C21]"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full rounded-full bg-[#241A42] border border-[#120C21] flex items-center justify-center text-[10px] font-bold text-[#F5C451]">
+                                      {getInitials(occupantName)}
+                                    </div>
+                                  )}
+                                  <span className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#120C21] border border-white/25 flex items-center justify-center">
+                                    {occupant.isMuted ? (
+                                      <MicOff className="w-2.5 h-2.5 text-rose-400" />
+                                    ) : (
+                                      <Mic className="w-2.5 h-2.5 text-[#F5C451]" />
+                                    )}
+                                  </span>
+                                </>
+                              );
+                            })()
                           ) : (
                             <div
                               className={`flex flex-col items-center ${
@@ -5162,6 +5542,19 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 </span>
               </p>
             </div>
+            {onMinimize && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHostExitOpen(false);
+                  onMinimize();
+                }}
+                className="w-full min-h-[44px] rounded-xl bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer shadow"
+              >
+                <Minimize2 className="w-4 h-4" />
+                Keep in Mini-Player (Stay Live)
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -5169,9 +5562,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 closingRoomRef.current = true;
                 handleStopMusic();
                 setHostExitOpen(false);
-                if (room.type === 'party') {
-                  realtimeSocket.sendPartyForceClose(roomIdToEnd);
-                }
+                realtimeSocket.sendPartyForceClose(roomIdToEnd);
                 onClose();
                 void endLiveRoom(roomIdToEnd);
               }}
@@ -5394,6 +5785,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         selectedPartyUid={activePartyRecipient?.uid || room.hostId}
         onSelectPartyUid={setPartyGiftTargetUid}
       />
-    </div>
+      </div>
+    </>
   );
 };

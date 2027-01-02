@@ -39,6 +39,7 @@ import { SuperAdminModal } from './components/SuperAdminModal';
 import { UploadReelModal } from './components/UploadReelModal';
 import { UserSearchModal } from './components/UserSearchModal';
 import { VideoFeedHome } from './components/VideoFeedHome';
+import { syncSystemAutoPip } from './utils/pipManager';
 import {
   OfflineIndicator,
   PWAInstallBanner,
@@ -101,6 +102,7 @@ const AngelLiveShell: React.FC = () => {
   const [showSplash, setShowSplash] = useState(() => !consumeSkipSplashFlag());
   const [activeTab, setActiveTab] = useState<AppTab>('home');
   const [activeRoom, setActiveRoom] = useState<LiveRoom | null>(null);
+  const [isRoomMinimized, setIsRoomMinimized] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -112,8 +114,27 @@ const AngelLiveShell: React.FC = () => {
   const [targetChatId, setTargetChatId] = useState<string | null>(null);
   const handledProfileLinkRef = useRef(false);
   const lastBackExitPromptRef = useRef<number>(0);
-  const handleCloseRoom = useCallback(() => setActiveRoom(null), []);
+  const handleOpenRoom = useCallback((room: LiveRoom) => {
+    setActiveRoom(room);
+    setIsRoomMinimized(false);
+  }, []);
+  const handleCloseRoom = useCallback(() => {
+    setIsRoomMinimized(false);
+    setActiveRoom(null);
+  }, []);
+  const handleMinimizeRoom = useCallback(() => setIsRoomMinimized(true), []);
+  const handleExpandRoom = useCallback(() => setIsRoomMinimized(false), []);
   const handleClearInitialReel = useCallback(() => setTargetReelId(null), []);
+
+  // Enable native Android auto-PiP whenever a Live or Party room is open so switching apps/notifications keeps it running in a floating PiP window
+  useEffect(() => {
+    void syncSystemAutoPip(Boolean(activeRoom));
+    return () => {
+      if (!activeRoom) {
+        void syncSystemAutoPip(false);
+      }
+    };
+  }, [activeRoom]);
 
   // Device-friendly Android swipe-back gesture & hardware back button navigation
   useEffect(() => {
@@ -129,8 +150,8 @@ const AngelLiveShell: React.FC = () => {
         setViewedProfile(null);
         return true;
       }
-      if (activeRoom) {
-        setActiveRoom(null);
+      if (activeRoom && !isRoomMinimized) {
+        setIsRoomMinimized(true);
         return true;
       }
       if (superAdminOpen) {
@@ -178,6 +199,7 @@ const AngelLiveShell: React.FC = () => {
     publicPolicyId,
     viewedProfile,
     activeRoom,
+    isRoomMinimized,
     superAdminOpen,
     settingsOpen,
     notificationsOpen,
@@ -224,12 +246,12 @@ const AngelLiveShell: React.FC = () => {
     if (!matchedRoom) return;
 
     handledLiveLinkRef.current = true;
-    setActiveRoom(matchedRoom);
+    handleOpenRoom(matchedRoom);
     params.delete('live');
     const nextSearch = params.toString();
     const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
     window.history.replaceState({}, '', nextUrl);
-  }, [profileLoaded, rooms]);
+  }, [profileLoaded, rooms, handleOpenRoom]);
 
   const handleVisitProfile = (profile: PublicProfile) => {
     if (profile.uid === currentUser.uid) {
@@ -263,7 +285,7 @@ const AngelLiveShell: React.FC = () => {
 
   const handleOpenChatById = (chatId: string) => {
     setViewedProfile(null);
-    setActiveRoom(null);
+    if (activeRoom) setIsRoomMinimized(true);
     if (chatId) {
       setTargetChatId(chatId);
     }
@@ -272,7 +294,7 @@ const AngelLiveShell: React.FC = () => {
 
   const handleOpenReelById = (reelId: string) => {
     setViewedProfile(null);
-    setActiveRoom(null);
+    if (activeRoom) setIsRoomMinimized(true);
     if (reelId) {
       setTargetReelId(reelId);
     }
@@ -290,7 +312,7 @@ const AngelLiveShell: React.FC = () => {
     if (notif.targetRoute === 'room') {
       const targetRoom = rooms.find((r) => r.id === notif.targetId && r.status === 'live');
       if (targetRoom) {
-        setActiveRoom(targetRoom);
+        handleOpenRoom(targetRoom);
       } else {
         showToast('This live room has already ended', 'info');
       }
@@ -725,11 +747,11 @@ const AngelLiveShell: React.FC = () => {
               </div>
             )}
 
-            {activeTab === 'party' && <PartyTab onOpenRoom={(room) => setActiveRoom(room)} />}
+            {activeTab === 'party' && <PartyTab onOpenRoom={handleOpenRoom} />}
 
             {activeTab === 'live' && (
               <LiveStreamingTab
-                onOpenRoom={(room) => setActiveRoom(room)}
+                onOpenRoom={handleOpenRoom}
                 onOpenSearch={() => setSearchOpen(true)}
               />
             )}
@@ -821,7 +843,7 @@ const AngelLiveShell: React.FC = () => {
       <NotificationsModal
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
-        onOpenRoom={(room) => setActiveRoom(room)}
+        onOpenRoom={handleOpenRoom}
         onVisitProfile={handleVisitProfile}
         onOpenChat={handleOpenChatById}
         onOpenReel={handleOpenReelById}
@@ -846,17 +868,20 @@ const AngelLiveShell: React.FC = () => {
         <SuperAdminModal open={superAdminOpen} onClose={() => setSuperAdminOpen(false)} />
       )}
 
-      {/* Global Live / 1v1 PK / Party Room Full-Screen Overlay */}
+      {/* Global Live / 1v1 PK / Party Room Full-Screen Overlay (stays mounted when minimized into floating mini-player!) */}
       {activeRoom && (
         <LiveRoomOverlay
           room={activeRoom}
+          minimized={isRoomMinimized}
+          onMinimize={handleMinimizeRoom}
+          onExpand={handleExpandRoom}
           onClose={handleCloseRoom}
           onVisitProfile={(p) => {
-            setActiveRoom(null);
+            setIsRoomMinimized(true);
             handleVisitProfile(p);
           }}
           onMessageUser={(p) => {
-            setActiveRoom(null);
+            setIsRoomMinimized(true);
             void handleMessageUser(p);
           }}
         />

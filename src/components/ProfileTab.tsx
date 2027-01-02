@@ -1,4 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
 import {
   Award,
   Bell,
@@ -25,6 +26,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { db } from '../firebase';
 import { useAngelLive } from '../context/AngelLiveContext';
 import { isVideoMediaUrl, resolveServerMediaUrl } from '../config/api';
 import { formatCompactNumber, STORE_TAGS } from '../data/angelCatalog';
@@ -193,10 +195,33 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   const activeTag = STORE_TAGS.find((t) => t.id === profile.activeTagId);
   const isBestieBond = profile.cpBondType === 'bestie';
-  const cpPartnerLiveProfile = useMemo(
+  const [fetchedCpPartner, setFetchedCpPartner] = useState<PublicProfile | null>(null);
+  const cpPartnerFromList = useMemo(
     () => allUsers.find((u) => u.uid === profile.cpPartnerId) || null,
     [allUsers, profile.cpPartnerId]
   );
+
+  // If CP partner isn't in the first loaded users slice, fetch their live profile directly so DP attaches immediately
+  useEffect(() => {
+    const partnerUid = profile.cpPartnerId;
+    if (!partnerUid || cpPartnerFromList) {
+      setFetchedCpPartner(null);
+      return;
+    }
+    let cancelled = false;
+    void getDoc(doc(db, 'public_profiles', partnerUid))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) {
+          setFetchedCpPartner(snap.data() as PublicProfile);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [profile.cpPartnerId, cpPartnerFromList]);
+
+  const cpPartnerLiveProfile = cpPartnerFromList || fetchedCpPartner;
   const cpPartnerLiveAvatar = cpPartnerLiveProfile?.avatarUrl || profile.cpPartnerAvatar;
   const effectiveVipLevel = getEffectiveVipLevel(profile);
   const effectiveSuperVipLevel = getEffectiveSuperVipLevel(profile);
@@ -482,37 +507,26 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                   </p>
                 </div>
 
-                {/* Tight Center CP Bond Emblem (Couple Heart vs Friends High-Five) */}
-                <div className="-mx-2.5 sm:-mx-2 z-20 mt-6 sm:mt-7 flex flex-col items-center shrink-0">
+                {/* Clean Center CP Heart Emblem (Well-separated so Blue Tick is NEVER overlapped) */}
+                <div className="mx-1 sm:mx-1.5 z-20 mt-6 sm:mt-7 flex items-center justify-center shrink-0">
                   {profile.cpPartnerId ? (
-                    isBestieBond ? (
-                      <>
-                        <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-tr from-[#7C3AED] to-[#F5C451] border-2 border-[#0B0814] flex items-center justify-center text-white shadow-[0_0_14px_rgba(192,132,252,0.55)]">
-                          <HighFiveIcon className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
-                        </span>
-                        <span className="mt-0.5 px-1.5 py-[1px] rounded bg-[#1D1436] border border-[#C084FC]/45 text-[8px] font-extrabold text-[#E9D5FF] uppercase tracking-wider">
-                          Friends
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-gradient-to-tr from-rose-500 to-[#F5C451] border-2 border-[#0B0814] flex items-center justify-center text-white shadow-[0_0_14px_rgba(244,63,94,0.55)]">
-                          <Heart className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-white" />
-                        </span>
-                        <span className="mt-0.5 px-1.5 py-[1px] rounded bg-[#281124] border border-rose-400/45 text-[8px] font-extrabold text-rose-200 uppercase tracking-wider">
-                          Couple
-                        </span>
-                      </>
-                    )
+                    <span
+                      title={isBestieBond ? 'Friends CP Bond' : 'Couple CP Bond'}
+                      className={`w-7 h-7 sm:w-8 sm:h-8 rounded-full border-2 border-[#0B0814] flex items-center justify-center text-white ${
+                        isBestieBond
+                          ? 'bg-gradient-to-tr from-[#7C3AED] to-[#F5C451] shadow-[0_0_14px_rgba(192,132,252,0.55)]'
+                          : 'bg-gradient-to-tr from-rose-500 to-[#F5C451] shadow-[0_0_14px_rgba(244,63,94,0.55)]'
+                      }`}
+                    >
+                      <Heart className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-white" />
+                    </span>
                   ) : (
-                    <>
-                      <span className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-[#1C1333] border border-[#F5C451]/45 flex items-center justify-center text-rose-300 shadow">
-                        <Heart className="w-3 h-3" />
-                      </span>
-                      <span className="mt-0.5 text-[8px] font-bold text-[#9B8FC0] uppercase tracking-wider">
-                        CP
-                      </span>
-                    </>
+                    <span
+                      title="CP Bond"
+                      className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-[#1C1333] border border-[#F5C451]/45 flex items-center justify-center text-rose-300 shadow"
+                    >
+                      <Heart className="w-3 h-3" />
+                    </span>
                   )}
                 </div>
 

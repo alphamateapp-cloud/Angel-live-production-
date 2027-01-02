@@ -874,7 +874,7 @@ export const VideoFeedHome: React.FC<VideoFeedHomeProps> = ({
       }
     );
     return () => unsub();
-  }, [commentsReel?.id, firebaseUser]);
+  }, [commentsReel?.id, firebaseUser?.uid]);
 
   const resolveAuthorProfile = (reel: Reel): PublicProfile => {
     const found = allUsers.find((u) => u.uid === reel.authorId);

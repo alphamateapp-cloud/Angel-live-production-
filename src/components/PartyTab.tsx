@@ -1,4 +1,6 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import { motion } from 'framer-motion';
 import {
   Check,
@@ -31,7 +33,7 @@ import {
   hasEffectiveBlueTick,
   isKycVerified,
 } from '../data/vipCharmSystem';
-import type { LiveRoom } from '../types/angel';
+import type { LiveRoom, PublicProfile } from '../types/angel';
 
 interface PartyTabProps {
   onOpenRoom: (room: LiveRoom) => void;
@@ -128,9 +130,51 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
   };
 
   const topBroads = useMemo(() => partyRooms.slice(0, 3), [partyRooms]);
+  const [extraProfiles, setExtraProfiles] = useState<Record<string, PublicProfile>>({});
+  const fetchedUidsRef = useRef<Set<string>>(new Set());
+
+  const userById = useMemo(() => {
+    const map = new Map<string, PublicProfile>();
+    allUsers.forEach((u) => map.set(u.uid, u));
+    Object.values(extraProfiles).forEach((u) => map.set(u.uid, u));
+    return map;
+  }, [allUsers, extraProfiles]);
+
+  // Fetch any host or seated guest profile not yet in allUsers so real uploaded DPs ALWAYS show
+  useEffect(() => {
+    const missingUids = new Set<string>();
+    partyRooms.forEach((r) => {
+      if (r.hostId && !userById.has(r.hostId) && !fetchedUidsRef.current.has(r.hostId)) {
+        missingUids.add(r.hostId);
+      }
+      r.seats.slice(0, 5).forEach((s) => {
+        if (s.uid && !userById.has(s.uid) && !fetchedUidsRef.current.has(s.uid)) {
+          missingUids.add(s.uid);
+        }
+      });
+    });
+    if (missingUids.size === 0) return;
+    let cancelled = false;
+    Array.from(missingUids)
+      .slice(0, 20)
+      .forEach((uid) => {
+        fetchedUidsRef.current.add(uid);
+        void getDoc(doc(db, 'public_profiles', uid))
+          .then((snap) => {
+            if (!cancelled && snap.exists()) {
+              const p = snap.data() as PublicProfile;
+              setExtraProfiles((prev) => ({ ...prev, [uid]: p }));
+            }
+          })
+          .catch(() => undefined);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [partyRooms, userById]);
 
   const getHostMeta = (room: LiveRoom) => {
-    const matched = allUsers.find((u) => u.uid === room.hostId);
+    const matched = userById.get(room.hostId);
     const hostSeat = room.seats.find((s) => s.uid === room.hostId);
     const level = matched?.level ?? room.hostLevel ?? 1;
     const vipLevel = getEffectiveVipLevel(
@@ -503,7 +547,10 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
                 <div className="px-2.5 py-2.5 sm:px-3 sm:py-3 flex items-center justify-between gap-2 border-t border-white/8 bg-[#130E21]">
                   <div className="flex -space-x-1.5 shrink-0">
                     {room.seats.slice(0, 4).map((seat) => {
-                      const initials = seat.displayName
+                      const seatProfile = userById.get(seat.uid);
+                      const resolvedSeatAvatar = seatProfile?.avatarUrl || seat.avatarUrl;
+                      const resolvedSeatName = seatProfile?.displayName || seat.displayName;
+                      const initials = resolvedSeatName
                         .split(' ')
                         .map((p) => p[0])
                         .join('')
@@ -512,13 +559,13 @@ export const PartyTab: React.FC<PartyTabProps> = ({ onOpenRoom }) => {
                       return (
                         <div
                           key={`${seat.uid}_${seat.seatIndex}`}
-                          title={`${seat.displayName} (Seat ${seat.seatIndex + 1})`}
+                          title={`${resolvedSeatName} (Seat ${seat.seatIndex + 1})`}
                           className="relative w-6 h-6 sm:w-7 sm:h-7 rounded-full p-[1px] bg-gradient-to-tr from-[#F5C451] to-[#9B5CFF]"
                         >
-                          {seat.avatarUrl ? (
+                          {resolvedSeatAvatar ? (
                             <img
-                              src={seat.avatarUrl}
-                              alt={seat.displayName}
+                              src={resolvedSeatAvatar}
+                              alt={resolvedSeatName}
                               referrerPolicy="no-referrer"
                               className="w-full h-full rounded-full object-cover border border-[#151024]"
                             />

@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import { motion } from 'framer-motion';
 import {
   Crown,
@@ -27,7 +29,7 @@ import {
   hasEffectiveBlueTick,
   isKycVerified,
 } from '../data/vipCharmSystem';
-import type { LiveRoom } from '../types/angel';
+import type { LiveRoom, PublicProfile } from '../types/angel';
 
 interface HomeTabProps {
   onOpenRoom: (room: LiveRoom) => void;
@@ -131,8 +133,40 @@ export const HomeTab: React.FC<HomeTabProps> = ({
     });
   }, [rankedLiveRooms, modeFilter, feedScope, followingSet]);
 
+  const [extraHostProfiles, setExtraHostProfiles] = useState<Record<string, PublicProfile>>({});
+  const fetchedHostUidsRef = useRef<Set<string>>(new Set());
+
+  const userById = useMemo(() => {
+    const map = new Map<string, PublicProfile>();
+    allUsers.forEach((u) => map.set(u.uid, u));
+    Object.values(extraHostProfiles).forEach((u) => map.set(u.uid, u));
+    return map;
+  }, [allUsers, extraHostProfiles]);
+
+  useEffect(() => {
+    const missing = visibleLiveRooms
+      .map((r) => r.hostId)
+      .filter((uid) => uid && !userById.has(uid) && !fetchedHostUidsRef.current.has(uid));
+    if (missing.length === 0) return;
+    let cancelled = false;
+    missing.slice(0, 15).forEach((uid) => {
+      fetchedHostUidsRef.current.add(uid);
+      void getDoc(doc(db, 'public_profiles', uid))
+        .then((snap) => {
+          if (!cancelled && snap.exists()) {
+            const p = snap.data() as PublicProfile;
+            setExtraHostProfiles((prev) => ({ ...prev, [uid]: p }));
+          }
+        })
+        .catch(() => undefined);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleLiveRooms, userById]);
+
   const getHostMeta = (room: LiveRoom) => {
-    const matched = allUsers.find((u) => u.uid === room.hostId);
+    const matched = userById.get(room.hostId);
     const level = matched?.level ?? room.hostLevel ?? 1;
     const vipLevel = getEffectiveVipLevel(matched || { level, vipLevel: 0 });
     const superVipLevel = getEffectiveSuperVipLevel(matched || { level, superVipLevel: 0 });

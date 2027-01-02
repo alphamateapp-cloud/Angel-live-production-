@@ -245,9 +245,16 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     }
   }, [isSuperAdmin, adminPermissions, tab]);
 
+  const adminPermKey = useMemo(
+    () => (isSuperAdmin ? '__super__' : [...adminPermissions].sort().join(',')),
+    [isSuperAdmin, adminPermissions]
+  );
+
   // Attach live listeners ONLY when open && hasAdminAccess (and strictly scoped to permitted collections)
   useEffect(() => {
     if (!open || !hasAdminAccess) return;
+    const permSet = new Set(adminPermKey === '__super__' ? [] : adminPermKey.split(',').filter(Boolean));
+    const canPerm = (perm: string) => isSuperAdmin || permSet.has(perm);
 
     const ignoreErr = () => {};
     const unsubs: Array<() => void> = [
@@ -301,15 +308,14 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     ];
 
     if (
-      isSuperAdmin ||
-      hasAdminPerm('users.view') ||
-      hasAdminPerm('users.wallet') ||
-      hasAdminPerm('users.edit') ||
-      hasAdminPerm('users.ban') ||
-      hasAdminPerm('levels.reset') ||
-      hasAdminPerm('withdrawals.process') ||
-      hasAdminPerm('moderators.view') ||
-      hasAdminPerm('moderators.assign')
+      canPerm('users.view') ||
+      canPerm('users.wallet') ||
+      canPerm('users.edit') ||
+      canPerm('users.ban') ||
+      canPerm('levels.reset') ||
+      canPerm('withdrawals.process') ||
+      canPerm('moderators.view') ||
+      canPerm('moderators.assign')
     ) {
       unsubs.push(
         onSnapshot(
@@ -320,7 +326,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       );
     }
 
-    if (isSuperAdmin || hasAdminPerm('moderation.reports')) {
+    if (canPerm('moderation.reports')) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'moderation_reports'), limit(100)),
@@ -334,7 +340,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       );
     }
 
-    if (isSuperAdmin || hasAdminPerm('withdrawals.view') || hasAdminPerm('withdrawals.process')) {
+    if (canPerm('withdrawals.view') || canPerm('withdrawals.process')) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'withdrawal_requests'), limit(150)),
@@ -348,7 +354,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       );
     }
 
-    if (isSuperAdmin || hasAdminPerm('kyc.view') || hasAdminPerm('kyc.review')) {
+    if (canPerm('kyc.view') || canPerm('kyc.review')) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'kyc_requests'), limit(150)),
@@ -362,7 +368,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       );
     }
 
-    if (isSuperAdmin || hasAdminPerm('devices.view') || hasAdminPerm('devices.manage')) {
+    if (canPerm('devices.view') || canPerm('devices.manage')) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'banned_devices'), limit(100)),
@@ -375,7 +381,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [open, hasAdminAccess, isSuperAdmin, hasAdminPerm]);
+  }, [open, hasAdminAccess, isSuperAdmin, adminPermKey]);
 
   const privateMap = useMemo(() => {
     const map = new Map<string, PrivateUser>();

@@ -205,4 +205,37 @@ public class AngelNativeDevicePlugin extends Plugin {
             call.resolve(ret);
         }
     }
+
+    @PluginMethod
+    public void setAutoPipEnabled(PluginCall call) {
+        final boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        final int aspectW = call.getInt("aspectRatioW", 9);
+        final int aspectH = call.getInt("aspectRatioH", 16);
+        Activity activity = getActivity();
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).setAutoPipEnabled(enabled, aspectW, aspectH);
+        }
+        JSObject ret = new JSObject();
+        ret.put("enabled", enabled);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void enterPictureInPicture(PluginCall call) {
+        final int aspectW = call.getInt("aspectRatioW", 9);
+        final int aspectH = call.getInt("aspectRatioH", 16);
+        Activity activity = getActivity();
+        if (!(activity instanceof MainActivity) || activity.isFinishing()) {
+            JSObject ret = new JSObject();
+            ret.put("entered", false);
+            call.resolve(ret);
+            return;
+        }
+        activity.runOnUiThread(() -> {
+            boolean entered = ((MainActivity) activity).enterAngelPip(aspectW, aspectH);
+            JSObject ret = new JSObject();
+            ret.put("entered", entered);
+            call.resolve(ret);
+        });
+    }
 }

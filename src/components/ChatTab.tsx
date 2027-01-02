@@ -199,13 +199,15 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onVisitProfile, initialChatId 
   );
 
   // Subscribe to real-time messages for the active Firestore chat thread
+  const isActiveChatParticipant = Boolean(
+    activeChat &&
+      firebaseUser?.uid &&
+      Array.isArray(activeChat.participantIds) &&
+      activeChat.participantIds.includes(firebaseUser.uid)
+  );
+
   useEffect(() => {
-    if (
-      !activeChat ||
-      !firebaseUser ||
-      !Array.isArray(activeChat.participantIds) ||
-      !activeChat.participantIds.includes(firebaseUser.uid)
-    ) {
+    if (!activeChat?.id || !firebaseUser?.uid || !isActiveChatParticipant) {
       setLiveMessages([]);
       return;
     }
@@ -241,7 +243,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onVisitProfile, initialChatId 
       }
     );
     return () => unsub();
-  }, [activeChat?.id, activeChat?.participantIds, firebaseUser?.uid]);
+  }, [activeChat?.id, isActiveChatParticipant, firebaseUser?.uid]);
 
   const currentMessages = liveMessages;
 

@@ -113,18 +113,20 @@ import {
   upsertSavedAccountSlot,
   type SavedAccountSlot,
 } from '../utils/multiAccount';
-import type {
-  AdminStoreItemOverride,
-  Agency,
-  AppNotification,
-  AppNotificationType,
-  AppSettings,
-  BannedDevice,
-  ChatThread,
-  CoinSellerAgency,
-  CoinSellerTransaction,
-  CpRequest,
-  GiftEarning,
+import {
+  CP_COST_BESTIE,
+  CP_COST_COUPLE,
+  type AdminStoreItemOverride,
+  type Agency,
+  type AppNotification,
+  type AppNotificationType,
+  type AppSettings,
+  type BannedDevice,
+  type ChatThread,
+  type CoinSellerAgency,
+  type CoinSellerTransaction,
+  type CpRequest,
+  type GiftEarning,
   KycDocumentType,
   KycRequest,
   LiveRoom,
@@ -448,6 +450,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [dbChats, setDbChats] = useState<ChatThread[]>([]);
   const [dbIncomingCp, setDbIncomingCp] = useState<CpRequest[]>([]);
   const [dbOutgoingCp, setDbOutgoingCp] = useState<CpRequest[]>([]);
+  const refundingCpIdsRef = useRef<Set<string>>(new Set());
   const [savedAccounts, setSavedAccounts] = useState<SavedAccountSlot[]>(() =>
     loadSavedAccountSlots()
   );
@@ -1151,9 +1154,9 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [authReady, firebaseUser, profileLoaded]);
 
   useEffect(() => {
-    const handleReconnect = () => {
+    const handleOnline = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      void reconnectFirestore().then(() => {
+      void reconnectFirestore(true).then(() => {
         if (connectionError && auth.currentUser) {
           setConnectionError(null);
           void ensureUserDocuments(auth.currentUser).catch(() => undefined);
@@ -1161,14 +1164,19 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
     };
     const handleVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        handleReconnect();
+      if (
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'visible' &&
+        connectionError &&
+        navigator.onLine !== false
+      ) {
+        handleOnline();
       }
     };
-    window.addEventListener('online', handleReconnect);
+    window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
-      window.removeEventListener('online', handleReconnect);
+      window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [connectionError]);
@@ -3060,63 +3068,182 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   };
 
+  // Automatic refund when a recipient declines an outgoing CP request with escrowed coins
+  useEffect(() => {
+    if (!firebaseUser || !currentUser.uid) return;
+    const myUid = sanitizeId(currentUser.uid);
+    const pendingRefunds = dbOutgoingCp.filter(
+      (req) =>
+        req.fromUid === myUid &&
+        req.status === 'rejected' &&
+        typeof req.costCoins === 'number' &&
+        req.costCoins > 0 &&
+        req.refunded !== true &&
+        !refundingCpIdsRef.current.has(req.id)
+    );
+    if (pendingRefunds.length === 0) return;
+
+    pendingRefunds.forEach((req) => {
+      refundingCpIdsRef.current.add(req.id);
+      void (async () => {
+        try {
+          const refundedAmount = await runTransaction(db, async (tx) => {
+            const reqRef = doc(db, 'cp_requests', sanitizeId(req.id));
+            const userRef = doc(db, 'users', myUid);
+            const [reqSnap, userSnap] = await Promise.all([tx.get(reqRef), tx.get(userRef)]);
+            if (!reqSnap.exists() || !userSnap.exists()) return 0;
+            const reqData = reqSnap.data() as CpRequest;
+            if (
+              reqData.fromUid !== myUid ||
+              reqData.status !== 'rejected' ||
+              reqData.refunded === true ||
+              !reqData.costCoins ||
+              reqData.costCoins <= 0
+            ) {
+              return 0;
+            }
+            const currentCoins = Number((userSnap.data() as { coins?: number }).coins || 0);
+            tx.update(reqRef, {
+              refunded: true,
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(userRef, {
+              coins: currentCoins + reqData.costCoins,
+              updatedAt: serverTimestamp(),
+            });
+            return reqData.costCoins;
+          });
+          if (refundedAmount > 0) {
+            showToast(
+              `${req.toName} declined your CP request — ${refundedAmount.toLocaleString()} Coins refunded to your wallet.`,
+              'gold'
+            );
+          }
+        } catch {
+          refundingCpIdsRef.current.delete(req.id);
+        }
+      })();
+    });
+  }, [firebaseUser, currentUser.uid, dbOutgoingCp, showToast]);
+
   const sendCpRequest = async (
     target: PublicProfile,
     bondType: 'couple' | 'bestie' = 'couple'
   ): Promise<boolean> => {
     if (!firebaseUser || !target.uid || target.uid === currentUser.uid) return false;
+    const myUid = sanitizeId(currentUser.uid);
+    const targetUid = sanitizeId(target.uid);
+    const costCoins = bondType === 'bestie' ? CP_COST_BESTIE : CP_COST_COUPLE;
+
     if (currentUser.cpPartnerId) {
       showToast('Break your current CP bond first before requesting a new partner.', 'error');
       return false;
     }
     if (target.cpPartnerId) {
-      showToast(`${target.displayName} already has an active CP partner.`, 'error');
+      showToast(`${target.displayName} is already in an active CP bond (Unavailable).`, 'error');
       return false;
     }
     const duplicate = cpRequests.find(
       (r) =>
         r.status === 'pending' &&
-        ((r.fromUid === currentUser.uid && r.toUid === target.uid) ||
-          (r.fromUid === target.uid && r.toUid === currentUser.uid))
+        ((r.fromUid === myUid && r.toUid === targetUid) ||
+          (r.fromUid === targetUid && r.toUid === myUid))
     );
     if (duplicate) {
       showToast('A CP request between you two is already pending.', 'info');
       return false;
     }
+    if (privateUser.coins < costCoins) {
+      showToast(
+        `${bondType === 'bestie' ? 'Friends' : 'Couple'} CP requires ${costCoins.toLocaleString()} Coins. Please top up your wallet first.`,
+        'error'
+      );
+      return false;
+    }
 
     const reqId = sanitizeId(`cpr_${Date.now()}_${Math.floor(Math.random() * 999)}`);
     try {
-      await setDoc(doc(db, 'cp_requests', reqId), {
-        id: reqId,
-        fromUid: currentUser.uid,
-        fromName: clampString(currentUser.displayName, 60) || 'Angel User',
-        fromAvatar: toCompactAvatarUrl(currentUser.avatarUrl),
-        toUid: sanitizeId(target.uid),
-        toName: clampString(target.displayName, 60) || 'Angel User',
-        toAvatar: toCompactAvatarUrl(target.avatarUrl),
-        bondType,
-        status: 'pending',
-        messagesCount: 0,
-        cpLevel: 1,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      // Fresh server availability check so neither user can double-bond
+      const [myFreshSnap, targetFreshSnap] = await Promise.all([
+        getDoc(doc(db, 'public_profiles', myUid)),
+        getDoc(doc(db, 'public_profiles', targetUid)),
+      ]);
+      const myFresh = myFreshSnap.exists() ? (myFreshSnap.data() as PublicProfile) : currentUser;
+      const targetFresh = targetFreshSnap.exists()
+        ? (targetFreshSnap.data() as PublicProfile)
+        : target;
+
+      if (myFresh.cpPartnerId) {
+        showToast('You already have an active CP partner.', 'error');
+        return false;
+      }
+      if (targetFresh.cpPartnerId) {
+        showToast(`${targetFresh.displayName || target.displayName} is already in a CP bond (Unavailable).`, 'error');
+        return false;
+      }
+
+      const myFullAvatar = clampString(myFresh.avatarUrl || currentUser.avatarUrl || '', 32000);
+      const targetFullAvatar = clampString(targetFresh.avatarUrl || target.avatarUrl || '', 32000);
+
+      // Atomically reserve coins from sender (paid to Angel Live app account on accept; refunded if declined/cancelled)
+      await runTransaction(db, async (tx) => {
+        const userRef = doc(db, 'users', myUid);
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('WALLET_MISSING');
+        }
+        const serverCoins = Number((userSnap.data() as { coins?: number }).coins || 0);
+        if (serverCoins < costCoins) {
+          throw new Error('INSUFFICIENT_COINS');
+        }
+        tx.update(userRef, {
+          coins: serverCoins - costCoins,
+          updatedAt: serverTimestamp(),
+        });
+        tx.set(doc(db, 'cp_requests', reqId), {
+          id: reqId,
+          fromUid: myUid,
+          fromName: clampString(myFresh.displayName || currentUser.displayName, 60) || 'Angel User',
+          fromAvatar: myFullAvatar,
+          toUid: targetUid,
+          toName: clampString(targetFresh.displayName || target.displayName, 60) || 'Angel User',
+          toAvatar: targetFullAvatar,
+          bondType,
+          status: 'pending',
+          messagesCount: 0,
+          cpLevel: 1,
+          costCoins,
+          refunded: false,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
       });
+
       showToast(
-        `${bondType === 'bestie' ? 'Friends' : 'Couple'} CP request sent to ${target.displayName}!`,
+        `${bondType === 'bestie' ? 'Friends' : 'Couple'} CP request sent to ${targetFresh.displayName || target.displayName}! (${costCoins.toLocaleString()} Coins reserved — auto-refunded if declined)`,
         'gold'
       );
       void createAppNotification({
-        recipientUid: target.uid,
+        recipientUid: targetUid,
         type: 'cp',
         title: bondType === 'bestie' ? 'Friends CP Request' : 'Couple CP Request',
         body: `${currentUser.displayName} sent you a ${
           bondType === 'bestie' ? 'Friends' : 'Couple'
-        } CP Partner request!`,
-        targetId: currentUser.uid,
+        } CP Partner request (${costCoins.toLocaleString()} Coins)!`,
+        targetId: myUid,
         targetRoute: 'profile',
       });
       return true;
     } catch (error) {
+      if (error instanceof Error && error.message === 'INSUFFICIENT_COINS') {
+        showToast(
+          `Insufficient Coins! You need ${costCoins.toLocaleString()} Coins for a ${
+            bondType === 'bestie' ? 'Friends' : 'Couple'
+          } CP request.`,
+          'error'
+        );
+        return false;
+      }
       handleFirestoreError(error, OperationType.CREATE, `cp_requests/${reqId}`);
       return false;
     }
@@ -3132,15 +3259,42 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     const myUid = sanitizeId(currentUser.uid);
     const partnerUid = sanitizeId(request.fromUid);
-    const partnerProfile = allUsers.find((u) => u.uid === partnerUid);
-    const partnerName = clampString(partnerProfile?.displayName || request.fromName, 60) || 'Angel User';
-    const partnerAvatar = toCompactAvatarUrl(partnerProfile?.avatarUrl || request.fromAvatar);
-    const myName = clampString(currentUser.displayName, 60) || 'Angel User';
-    const myAvatar = toCompactAvatarUrl(currentUser.avatarUrl);
 
     try {
+      // Fetch both profiles fresh from Firestore so full uploaded DPs attach immediately on BOTH sides
+      const [myFreshSnap, partnerFreshSnap] = await Promise.all([
+        getDoc(doc(db, 'public_profiles', myUid)),
+        getDoc(doc(db, 'public_profiles', partnerUid)),
+      ]);
+      const myFresh = myFreshSnap.exists() ? (myFreshSnap.data() as PublicProfile) : currentUser;
+      const partnerFresh = partnerFreshSnap.exists()
+        ? (partnerFreshSnap.data() as PublicProfile)
+        : allUsers.find((u) => u.uid === partnerUid);
+
+      if (myFresh.cpPartnerId) {
+        showToast('You already have an active CP partner.', 'error');
+        return false;
+      }
+      if (partnerFresh?.cpPartnerId) {
+        await updateDoc(doc(db, 'cp_requests', sanitizeId(request.id)), {
+          status: 'rejected',
+          updatedAt: serverTimestamp(),
+        }).catch(() => undefined);
+        showToast(`${request.fromName} is already in an active CP bond with someone else.`, 'error');
+        return false;
+      }
+
+      const partnerName =
+        clampString(partnerFresh?.displayName || request.fromName, 60) || 'Angel User';
+      const partnerAvatar = clampString(
+        partnerFresh?.avatarUrl || request.fromAvatar || '',
+        32000
+      );
+      const myName = clampString(myFresh.displayName || currentUser.displayName, 60) || 'Angel User';
+      const myAvatar = clampString(myFresh.avatarUrl || currentUser.avatarUrl || '', 32000);
+
       const batch = writeBatch(db);
-      batch.update(doc(db, 'cp_requests', request.id), {
+      batch.update(doc(db, 'cp_requests', sanitizeId(request.id)), {
         status: 'accepted',
         updatedAt: serverTimestamp(),
       });
@@ -3164,11 +3318,31 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         cpMessagesCount: 0,
         updatedAt: serverTimestamp(),
       });
+
+      // Auto-decline any other pending incoming CP requests so acceptor becomes cleanly unavailable
+      dbIncomingCp
+        .filter((r) => r.status === 'pending' && r.id !== request.id)
+        .forEach((other) => {
+          batch.update(doc(db, 'cp_requests', sanitizeId(other.id)), {
+            status: 'rejected',
+            updatedAt: serverTimestamp(),
+          });
+        });
+
       await batch.commit();
+
+      // Auto-cancel & refund any pending outgoing CP requests the acceptor had previously sent to others
+      const myPendingOutgoing = dbOutgoingCp.filter(
+        (r) => r.status === 'pending' && r.id !== request.id
+      );
+      for (const outReq of myPendingOutgoing) {
+        void cancelCpRequest(outReq);
+      }
+
       showToast(
         request.bondType === 'bestie'
-          ? `Friends CP Bond formed with ${partnerName}!`
-          : `Couple CP Bond formed with ${partnerName}!`,
+          ? `Friends CP Bond formed with ${partnerName}! Both DPs are now linked.`
+          : `Couple CP Bond formed with ${partnerName}! Both DPs are now linked.`,
         'gold'
       );
       void createAppNotification({
@@ -3177,7 +3351,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         title: 'CP Bond Accepted!',
         body: `${myName} accepted your ${
           request.bondType === 'bestie' ? 'Friends' : 'Couple'
-        } CP Bond!`,
+        } CP Bond! Both profiles are now linked.`,
         targetId: myUid,
         targetRoute: 'profile',
       });
@@ -3191,11 +3365,23 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const rejectCpRequest = async (request: CpRequest) => {
     if (!firebaseUser || request.toUid !== currentUser.uid) return;
     try {
-      await updateDoc(doc(db, 'cp_requests', request.id), {
+      await updateDoc(doc(db, 'cp_requests', sanitizeId(request.id)), {
         status: 'rejected',
         updatedAt: serverTimestamp(),
       });
       showToast(`Declined CP request from ${request.fromName}`, 'info');
+      void createAppNotification({
+        recipientUid: request.fromUid,
+        type: 'cp',
+        title: 'CP Request Declined',
+        body: `${currentUser.displayName} declined your CP request.${
+          request.costCoins && request.costCoins > 0
+            ? ` Your ${request.costCoins.toLocaleString()} Coins will be refunded automatically.`
+            : ''
+        }`,
+        targetId: currentUser.uid,
+        targetRoute: 'profile',
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `cp_requests/${request.id}`);
     }
@@ -3203,14 +3389,45 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const cancelCpRequest = async (request: CpRequest) => {
     if (!firebaseUser || request.fromUid !== currentUser.uid) return;
+    const myUid = sanitizeId(currentUser.uid);
+    const cleanReqId = sanitizeId(request.id);
     try {
-      await updateDoc(doc(db, 'cp_requests', request.id), {
-        status: 'cancelled',
-        updatedAt: serverTimestamp(),
+      const refundedAmount = await runTransaction(db, async (tx) => {
+        const reqRef = doc(db, 'cp_requests', cleanReqId);
+        const userRef = doc(db, 'users', myUid);
+        const [reqSnap, userSnap] = await Promise.all([tx.get(reqRef), tx.get(userRef)]);
+        if (!reqSnap.exists()) return 0;
+        const reqData = reqSnap.data() as CpRequest;
+        if (reqData.status !== 'pending') return 0;
+
+        const refund =
+          typeof reqData.costCoins === 'number' && reqData.costCoins > 0 && reqData.refunded !== true
+            ? reqData.costCoins
+            : 0;
+
+        tx.update(reqRef, {
+          status: 'cancelled',
+          refunded: true,
+          updatedAt: serverTimestamp(),
+        });
+
+        if (refund > 0 && userSnap.exists()) {
+          const currentCoins = Number((userSnap.data() as { coins?: number }).coins || 0);
+          tx.update(userRef, {
+            coins: currentCoins + refund,
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return refund;
       });
-      showToast('CP request cancelled', 'info');
+      showToast(
+        refundedAmount > 0
+          ? `CP request cancelled — ${refundedAmount.toLocaleString()} Coins refunded.`
+          : 'CP request cancelled',
+        refundedAmount > 0 ? 'gold' : 'info'
+      );
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `cp_requests/${request.id}`);
+      handleFirestoreError(error, OperationType.UPDATE, `cp_requests/${cleanReqId}`);
     }
   };
 
@@ -3427,8 +3644,13 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return parseTs(room.updatedAt) || parseTs(room.createdAt) || 0;
   };
 
-  // Fallback zombie threshold (10 minutes with zero heartbeat from ANY occupant) — never kills active Party rooms!
+  // Fallback zombie threshold:
+  // - Party rooms: 10 minutes with zero heartbeat from ANY occupant (keeps multi-user parties alive)
+  // - Solo / PK Live broadcasts: 75 seconds without Host heartbeat (Host pings every 15s while live!)
   const STUCK_PARTY_THRESHOLD_MS = 10 * 60 * 1000;
+  const STUCK_LIVE_THRESHOLD_MS = 75 * 1000;
+  const STUCK_LIVE_CLEANUP_MS = 95 * 1000;
+
   const isPartyRoomStuck = useCallback((room: LiveRoom, nowMs: number): boolean => {
     if (room.type !== 'party' || room.status !== 'live') return false;
     if (activeOpenRoomIdRef.current === room.id) return false;
@@ -3438,47 +3660,56 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return nowMs - lastMs > STUCK_PARTY_THRESHOLD_MS;
   }, [wsClosedPartyIds]);
 
-  const hasLivePartyRooms = useMemo(
-    () => dbRooms.some((r) => r.type === 'party' && r.status === 'live'),
+  const isLiveBroadcastStuck = useCallback((room: LiveRoom, nowMs: number): boolean => {
+    if (room.type === 'party' || room.status !== 'live') return false;
+    if (activeOpenRoomIdRef.current === room.id) return false;
+    if (wsClosedPartyIds.has(room.id)) return true;
+    const lastMs = getRoomLastActivityMs(room);
+    if (lastMs <= 0) return false; // Pending optimistic serverTimestamp write
+    return nowMs - lastMs > STUCK_LIVE_THRESHOLD_MS;
+  }, [wsClosedPartyIds]);
+
+  const hasAnyLiveRooms = useMemo(
+    () => dbRooms.some((r) => r.status === 'live'),
     [dbRooms]
   );
 
-  // Periodically advance local clock (zero DB reads) for zombie safety sweep
+  // Periodically advance local clock (zero DB reads) for live & party zombie safety sweep
   useEffect(() => {
-    if (!hasLivePartyRooms) return;
+    if (!hasAnyLiveRooms) return;
     const interval = window.setInterval(() => {
       setStaleRoomClockMs(Date.now());
-    }, 30_000);
+    }, 15_000);
     return () => window.clearInterval(interval);
-  }, [hasLivePartyRooms]);
+  }, [hasAnyLiveRooms]);
 
-  // Filter out server-confirmed empty closed Party rooms and 10m+ zombie cards (NEVER filter active open room)
+  // Filter out server-confirmed empty closed Party rooms, 10m+ zombie Party cards, and 75s+ dead Solo/PK Live cards
   const activeLiveRooms = useMemo(
     () =>
       dbRooms.filter((r) => {
         if (activeOpenRoomId && r.id === activeOpenRoomId) return true;
-        return !isPartyRoomStuck(r, staleRoomClockMs);
+        return !isPartyRoomStuck(r, staleRoomClockMs) && !isLiveBroadcastStuck(r, staleRoomClockMs);
       }),
-    [dbRooms, staleRoomClockMs, activeOpenRoomId, isPartyRoomStuck]
+    [dbRooms, staleRoomClockMs, activeOpenRoomId, isPartyRoomStuck, isLiveBroadcastStuck]
   );
 
-  // Persist status='ended' in Firestore when Host or Super Admin observes a confirmed empty or 10m+ zombie Party room
+  // Persist status='ended' in Firestore when dead/abandoned Party or Solo/PK Live cards are detected
   useEffect(() => {
     if (!firebaseUser || !currentUser.uid) return;
     const nowMs = Date.now();
-    const stuckRooms = dbRooms.filter(
+
+    // 1) Stuck Party rooms (Host or Super Admin)
+    const stuckPartyRooms = dbRooms.filter(
       (r) =>
         isPartyRoomStuck(r, nowMs) &&
         activeOpenRoomIdRef.current !== r.id &&
         (isSuperAdmin || r.hostId === currentUser.uid) &&
         !autoEndedStuckRoomsRef.current.has(r.id)
     );
-    if (stuckRooms.length === 0) return;
 
-    stuckRooms.forEach((r) => {
+    stuckPartyRooms.forEach((r) => {
       autoEndedStuckRoomsRef.current.add(r.id);
       void (async () => {
-        // Double-check Firestore viewers subcollection before permanently closing
         if (!wsClosedPartyIds.has(r.id)) {
           try {
             const vSnap = await getDocs(
@@ -3496,9 +3727,28 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         await endLiveRoom(r.id, true);
       })();
     });
+
+    // 2) Stuck Solo/PK Live rooms (>95s since last host heartbeat; server rule verifies >90s staleness!)
+    const stuckLiveBroadcasts = dbRooms.filter((r) => {
+      if (r.type === 'party' || r.status !== 'live') return false;
+      if (activeOpenRoomIdRef.current === r.id) return false;
+      if (autoEndedStuckRoomsRef.current.has(r.id)) return false;
+      const lastMs = getRoomLastActivityMs(r);
+      if (lastMs <= 0) return false;
+      const ageMs = nowMs - lastMs;
+      if (r.hostId === currentUser.uid || isSuperAdmin) {
+        return ageMs > STUCK_LIVE_THRESHOLD_MS;
+      }
+      return ageMs > STUCK_LIVE_CLEANUP_MS;
+    });
+
+    stuckLiveBroadcasts.forEach((r) => {
+      autoEndedStuckRoomsRef.current.add(r.id);
+      void endLiveRoom(r.id, true);
+    });
   }, [firebaseUser, currentUser.uid, isSuperAdmin, dbRooms, staleRoomClockMs, wsClosedPartyIds, isPartyRoomStuck, endLiveRoom]);
 
-  // One-time full sweep when Super Admin opens the app to clear any genuinely abandoned 10m+ Party cards
+  // One-time full sweep when Super Admin opens the app to clear any genuinely abandoned Party/Live cards
   useEffect(() => {
     if (!firebaseUser || !isSuperAdmin || adminStuckSweepDoneRef.current) return;
     adminStuckSweepDoneRef.current = true;
@@ -3510,7 +3760,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         const nowMs = Date.now();
         const stuck = snap.docs
           .map((d) => d.data() as LiveRoom)
-          .filter((r) => isPartyRoomStuck(r, nowMs));
+          .filter((r) => isPartyRoomStuck(r, nowMs) || isLiveBroadcastStuck(r, nowMs));
         if (stuck.length === 0) return;
         const batch = writeBatch(db);
         stuck.forEach((r) => {
@@ -3525,7 +3775,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         // Non-fatal
       }
     })();
-  }, [firebaseUser, isSuperAdmin, isPartyRoomStuck]);
+  }, [firebaseUser, isSuperAdmin, isPartyRoomStuck, isLiveBroadcastStuck]);
 
   const clearStuckPartyRooms = async (forceAll = false): Promise<number> => {
     if (!firebaseUser || !currentUser.uid) return 0;
@@ -3537,14 +3787,14 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const targets = snap.docs
         .map((d) => d.data() as LiveRoom)
         .filter((r) => {
-          if (r.type !== 'party' || r.status !== 'live') return false;
+          if (r.status !== 'live') return false;
           if (!isSuperAdmin && r.hostId !== currentUser.uid) return false;
           if (forceAll && isSuperAdmin) return true;
-          return isPartyRoomStuck(r, nowMs);
+          return isPartyRoomStuck(r, nowMs) || isLiveBroadcastStuck(r, nowMs);
         });
 
       if (targets.length === 0) {
-        showToast('No stuck Party room cards found', 'info');
+        showToast('No stuck Live or Party room cards found', 'info');
         return 0;
       }
 
@@ -3559,7 +3809,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       });
       await batch.commit();
       showToast(
-        `Cleared ${targets.length} stuck Party ${targets.length === 1 ? 'card' : 'cards'}`,
+        `Cleared ${targets.length} stuck room ${targets.length === 1 ? 'card' : 'cards'}`,
         'gold'
       );
       return targets.length;

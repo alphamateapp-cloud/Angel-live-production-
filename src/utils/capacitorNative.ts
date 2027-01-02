@@ -1,7 +1,46 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { StatusBar, Style } from '@capacitor/status-bar';
+
+interface AngelNativeDevicePluginInterface {
+  enterPictureInPicture(options?: {
+    aspectRatioW?: number;
+    aspectRatioH?: number;
+  }): Promise<{ entered?: boolean }>;
+  setAutoPipEnabled(options: { enabled: boolean }): Promise<{ enabled?: boolean }>;
+}
+
+const AngelNativeDevice = registerPlugin<AngelNativeDevicePluginInterface>('AngelNativeDevice');
+
+export function isAndroidNative(): boolean {
+  return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export async function enterAndroidPictureInPicture(
+  aspectRatioW = 9,
+  aspectRatioH = 16
+): Promise<boolean> {
+  if (!isAndroidNative()) return false;
+  try {
+    const res = await AngelNativeDevice.enterPictureInPicture({
+      aspectRatioW,
+      aspectRatioH,
+    });
+    return Boolean(res?.entered);
+  } catch {
+    return false;
+  }
+}
+
+export async function setAndroidAutoPip(enabled: boolean): Promise<void> {
+  if (!isAndroidNative()) return;
+  try {
+    await AngelNativeDevice.setAutoPipEnabled({ enabled });
+  } catch {
+    // Non-fatal
+  }
+}
 
 let nativeInitialized = false;
 

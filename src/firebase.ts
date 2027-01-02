@@ -24,6 +24,7 @@ import {
   getDocFromServer,
   getFirestore,
   initializeFirestore,
+  memoryLocalCache,
   type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -58,10 +59,8 @@ try {
   dbInstance = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
-      experimentalLongPollingOptions: {
-        timeoutSeconds: 20,
-      },
+      localCache: memoryLocalCache(),
+      experimentalAutoDetectLongPolling: true,
       ignoreUndefinedProperties: true,
     },
     firebaseConfig.firestoreDatabaseId
@@ -73,6 +72,47 @@ try {
 export const db = dbInstance;
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+// Auto-recover cleanly if Firestore JS SDK ever hits a fatal WatchStream internal assertion (ca9 / b815)
+const FIRESTORE_RECOVERY_KEY = 'angel_firestore_assertion_reload_ms';
+let firestoreRecoveryInstalled = false;
+
+export function isFirestoreInternalAssertionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    msg.includes('INTERNAL ASSERTION FAILED') &&
+    (msg.includes('ca9') || msg.includes('b815') || msg.includes('Unexpected state'))
+  );
+}
+
+function triggerGuardedFirestoreRecovery(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const now = Date.now();
+    const last = Number(window.sessionStorage.getItem(FIRESTORE_RECOVERY_KEY) || '0');
+    if (now - last < 15000) return;
+    window.sessionStorage.setItem(FIRESTORE_RECOVERY_KEY, String(now));
+    window.location.reload();
+  } catch {
+    // Ignore restricted storage environments
+  }
+}
+
+if (typeof window !== 'undefined' && !firestoreRecoveryInstalled) {
+  firestoreRecoveryInstalled = true;
+  window.addEventListener('unhandledrejection', (event) => {
+    if (isFirestoreInternalAssertionError(event.reason)) {
+      event.preventDefault();
+      triggerGuardedFirestoreRecovery();
+    }
+  });
+  window.addEventListener('error', (event) => {
+    if (isFirestoreInternalAssertionError(event.error || event.message)) {
+      event.preventDefault();
+      triggerGuardedFirestoreRecovery();
+    }
+  });
+}
 
 async function signInWithGoogleOnAuth(targetAuth: Auth): Promise<User> {
   if (isNativeCapacitorApp()) {
@@ -233,7 +273,12 @@ export function isOfflineError(error: unknown): boolean {
   );
 }
 
-export async function reconnectFirestore(): Promise<void> {
+let lastReconnectAttemptMs = 0;
+
+export async function reconnectFirestore(force = false): Promise<void> {
+  const now = Date.now();
+  if (!force && now - lastReconnectAttemptMs < 15000) return;
+  lastReconnectAttemptMs = now;
   try {
     await enableNetwork(db);
   } catch {

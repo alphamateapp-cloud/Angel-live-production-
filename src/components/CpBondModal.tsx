@@ -1,9 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Clock,
+  Coins,
   Heart,
   Loader2,
+  Lock,
   MessageCircle,
   Search,
   Send,
@@ -11,8 +13,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '../firebase';
 import { useAngelLive } from '../context/AngelLiveContext';
-import type { PublicProfile } from '../types/angel';
+import { CP_COST_BESTIE, CP_COST_COUPLE, type PublicProfile } from '../types/angel';
 import { AngelAvatar } from './AngelAvatar';
 
 interface CpBondModalProps {
@@ -52,6 +56,7 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
 }) => {
   const {
     currentUser,
+    privateUser,
     allUsers,
     incomingCpRequests,
     outgoingCpRequests,
@@ -68,11 +73,35 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmBreak, setConfirmBreak] = useState(false);
+  const [fetchedPartner, setFetchedPartner] = useState<PublicProfile | null>(null);
 
-  const partnerUser = useMemo(
+  const partnerFromList = useMemo(
     () => allUsers.find((u) => u.uid === profile.cpPartnerId) || null,
     [allUsers, profile.cpPartnerId]
   );
+
+  useEffect(() => {
+    const uid = profile.cpPartnerId;
+    if (!uid || partnerFromList) {
+      setFetchedPartner(null);
+      return;
+    }
+    let cancelled = false;
+    void getDoc(doc(db, 'public_profiles', uid))
+      .then((snap) => {
+        if (!cancelled && snap.exists()) {
+          setFetchedPartner(snap.data() as PublicProfile);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [profile.cpPartnerId, partnerFromList]);
+
+  const partnerUser = partnerFromList || fetchedPartner;
+  const selectedCostCoins = selectedBondType === 'bestie' ? CP_COST_BESTIE : CP_COST_COUPLE;
+  const hasEnoughCoins = privateUser.coins >= selectedCostCoins;
 
   const cpMessagesCount = Math.max(0, profile.cpMessagesCount || 0);
   const cpLevel = profile.cpPartnerId
@@ -304,7 +333,10 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                             {sender?.displayName || req.fromName}
                           </p>
                           <p className="text-[11px] text-rose-200">
-                            Requested {req.bondType === 'bestie' ? 'Friends (High-5)' : 'Couple'} CP
+                            Requested {req.bondType === 'bestie' ? 'Friends' : 'Couple'} CP
+                            {typeof req.costCoins === 'number' && req.costCoins > 0
+                              ? ` · ${req.costCoins.toLocaleString()} Coins`
+                              : ''}
                           </p>
                         </div>
                       </div>
@@ -374,7 +406,10 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                             {target?.displayName || req.toName}
                           </p>
                           <p className="text-[11px] text-[#9B8FC0]">
-                            Pending {req.bondType === 'bestie' ? 'Friends' : 'Couple'} approval
+                            Pending {req.bondType === 'bestie' ? 'Friends' : 'Couple'}
+                            {typeof req.costCoins === 'number' && req.costCoins > 0
+                              ? ` · ${req.costCoins.toLocaleString()} Coins reserved`
+                              : ''}
                           </p>
                         </div>
                       </div>
@@ -388,7 +423,7 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                         }}
                         className="min-h-[32px] px-2.5 rounded-xl bg-white/8 hover:bg-white/15 text-[11px] font-semibold text-rose-200 cursor-pointer shrink-0"
                       >
-                        Cancel
+                        Cancel &amp; Refund
                       </button>
                     </div>
                   );
@@ -400,35 +435,55 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
           {/* Send New CP Request (Own profile when no active CP bond) */}
           {isOwnProfile && !profile.cpPartnerId && (
             <div className="space-y-3 pt-1">
-              <p className="text-xs font-bold text-white">Send CP Partner Request</p>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-bold text-white">Send CP Partner Request</p>
+                <span className="text-[11px] font-mono-num font-bold text-[#F5C451] flex items-center gap-1">
+                  <Coins className="w-3.5 h-3.5" />
+                  {privateUser.coins.toLocaleString()} Coins
+                </span>
+              </div>
 
-              {/* Bond Type Selector */}
+              {/* Bond Type Selector with Pricing */}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   onClick={() => setSelectedBondType('couple')}
-                  className={`min-h-[48px] rounded-2xl p-2 border flex items-center justify-center gap-2 text-xs font-bold transition-all cursor-pointer ${
+                  className={`min-h-[60px] rounded-2xl p-2.5 border flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
                     selectedBondType === 'couple'
-                      ? 'bg-rose-500/18 border-rose-400 text-rose-200'
+                      ? 'bg-rose-500/18 border-rose-400 text-rose-100'
                       : 'bg-[#0D0918] border-white/10 text-[#B8AED1] hover:text-white'
                   }`}
                 >
-                  <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
-                  <span>Couple (GF/BF)</span>
+                  <span className="flex items-center gap-1.5 text-xs font-bold">
+                    <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
+                    Couple (GF/BF)
+                  </span>
+                  <span className="text-[11px] font-mono-num font-extrabold text-[#F5C451]">
+                    {CP_COST_COUPLE.toLocaleString()} Coins
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSelectedBondType('bestie')}
-                  className={`min-h-[48px] rounded-2xl p-2 border flex items-center justify-center gap-2 text-xs font-bold transition-all cursor-pointer ${
+                  className={`min-h-[60px] rounded-2xl p-2.5 border flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${
                     selectedBondType === 'bestie'
                       ? 'bg-[#9B5CFF]/22 border-[#C084FC] text-[#E9D5FF]'
                       : 'bg-[#0D0918] border-white/10 text-[#B8AED1] hover:text-white'
                   }`}
                 >
-                  <HighFiveIcon className="w-4 h-4 text-[#F5C451]" />
-                  <span>Friends (High-5)</span>
+                  <span className="flex items-center gap-1.5 text-xs font-bold">
+                    <HighFiveIcon className="w-4 h-4 text-[#F5C451]" />
+                    Friends CP
+                  </span>
+                  <span className="text-[11px] font-mono-num font-extrabold text-[#F5C451]">
+                    {CP_COST_BESTIE.toLocaleString()} Coins
+                  </span>
                 </button>
               </div>
+
+              <p className="text-[11px] text-[#9B8FC0] leading-relaxed">
+                Sender pays <span className="text-[#F5C451] font-bold">{selectedCostCoins.toLocaleString()} Coins</span> when accepted. Auto-refunded in full if declined or cancelled.
+              </p>
 
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-[#8E82AD] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -448,7 +503,9 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                   return (
                     <div
                       key={u.uid}
-                      className="px-3.5 py-2.5 flex items-center justify-between gap-2.5"
+                      className={`px-3.5 py-2.5 flex items-center justify-between gap-2.5 ${
+                        hasPartner ? 'opacity-65' : ''
+                      }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <AngelAvatar src={u.avatarUrl} name={u.displayName} size="sm" />
@@ -458,12 +515,14 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                           </p>
                           <p className="text-[11px] text-[#9B8FC0] truncate">
                             @{u.username} · Lv.{u.level}
+                            {hasPartner ? ' · Already in CP' : ''}
                           </p>
                         </div>
                       </div>
                       {hasPartner ? (
-                        <span className="text-[10px] font-semibold text-[#8E82AD] px-2 py-1 rounded-lg bg-white/5 shrink-0">
-                          Has CP
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-200/85 px-2.5 py-1 rounded-lg bg-rose-500/12 border border-rose-400/25 shrink-0">
+                          <Lock className="w-3 h-3" />
+                          Unavailable
                         </span>
                       ) : alreadyPending ? (
                         <span className="text-[10px] font-bold text-[#F5C451] px-2.5 py-1 rounded-lg bg-[#F5C451]/12 border border-[#F5C451]/30 shrink-0">
@@ -472,20 +531,20 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                       ) : (
                         <button
                           type="button"
-                          disabled={Boolean(busyId)}
+                          disabled={Boolean(busyId) || !hasEnoughCoins}
                           onClick={async () => {
                             setBusyId(`send_${u.uid}`);
                             await sendCpRequest(u, selectedBondType);
                             setBusyId(null);
                           }}
-                          className="min-h-[32px] px-3 rounded-xl bg-gradient-to-r from-rose-500 to-[#F5C451] text-[#140B24] text-[11px] font-extrabold flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
+                          className="min-h-[32px] px-3 rounded-xl bg-gradient-to-r from-rose-500 to-[#F5C451] text-[#140B24] text-[11px] font-extrabold flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                         >
                           {busyId === `send_${u.uid}` ? (
                             <Loader2 className="w-3 h-3 animate-spin" />
                           ) : (
                             <>
                               <Send className="w-3 h-3" />
-                              Request
+                              {hasEnoughCoins ? 'Request' : 'Low Coins'}
                             </>
                           )}
                         </button>
@@ -509,45 +568,59 @@ export const CpBondModal: React.FC<CpBondModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedBondType('couple')}
-                  className={`min-h-[44px] rounded-xl p-2 border flex items-center justify-center gap-1.5 text-xs font-bold cursor-pointer ${
+                  className={`min-h-[54px] rounded-xl p-2 border flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
                     selectedBondType === 'couple'
-                      ? 'bg-rose-500/18 border-rose-400 text-rose-200'
+                      ? 'bg-rose-500/18 border-rose-400 text-rose-100'
                       : 'bg-[#0D0918] border-white/10 text-[#B8AED1]'
                   }`}
                 >
-                  <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
-                  Couple
+                  <span className="flex items-center gap-1.5 text-xs font-bold">
+                    <Heart className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+                    Couple (GF/BF)
+                  </span>
+                  <span className="text-[10px] font-mono-num font-extrabold text-[#F5C451]">
+                    {CP_COST_COUPLE.toLocaleString()} Coins
+                  </span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setSelectedBondType('bestie')}
-                  className={`min-h-[44px] rounded-xl p-2 border flex items-center justify-center gap-1.5 text-xs font-bold cursor-pointer ${
+                  className={`min-h-[54px] rounded-xl p-2 border flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
                     selectedBondType === 'bestie'
                       ? 'bg-[#9B5CFF]/22 border-[#C084FC] text-[#E9D5FF]'
                       : 'bg-[#0D0918] border-white/10 text-[#B8AED1]'
                   }`}
                 >
-                  <HighFiveIcon className="w-3.5 h-3.5 text-[#F5C451]" />
-                  Friends
+                  <span className="flex items-center gap-1.5 text-xs font-bold">
+                    <HighFiveIcon className="w-3.5 h-3.5 text-[#F5C451]" />
+                    Friends CP
+                  </span>
+                  <span className="text-[10px] font-mono-num font-extrabold text-[#F5C451]">
+                    {CP_COST_BESTIE.toLocaleString()} Coins
+                  </span>
                 </button>
               </div>
               <button
                 type="button"
-                disabled={Boolean(busyId)}
+                disabled={Boolean(busyId) || !hasEnoughCoins}
                 onClick={async () => {
                   setBusyId('visit_send');
                   await sendCpRequest(profile, selectedBondType);
                   setBusyId(null);
                 }}
-                className="w-full min-h-[44px] rounded-2xl bg-gradient-to-r from-rose-500 via-pink-500 to-[#F5C451] text-[#140B24] text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                className="w-full min-h-[44px] rounded-2xl bg-gradient-to-r from-rose-500 via-pink-500 to-[#F5C451] text-[#140B24] text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {busyId === 'visit_send' ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
+                ) : hasEnoughCoins ? (
                   <>
                     <Send className="w-4 h-4" />
-                    Send {selectedBondType === 'bestie' ? 'Friends' : 'Couple'} CP Request to{' '}
-                    {profile.displayName}
+                    Send {selectedBondType === 'bestie' ? 'Friends' : 'Couple'} CP ({selectedCostCoins.toLocaleString()} Coins)
+                  </>
+                ) : (
+                  <>
+                    <Coins className="w-4 h-4" />
+                    Need {selectedCostCoins.toLocaleString()} Coins (You have {privateUser.coins.toLocaleString()})
                   </>
                 )}
               </button>
