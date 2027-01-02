@@ -143,6 +143,7 @@ service cloud.firestore {
           'isOfficialModerator', 'isAngelOfficial', 'isAngelAdmin',
           'liveBanUntil', 'liveBanReason',
           'warningsCount', 'lastWarningReason', 'lastWarningAt',
+          'voiceChangerEnabled', 'voiceChangerPreset', 'voiceChangerPitchOffset', 'voiceChangerWarmth',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -196,6 +197,10 @@ service cloud.firestore {
         && (!('warningsCount' in data) || (data.warningsCount is number && data.warningsCount >= 0 && data.warningsCount <= 999))
         && (!('lastWarningReason' in data) || isShortString(data.lastWarningReason, 220))
         && (!('lastWarningAt' in data) || isShortString(data.lastWarningAt, 40))
+        && (!('voiceChangerEnabled' in data) || data.voiceChangerEnabled is bool)
+        && (!('voiceChangerPreset' in data) || (data.voiceChangerPreset == 'off' || data.voiceChangerPreset == 'sweet_girl' || data.voiceChangerPreset == 'honey_soft' || data.voiceChangerPreset == 'radio_rj' || data.voiceChangerPreset == 'deep_velvet' || data.voiceChangerPreset == 'natural_persona'))
+        && (!('voiceChangerPitchOffset' in data) || (data.voiceChangerPitchOffset is number && data.voiceChangerPitchOffset >= -4 && data.voiceChangerPitchOffset <= 4))
+        && (!('voiceChangerWarmth' in data) || (data.voiceChangerWarmth is number && data.voiceChangerWarmth >= -50 && data.voiceChangerWarmth <= 50))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -249,7 +254,11 @@ service cloud.firestore {
         && (!changed.hasAny(['liveBanReason']) || isShortString(inc.liveBanReason, 220))
         && (!changed.hasAny(['warningsCount']) || (inc.warningsCount is number && inc.warningsCount >= 0 && inc.warningsCount <= 999))
         && (!changed.hasAny(['lastWarningReason']) || isShortString(inc.lastWarningReason, 220))
-        && (!changed.hasAny(['lastWarningAt']) || isShortString(inc.lastWarningAt, 40));
+        && (!changed.hasAny(['lastWarningAt']) || isShortString(inc.lastWarningAt, 40))
+        && (!changed.hasAny(['voiceChangerEnabled']) || inc.voiceChangerEnabled is bool)
+        && (!changed.hasAny(['voiceChangerPreset']) || (inc.voiceChangerPreset == 'off' || inc.voiceChangerPreset == 'sweet_girl' || inc.voiceChangerPreset == 'honey_soft' || inc.voiceChangerPreset == 'radio_rj' || inc.voiceChangerPreset == 'deep_velvet' || inc.voiceChangerPreset == 'natural_persona'))
+        && (!changed.hasAny(['voiceChangerPitchOffset']) || (inc.voiceChangerPitchOffset is number && inc.voiceChangerPitchOffset >= -4 && inc.voiceChangerPitchOffset <= 4))
+        && (!changed.hasAny(['voiceChangerWarmth']) || (inc.voiceChangerWarmth is number && inc.voiceChangerWarmth >= -50 && inc.voiceChangerWarmth <= 50));
     }
 
     function isValidPublicProfileUpdate(inc, ex) {
@@ -1217,6 +1226,7 @@ service cloud.firestore {
         && (!('isOfficialModerator' in incoming()) || incoming().isOfficialModerator == false)
         && (!('isAngelOfficial' in incoming()) || incoming().isAngelOfficial == false)
         && (!('isAngelAdmin' in incoming()) || incoming().isAngelAdmin == false)
+        && (!('voiceChangerEnabled' in incoming()) || incoming().voiceChangerEnabled == false)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn() && isValidId(userId)
@@ -1231,6 +1241,9 @@ service cloud.firestore {
                 && existing().get('accountStatus', 'active') != 'suspended'
                 && (incoming().accountStatus == 'active' || incoming().accountStatus == 'deactivated' || incoming().accountStatus == 'deleted')
               ))
+            && (!incoming().diff(existing()).affectedKeys().hasAny(['voiceChangerPreset', 'voiceChangerPitchOffset', 'voiceChangerWarmth'])
+              || existing().get('voiceChangerEnabled', false) == true
+              || incoming().get('voiceChangerPreset', 'off') == 'off')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'displayName', 'username', 'avatarUrl', 'coverPhotoUrl', 'bio', 'age', 'country',
               'onboardingCompleted', 'termsAccepted',
@@ -1239,7 +1252,9 @@ service cloud.firestore {
               'cpPartnerId', 'cpPartnerName', 'cpPartnerAvatar', 'cpLevel', 'cpBondType', 'cpBondId', 'cpMessagesCount',
               'followingCount', 'charmPoints', 'followingIds', 'blockedIds',
               'accountStatus', 'deletionScheduledFor',
-              'kycStatus', 'deviceId', 'updatedAt'
+              'kycStatus', 'deviceId',
+              'voiceChangerPreset', 'voiceChangerPitchOffset', 'voiceChangerWarmth',
+              'updatedAt'
             ]))
           ||
           ((!('angelId' in existing()) || incoming().angelId == existing().angelId)
@@ -1276,6 +1291,7 @@ service cloud.firestore {
               'isOfficialModerator', 'isAngelOfficial', 'isAngelAdmin',
               'liveBanUntil', 'liveBanReason',
               'warningsCount', 'lastWarningReason', 'lastWarningAt',
+              'voiceChangerEnabled', 'voiceChangerPreset', 'voiceChangerPitchOffset', 'voiceChangerWarmth',
               'updatedAt'
             ]))
           ||

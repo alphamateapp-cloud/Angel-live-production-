@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  AudioWaveform,
   Award,
   Ban,
   Building2,
@@ -184,6 +185,7 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
   >('all');
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [busyTickUid, setBusyTickUid] = useState<string | null>(null);
+  const [busyVoiceUid, setBusyVoiceUid] = useState<string | null>(null);
   const [syncingLevels, setSyncingLevels] = useState(false);
 
   // Moderation tab state
@@ -1005,6 +1007,42 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
       showToast(err instanceof Error ? err.message : 'Failed to update Blue Tick', 'error');
     } finally {
       setBusyTickUid(null);
+    }
+  };
+
+  const handleToggleUserVoiceChanger = async (u: PublicProfile) => {
+    if (!isSuperAdmin) {
+      showToast('Only Super Admin can grant or revoke Voice Changer access.', 'error');
+      return;
+    }
+    const uid = sanitizeId(u.uid);
+    if (busyVoiceUid === uid) return;
+    const currentlyEnabled = Boolean(u.voiceChangerEnabled);
+    setBusyVoiceUid(uid);
+    try {
+      await updateDoc(doc(db, 'public_profiles', uid), {
+        voiceChangerEnabled: !currentlyEnabled,
+        ...(currentlyEnabled ? { voiceChangerPreset: 'off' } : {}),
+        updatedAt: serverTimestamp(),
+      });
+      await logAdminAction(
+        currentlyEnabled ? 'REVOKE_VOICE_CHANGER' : 'GRANT_VOICE_CHANGER',
+        uid,
+        `${currentlyEnabled ? 'Revoked' : 'Granted'} Voice Changer Studio access for ${u.displayName} (@${u.username})`
+      ).catch(() => undefined);
+      showToast(
+        currentlyEnabled
+          ? `Voice Changer access removed from ${u.displayName}`
+          : `Voice Changer access enabled for ${u.displayName}! They can now select & test voices in Settings.`,
+        'gold'
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to update Voice Changer access',
+        'error'
+      );
+    } finally {
+      setBusyVoiceUid(null);
     }
   };
 
@@ -1927,6 +1965,11 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                                 DEVICE BANNED
                               </span>
                             )}
+                            {u.voiceChangerEnabled && (
+                              <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 border border-fuchsia-400/35 text-fuchsia-200 text-[10px] font-bold flex items-center gap-0.5">
+                                <AudioWaveform className="w-3 h-3" /> Voice Changer
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-[#9B8FC0] font-mono-num truncate">
                             @{u.username} · {u.angelId} · {priv?.email || 'No email'}
@@ -1966,6 +2009,25 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
                             ? 'Remove Tick'
                             : 'Add Blue Tick'}
                         </button>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            disabled={busyVoiceUid === sanitizeId(u.uid)}
+                            onClick={() => void handleToggleUserVoiceChanger(u)}
+                            className={`min-h-[42px] px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition disabled:opacity-50 ${
+                              u.voiceChangerEnabled
+                                ? 'bg-fuchsia-500/22 hover:bg-fuchsia-500/32 border-fuchsia-400/50 text-fuchsia-100'
+                                : 'bg-white/6 hover:bg-fuchsia-500/15 border-white/15 text-[#DDD6F3]'
+                            }`}
+                          >
+                            <AudioWaveform className="w-3.5 h-3.5 text-fuchsia-300" />
+                            {busyVoiceUid === sanitizeId(u.uid)
+                              ? 'Saving...'
+                              : u.voiceChangerEnabled
+                              ? 'Voice Changer: ON'
+                              : 'Voice Changer'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setEditingUid(u.uid)}

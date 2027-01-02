@@ -1,6 +1,11 @@
 import { auth } from '../firebase';
 import { apiUrl } from '../config/api';
 import type { RoomSfuTrack } from '../types/angel';
+import {
+  createLiveVoiceChangerPipeline,
+  type LiveVoiceChangerPipeline,
+  type VoiceChangerSettings,
+} from '../utils/voiceChangerEngine';
 
 export interface SfuPublishedInfo {
   sfuSessionId: string;
@@ -131,12 +136,23 @@ export class CloudflareRoomSfuClient {
   private pc: RTCPeerConnection | null = null;
   private sessionId: string | null = null;
   private localStream: MediaStream | null = null;
+  private voiceChangerPipeline: LiveVoiceChangerPipeline | null = null;
+  private voiceChangerSettings: VoiceChangerSettings = {
+    enabled: false,
+    preset: 'off',
+    pitchOffset: 0,
+    warmth: 0,
+  };
   private localAudioTransceiver: RTCRtpTransceiver | null = null;
   private localVideoTransceiver: RTCRtpTransceiver | null = null;
   private localAudioTrackName = '';
   private localVideoTrackName = '';
   private localMuted = false;
-  private lastPublishOptions: { audio: boolean; video: boolean } | null = null;
+  private lastPublishOptions: {
+    audio: boolean;
+    video: boolean;
+    voiceChanger?: VoiceChangerSettings;
+  } | null = null;
 
   private pulledByKey = new Map<string, RemotePulledMeta>(); // key = `${sessionId}:${trackName}`
   private midToUid = new Map<string, string>();
@@ -383,6 +399,7 @@ export class CloudflareRoomSfuClient {
     audio: boolean;
     video: boolean;
     initialMuted?: boolean;
+    voiceChanger?: VoiceChangerSettings;
   }): Promise<SfuPublishedInfo | null> {
     return this.enqueue(() => this.publishLocalMediaInternal(options));
   }
@@ -391,19 +408,33 @@ export class CloudflareRoomSfuClient {
     audio: boolean;
     video: boolean;
     initialMuted?: boolean;
+    voiceChanger?: VoiceChangerSettings;
   }): Promise<SfuPublishedInfo | null> {
     if (this.destroyed) return null;
+
+    if (options.voiceChanger) {
+      this.voiceChangerSettings = options.voiceChanger;
+    }
 
     const sessionId = await this.ensureSession();
     if (!sessionId || !this.pc) return null;
 
-    this.lastPublishOptions = { audio: options.audio, video: options.video };
+    this.lastPublishOptions = {
+      audio: options.audio,
+      video: options.video,
+      voiceChanger: this.voiceChangerSettings,
+    };
 
-    // Reuse already published tracks if matching
-    if (this.localStream && this.localAudioTrackName) {
+    // Reuse already published tracks if matching (republish if turning Voice Changer DSP on from raw mic)
+    const wantVoicePipeline =
+      Boolean(this.voiceChangerSettings.enabled) &&
+      this.voiceChangerSettings.preset !== 'off';
+    const pipelineMismatch = wantVoicePipeline && !this.voiceChangerPipeline;
+    if (this.localStream && this.localAudioTrackName && !pipelineMismatch) {
       const hasVideo = Boolean(this.localVideoTrackName);
       if (hasVideo === options.video) {
         this.setLocalAudioMuted(Boolean(options.initialMuted));
+        this.voiceChangerPipeline?.updateSettings(this.voiceChangerSettings);
         return {
           sfuSessionId: sessionId,
           audioTrackName: this.localAudioTrackName,
@@ -432,7 +463,7 @@ export class CloudflareRoomSfuClient {
           frameRate: { ideal: 24, max: 30 },
         };
 
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const rawStream = await navigator.mediaDevices.getUserMedia({
       audio: options.audio
         ? {
             echoCancellation: true,
@@ -445,13 +476,38 @@ export class CloudflareRoomSfuClient {
     });
 
     if (this.destroyed || !this.pc) {
-      stream.getTracks().forEach((t) => t.stop());
+      rawStream.getTracks().forEach((t) => t.stop());
       return null;
     }
 
-    this.localStream = stream;
-    const audioTrack = stream.getAudioTracks()[0];
-    const videoTrack = stream.getVideoTracks()[0];
+    let audioTrack = rawStream.getAudioTracks()[0];
+    const videoTrack = rawStream.getVideoTracks()[0];
+
+    if (
+      audioTrack &&
+      this.voiceChangerSettings.enabled &&
+      this.voiceChangerSettings.preset !== 'off'
+    ) {
+      const pipeline = await createLiveVoiceChangerPipeline(
+        new MediaStream([audioTrack]),
+        this.voiceChangerSettings,
+        Boolean(options.initialMuted)
+      ).catch(() => null);
+      if (this.destroyed || !this.pc) {
+        pipeline?.dispose();
+        rawStream.getTracks().forEach((t) => t.stop());
+        return null;
+      }
+      if (pipeline) {
+        this.voiceChangerPipeline = pipeline;
+        audioTrack = pipeline.processedTrack;
+      }
+    }
+
+    const assembledTracks: MediaStreamTrack[] = [];
+    if (audioTrack) assembledTracks.push(audioTrack);
+    if (videoTrack) assembledTracks.push(videoTrack);
+    this.localStream = assembledTracks.length > 0 ? new MediaStream(assembledTracks) : null;
 
     if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
       try {
@@ -625,6 +681,10 @@ export class CloudflareRoomSfuClient {
       midsToClose.push({ mid: this.localVideoTransceiver.mid });
     }
 
+    if (this.voiceChangerPipeline) {
+      this.voiceChangerPipeline.dispose();
+      this.voiceChangerPipeline = null;
+    }
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = null;
@@ -697,8 +757,14 @@ export class CloudflareRoomSfuClient {
     return this.localStream;
   }
 
+  public setVoiceChangerSettings(settings: VoiceChangerSettings): void {
+    this.voiceChangerSettings = settings;
+    this.voiceChangerPipeline?.updateSettings(settings);
+  }
+
   public setLocalAudioMuted(muted: boolean): void {
     this.localMuted = muted;
+    this.voiceChangerPipeline?.setMuted(muted);
     if (!this.localStream) return;
     this.localStream.getAudioTracks().forEach((track) => {
       track.enabled = !muted;
@@ -1162,6 +1228,10 @@ export class CloudflareRoomSfuClient {
       this.meterInterval = null;
     }
 
+    if (this.voiceChangerPipeline) {
+      this.voiceChangerPipeline.dispose();
+      this.voiceChangerPipeline = null;
+    }
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = null;

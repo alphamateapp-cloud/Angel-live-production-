@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeftRight,
+  AudioWaveform,
   Check,
   ChevronRight,
   Copy,
@@ -31,6 +32,8 @@ import { AngelAvatar } from './AngelAvatar';
 import { KycVerificationModal } from './KycVerificationModal';
 import { LegalPolicyModal } from './LegalPolicyModal';
 import { PWAInstallButton } from './PWAInstallControls';
+import { VoiceChangerStudioModal } from './VoiceChangerStudioModal';
+import { getVoicePreset, sanitizeVoicePreset } from '../utils/voiceChangerEngine';
 
 interface AccountSettingsModalProps {
   open: boolean;
@@ -60,6 +63,7 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
   } = useAngelLive();
 
   const [kycOpen, setKycOpen] = useState(false);
+  const [voiceChangerOpen, setVoiceChangerOpen] = useState(false);
 
   // Multi-account add form state
   const [addAccountOpen, setAddAccountOpen] = useState(false);
@@ -249,6 +253,44 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
             </span>
           </div>
         </div>
+
+        {/* Super-Admin-Granted Voice Changer Studio Entry */}
+        {Boolean(currentUser.voiceChangerEnabled) && (() => {
+          const activePresetId = sanitizeVoicePreset(currentUser.voiceChangerPreset);
+          const activePreset = getVoicePreset(activePresetId);
+          const isVoiceActive = activePresetId !== 'off';
+          return (
+            <button
+              type="button"
+              onClick={() => setVoiceChangerOpen(true)}
+              className="w-full rounded-2xl bg-gradient-to-r from-fuchsia-500/18 via-[#1B1234] to-[#F5C451]/14 border border-fuchsia-400/40 hover:border-[#F5C451]/60 p-4 flex items-center justify-between gap-3 text-left transition cursor-pointer shadow-[0_10px_28px_rgba(0,0,0,0.35)]"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-10 h-10 rounded-xl bg-fuchsia-500/20 border border-fuchsia-400/40 flex items-center justify-center text-fuchsia-200 shrink-0">
+                  <AudioWaveform className="w-5 h-5" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold text-white flex items-center gap-1.5">
+                    Voice Changer Studio
+                    <span
+                      className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold uppercase tracking-wider ${
+                        isVoiceActive
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'bg-white/10 text-[#C8BEE3]'
+                      }`}
+                    >
+                      {isVoiceActive ? activePreset.name : 'Off'}
+                    </span>
+                  </p>
+                  <p className="text-[11px] text-[#C8BEE3] truncate">
+                    Select voice, record &amp; test preview for Live &amp; Party rooms
+                  </p>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-[#F5C451] shrink-0" />
+            </button>
+          );
+        })()}
 
         {/* Multi-Account Switcher (Up to 5 Accounts) */}
         <div className="rounded-2xl bg-[#0D0918] border border-white/10 p-4 space-y-3">
@@ -758,6 +800,12 @@ export const AccountSettingsModal: React.FC<AccountSettingsModalProps> = ({
       </div>
 
       <KycVerificationModal open={kycOpen} onClose={() => setKycOpen(false)} />
+      {Boolean(currentUser.voiceChangerEnabled) && (
+        <VoiceChangerStudioModal
+          open={voiceChangerOpen}
+          onClose={() => setVoiceChangerOpen(false)}
+        />
+      )}
       <LegalPolicyModal
         open={activePolicyId !== null}
         initialPolicyId={activePolicyId ?? 'privacy'}

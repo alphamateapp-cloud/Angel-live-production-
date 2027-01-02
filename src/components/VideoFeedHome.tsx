@@ -319,13 +319,13 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
       </div>
 
       {/* Right-Side Vertical Action Panel (Creator DP + 6 Core Actions + Rotating Music Disc) */}
-      <div className="absolute right-3 bottom-5 z-20 flex flex-col items-center gap-2.5">
+      <div className="absolute right-2 sm:right-3 bottom-4 sm:bottom-5 z-20 flex flex-col items-center gap-2 sm:gap-2.5">
         {/* Creator Avatar (DP) directly above Like button */}
         <button
           type="button"
           onClick={onVisitAuthor}
           aria-label={`Visit ${authorProfile.displayName}'s profile`}
-          className="mb-1.5 relative flex flex-col items-center cursor-pointer active:scale-95 transition-transform"
+          className="mb-1 relative flex flex-col items-center cursor-pointer active:scale-95 transition-transform"
         >
           <div className="rounded-full p-[2px] bg-gradient-to-tr from-[#F5C451] via-white/80 to-[#9B5CFF] shadow-[0_6px_18px_rgba(0,0,0,0.65)]">
             <AngelAvatar
@@ -345,14 +345,14 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           aria-label={isLiked ? 'Unlike video' : 'Like video'}
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
+          <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
             <Heart
-              className={`w-6 h-6 transition-colors ${
+              className={`w-5 h-5 sm:w-6 sm:h-6 transition-colors ${
                 isLiked ? 'text-rose-500 fill-rose-500' : 'text-white'
               }`}
             />
           </span>
-          <span className="text-[11px] font-mono-num font-semibold text-white drop-shadow">
+          <span className="text-[10.5px] sm:text-[11px] font-mono-num font-semibold text-white drop-shadow">
             {formatCompactNumber(reel.likesCount)}
           </span>
         </button>
@@ -364,10 +364,10 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           aria-label="Open comments"
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
-            <MessageCircle className="w-6 h-6 text-white" />
+          <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
+            <MessageCircle className="w-5 h-5 sm:w-6 sm:h-6 text-white" />
           </span>
-          <span className="text-[11px] font-mono-num font-semibold text-white drop-shadow">
+          <span className="text-[10.5px] sm:text-[11px] font-mono-num font-semibold text-white drop-shadow">
             {formatCompactNumber(reel.commentsCount)}
           </span>
         </button>
@@ -379,14 +379,14 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           aria-label={isSaved ? 'Remove saved video' : 'Save video'}
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
+          <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
             <Bookmark
-              className={`w-6 h-6 transition-colors ${
+              className={`w-5 h-5 sm:w-6 sm:h-6 transition-colors ${
                 isSaved ? 'text-[#F5C451] fill-[#F5C451]' : 'text-white'
               }`}
             />
           </span>
-          <span className="text-[11px] font-mono-num font-semibold text-white drop-shadow">
+          <span className="text-[10.5px] sm:text-[11px] font-mono-num font-semibold text-white drop-shadow">
             {formatCompactNumber(reel.savesCount)}
           </span>
         </button>
@@ -399,15 +399,15 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
           <span
-            className={`w-11 h-11 rounded-full backdrop-blur-md border flex items-center justify-center group-active:scale-90 transition-transform ${
+            className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full backdrop-blur-md border flex items-center justify-center group-active:scale-90 transition-transform ${
               isSoundSaved
                 ? 'bg-[#9B5CFF]/40 border-[#F5C451]/60 text-[#F5C451]'
                 : 'bg-black/45 border-white/10 text-white'
             }`}
           >
-            <Music2 className="w-5 h-5" />
+            <Music2 className="w-4.5 h-4.5 sm:w-5 sm:h-5" />
           </span>
-          <span className="text-[10px] font-semibold text-white drop-shadow">
+          <span className="text-[9.5px] sm:text-[10px] font-semibold text-white drop-shadow">
             {isSoundSaved ? 'Saved' : 'Sound'}
           </span>
         </button>
@@ -419,10 +419,10 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           aria-label="Share video"
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
-            <Share2 className="w-5 h-5 text-white" />
+          <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
+            <Share2 className="w-4.5 h-4.5 sm:w-5 sm:h-5 text-white" />
           </span>
-          <span className="text-[11px] font-mono-num font-semibold text-white drop-shadow">
+          <span className="text-[10.5px] sm:text-[11px] font-mono-num font-semibold text-white drop-shadow">
             {formatCompactNumber(reel.sharesCount)}
           </span>
         </button>
@@ -434,8 +434,8 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           aria-label="More options"
           className="flex flex-col items-center gap-0.5 cursor-pointer group"
         >
-          <span className="w-11 h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
-            <MoreHorizontal className="w-5 h-5 text-white" />
+          <span className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-black/45 backdrop-blur-md border border-white/10 flex items-center justify-center group-active:scale-90 transition-transform">
+            <MoreHorizontal className="w-4.5 h-4.5 sm:w-5 sm:h-5 text-white" />
           </span>
         </button>
 
@@ -445,7 +445,7 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
           onClick={onOpenSoundDetails}
           title={reel.musicTitle}
           aria-label={`Open sound details for ${reel.musicTitle}`}
-          className="mt-1 w-12 h-12 rounded-full bg-gradient-to-tr from-[#1C1431] via-[#2F2352] to-[#120C21] border-2 border-[#F5C451]/70 p-1.5 flex items-center justify-center shadow-[0_6px_22px_rgba(0,0,0,0.6)] cursor-pointer active:scale-95 transition-transform"
+          className="mt-0.5 w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-gradient-to-tr from-[#1C1431] via-[#2F2352] to-[#120C21] border-2 border-[#F5C451]/70 p-1.5 flex items-center justify-center shadow-[0_6px_22px_rgba(0,0,0,0.6)] cursor-pointer active:scale-95 transition-transform"
         >
           <div
             style={{ animationPlayState: discSpinning ? 'running' : 'paused' }}
@@ -469,7 +469,7 @@ const VideoSlide: React.FC<VideoSlideProps> = ({
       </div>
 
       {/* Bottom-Left Video Information Section (Display Name, @username, Follow, Description, Hashtags, Sound) */}
-      <div className="absolute left-4 right-20 bottom-5 z-20 space-y-2">
+      <div className="absolute left-3 sm:left-4 right-16 sm:right-20 bottom-4 sm:bottom-5 z-20 space-y-2">
         {/* Creator Row: Display Name (top) + Staff/KYC/VIP Badges + Follow button, @username directly underneath */}
         <div className="flex items-start gap-2.5 min-w-0">
           <button

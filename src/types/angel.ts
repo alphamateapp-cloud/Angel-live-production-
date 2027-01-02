@@ -53,6 +53,10 @@ export interface PublicProfile {
   warningsCount?: number;
   lastWarningReason?: string;
   lastWarningAt?: string;
+  voiceChangerEnabled?: boolean;
+  voiceChangerPreset?: 'off' | 'sweet_girl' | 'honey_soft' | 'radio_rj' | 'deep_velvet' | 'natural_persona';
+  voiceChangerPitchOffset?: number;
+  voiceChangerWarmth?: number;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

@@ -94,6 +94,7 @@ export async function checkForServiceWorkerUpdate(): Promise<void> {
  */
 export async function applyWebAppUpdate(): Promise<void> {
   if (typeof window === 'undefined') return;
+  notifyListeners(false);
 
   try {
     if (swUpdateFn) {

@@ -50,6 +50,10 @@
         "warningsCount": { "type": "number", "description": "Official Staff warnings count (0-999)" },
         "lastWarningReason": { "type": "string", "maxLength": 220 },
         "lastWarningAt": { "type": "string", "maxLength": 40 },
+        "voiceChangerEnabled": { "type": "boolean", "description": "Super-Admin-only entitlement granting Voice Changer Studio access in Settings" },
+        "voiceChangerPreset": { "type": "string", "enum": ["off", "sweet_girl", "honey_soft", "radio_rj", "deep_velvet", "natural_persona"], "maxLength": 32 },
+        "voiceChangerPitchOffset": { "type": "number", "description": "User pitch fine-tune in semitones (-4 to +4)" },
+        "voiceChangerWarmth": { "type": "number", "description": "User vocal warmth/brightness fine-tune (-50 to +50)" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },

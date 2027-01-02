@@ -32,6 +32,12 @@ import {
 } from 'firebase/firestore';
 import { apiUrl, resolveServerMediaUrl } from '../config/api';
 import { APP_VERSION, APP_VERSION_CODE, DEFAULT_PLAY_STORE_URL } from '../config/appVersion';
+import {
+  clampPitchOffset,
+  clampWarmth,
+  sanitizeVoicePreset,
+  type VoiceChangerPresetId,
+} from '../utils/voiceChangerEngine';
 import { realtimeSocket } from '../services/realtimeSocket';
 import {
   activeSlotIndex,
@@ -257,6 +263,11 @@ interface AngelLiveContextValue {
     password?: string;
   }) => Promise<void>;
   updateAccountPassword: (newPassword: string) => Promise<void>;
+  saveVoiceChangerSettings: (params: {
+    preset: VoiceChangerPresetId;
+    pitchOffset: number;
+    warmth: number;
+  }) => Promise<boolean>;
   logout: () => Promise<void>;
   addAccountSlot: (params: {
     mode: 'google' | 'email_signin' | 'email_signup';
@@ -2035,6 +2046,48 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       showToast('Account password saved successfully', 'gold');
     } catch (error) {
       throw new Error(formatAuthError(error));
+    }
+  };
+
+  const saveVoiceChangerSettings = async (params: {
+    preset: VoiceChangerPresetId;
+    pitchOffset: number;
+    warmth: number;
+  }): Promise<boolean> => {
+    if (!firebaseUser) return false;
+    if (!currentUser.voiceChangerEnabled && params.preset !== 'off') {
+      showToast('Voice Changer access has not been enabled for your ID by Super Admin.', 'error');
+      return false;
+    }
+    const cleanPreset = sanitizeVoicePreset(params.preset);
+    const cleanPitch = clampPitchOffset(params.pitchOffset);
+    const cleanWarmth = clampWarmth(params.warmth);
+    try {
+      await updateDoc(doc(db, 'public_profiles', firebaseUser.uid), {
+        voiceChangerPreset: cleanPreset,
+        voiceChangerPitchOffset: cleanPitch,
+        voiceChangerWarmth: cleanWarmth,
+        updatedAt: serverTimestamp(),
+      });
+      setCurrentUser((prev) => ({
+        ...prev,
+        voiceChangerPreset: cleanPreset,
+        voiceChangerPitchOffset: cleanPitch,
+        voiceChangerWarmth: cleanWarmth,
+      }));
+      showToast(
+        cleanPreset === 'off'
+          ? 'Voice Changer turned off (Original Voice active)'
+          : 'Voice Changer saved & ready for Party & Live rooms!',
+        'gold'
+      );
+      return true;
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Failed to save voice changer settings.',
+        'error'
+      );
+      return false;
     }
   };
 
@@ -5496,6 +5549,7 @@ export const AngelLiveProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         loginWithEmail,
         completeGoogleOnboarding,
         updateAccountPassword,
+        saveVoiceChangerSettings,
         logout,
         addAccountSlot,
         switchAccountSlot,

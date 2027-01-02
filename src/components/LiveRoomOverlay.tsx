@@ -72,6 +72,12 @@ import { ASSETS, formatCompactNumber } from '../data/angelCatalog';
 import { WebRtcRoomClient } from '../services/webrtcRoom';
 import { CloudflareRoomSfuClient } from '../services/cloudflareSfu';
 import {
+  clampPitchOffset,
+  clampWarmth,
+  sanitizeVoicePreset,
+  type VoiceChangerSettings,
+} from '../utils/voiceChangerEngine';
+import {
   realtimeSocket,
   type WsChatMessage,
   type WsCoHostInvite,
@@ -381,6 +387,12 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     isLeft?: boolean;
   } | null>(null);
   const transientJoinTimerRef = useRef<number | null>(null);
+  const [officialWelcomeNotice, setOfficialWelcomeNotice] = useState<{
+    id: string;
+    userName: string;
+    isHostStart?: boolean;
+  } | null>(null);
+  const officialWelcomeTimerRef = useRef<number | null>(null);
   const seenEntryIdsRef = useRef<Set<string>>(new Set());
   const entryAnnouncedRoomRef = useRef<string>('');
   const leavePostedRef = useRef<boolean>(false);
@@ -1202,6 +1214,29 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     };
   }, [firebaseUser, currentUser.uid, room.id, activeEngine]);
 
+  const activeVoiceChangerConfig = useMemo<VoiceChangerSettings>(
+    () => ({
+      enabled:
+        Boolean(currentUser.voiceChangerEnabled) &&
+        sanitizeVoicePreset(currentUser.voiceChangerPreset) !== 'off',
+      preset: sanitizeVoicePreset(currentUser.voiceChangerPreset),
+      pitchOffset: clampPitchOffset(currentUser.voiceChangerPitchOffset),
+      warmth: clampWarmth(currentUser.voiceChangerWarmth),
+    }),
+    [
+      currentUser.voiceChangerEnabled,
+      currentUser.voiceChangerPreset,
+      currentUser.voiceChangerPitchOffset,
+      currentUser.voiceChangerWarmth,
+    ]
+  );
+
+  // Sync live Voice Changer settings onto active audio engines (and instantly disable if Super Admin revokes)
+  useEffect(() => {
+    rtcRef.current?.setVoiceChangerSettings(activeVoiceChangerConfig);
+    sfuRef.current?.setVoiceChangerSettings(activeVoiceChangerConfig);
+  }, [activeVoiceChangerConfig]);
+
   // Publish / Unpublish Local Voice & Camera on Active Engine (WebRTC OR Cloudflare SFU)
   useEffect(() => {
     if (!firebaseUser || !currentUser.uid) return;
@@ -1243,6 +1278,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               audio: true,
               video: shouldPublishVideo,
               initialMuted: !effectiveMicOn,
+              voiceChanger: activeVoiceChangerConfig,
             });
             if (cancelled) return;
             const localStream = sfuClient.getLocalStream();
@@ -1283,6 +1319,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             audio: true,
             video: shouldPublishVideo,
             initialMuted: !effectiveMicOn,
+            voiceChanger: activeVoiceChangerConfig,
           });
           if (cancelled) return;
           setLocalMediaStream(stream);
@@ -1315,6 +1352,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     engineReadyTick,
     shouldPublishVoice,
     shouldPublishVideo,
+    activeVoiceChangerConfig,
   ]);
 
   // Sync live Mic Mute (including Host "Mute All") onto Active Media Engine
@@ -1759,6 +1797,32 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
     }, 5500);
   };
 
+  const showOfficialPartyWelcome = (id: string, userName: string, isHostStart = false) => {
+    if (room.type !== 'party') return;
+    if (officialWelcomeTimerRef.current) {
+      window.clearTimeout(officialWelcomeTimerRef.current);
+      officialWelcomeTimerRef.current = null;
+    }
+    setOfficialWelcomeNotice({
+      id,
+      userName: userName || 'Angel User',
+      isHostStart,
+    });
+    officialWelcomeTimerRef.current = window.setTimeout(() => {
+      setOfficialWelcomeNotice(null);
+      officialWelcomeTimerRef.current = null;
+    }, 5000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (officialWelcomeTimerRef.current) {
+        window.clearTimeout(officialWelcomeTimerRef.current);
+        officialWelcomeTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const launchFlyingGift = (
     gift: StoreGiftItem,
     senderUid: string,
@@ -1910,6 +1974,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                   tier,
                 });
               }
+              if (room.type === 'party') {
+                showOfficialPartyWelcome(msg.id, msg.senderName, false);
+              }
             } else if (
               (msg.entryType === 'normal' || msg.entryType === 'left') &&
               !seenEntryIdsRef.current.has(msg.id)
@@ -1927,6 +1994,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
                 text: msg.text || (msg.entryType === 'left' ? 'left the room' : 'joined the room'),
                 isLeft: msg.entryType === 'left',
               });
+              if (room.type === 'party' && msg.entryType === 'normal') {
+                showOfficialPartyWelcome(msg.id, msg.senderName, false);
+              }
             }
 
             if (msg.giftId && !seenGiftIdsRef.current.has(msg.id)) {
@@ -2047,6 +2117,10 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
         blueTick: myBlueTick,
         text: joinText,
       });
+    }
+
+    if (room.type === 'party') {
+      showOfficialPartyWelcome(joinMsgId, currentUser.displayName || 'Angel User', isHost);
     }
 
     const avatarForMsg =
@@ -3119,7 +3193,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
   };
 
   const handleStageTapHeart = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (room.type !== 'solo') return;
+    if (room.type !== 'solo' && room.type !== 'party') return;
     if (
       giftTrayOpen ||
       hostControlsOpen ||
@@ -3128,6 +3202,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       hostExitOpen ||
       leaderboardOpen ||
       coHostModalOpen ||
+      musicOpen ||
+      coverModalOpen ||
+      modPanelOpen ||
       Boolean(incomingCoHostInvite) ||
       Boolean(incomingPkRequest)
     ) {
@@ -3498,9 +3575,9 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
       <FlyingGiftOverlay particles={flyingGifts} />
 
       {/* FOREGROUND TRANSPARENT HUD STACK (100% Height: Top Header + Upper 55% Seats + Lower 40% Comments + Single-Row Bottom Bar) */}
-      <div className="relative z-10 h-full w-full max-w-3xl mx-auto flex flex-col overflow-hidden">
+      <div className="relative z-10 h-full w-full max-w-[100vw] sm:max-w-3xl mx-auto flex flex-col overflow-hidden">
         {/* TOP NAVIGATION HEADER — Clean & Uncrowded so Full Broadcast/Host Name + Timer Are Always Visible */}
-        <header className="shrink-0 px-2 sm:px-3.5 pt-2 pb-1 flex items-center justify-between gap-1.5">
+        <header className="shrink-0 w-full max-w-full px-2 sm:px-3.5 pt-[max(0.5rem,env(safe-area-inset-top))] pb-1 flex items-center justify-between gap-1.5 overflow-hidden">
           {/* Left: Host DP + Full Name + Live Duration Timer + Viewers + Rank + Follow */}
           <div className="flex items-center gap-1 min-w-0 flex-1 bg-black/38 backdrop-blur-md border border-white/12 rounded-2xl p-1 pr-1.5">
             <button
@@ -3548,6 +3625,17 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
               <Eye className="w-2.5 h-2.5 text-[#C084FC]" />
               <span>{formatCompactNumber(activeViewerCount)}</span>
             </button>
+
+            {room.type === 'party' && (
+              <div
+                title="Total Party Hearts (Double-tap anywhere on screen to send hearts)"
+                aria-label={`${heartsCount} hearts`}
+                className="h-6 sm:h-7 px-1.5 sm:px-2 rounded-lg bg-rose-500/20 border border-rose-400/35 text-white flex items-center gap-0.5 text-[10px] font-mono-num font-bold shrink-0"
+              >
+                <Heart className="w-2.5 h-2.5 text-rose-400 fill-rose-400 shrink-0" />
+                <span>{formatCompactNumber(heartsCount)}</span>
+              </div>
+            )}
 
             <button
               type="button"
@@ -4525,6 +4613,53 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
           </section>
         )}
 
+        {/* Official 5-Second Auto-Dismiss Angel Live Welcome & 18+ Safety System Message (Below Party Seats) */}
+        <AnimatePresence>
+          {room.type === 'party' && officialWelcomeNotice && (
+            <motion.div
+              key={officialWelcomeNotice.id}
+              initial={{ opacity: 0, y: -6, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.97 }}
+              transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+              className="shrink-0 px-2.5 sm:px-3.5 pt-1 pb-0.5 z-20"
+            >
+              <div className="relative overflow-hidden rounded-xl bg-gradient-to-r from-[#1A1033]/92 via-[#241447]/92 to-[#1D1230]/92 backdrop-blur-md border border-[#F5C451]/45 px-2.5 py-1.5 shadow-[0_6px_20px_rgba(0,0,0,0.45)]">
+                <div className="flex items-start gap-2">
+                  <span className="mt-0.5 w-5 h-5 rounded-lg bg-gradient-to-tr from-[#D99B26] to-[#F5C451] text-[#140D04] flex items-center justify-center shrink-0 shadow-sm">
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[9.5px] font-black uppercase tracking-wider text-[#F5C451]">
+                        Angel Live Official
+                      </span>
+                      <span className="px-1.5 py-[1px] rounded bg-rose-500/25 border border-rose-400/50 text-[8.5px] font-extrabold text-rose-200 leading-none">
+                        18+ ONLY
+                      </span>
+                    </div>
+                    <p className="text-[10.5px] sm:text-[11px] leading-snug text-[#F4EEFF] font-medium mt-0.5">
+                      Welcome{' '}
+                      <span className="font-extrabold text-[#FDE047]">
+                        {officialWelcomeNotice.userName}
+                      </span>{' '}
+                      to Angel Live Party Room! Strictly 18+ — users under 18 are not allowed. Please keep the room respectful &amp; follow official community safety rules.
+                    </p>
+                  </div>
+                </div>
+                <motion.div
+                  key={`welcome-bar-${officialWelcomeNotice.id}`}
+                  initial={{ scaleX: 1 }}
+                  animate={{ scaleX: 0 }}
+                  transition={{ duration: 5, ease: 'linear' }}
+                  style={{ transformOrigin: 'left center' }}
+                  className="absolute bottom-0 left-0 right-0 h-[2px] bg-gradient-to-r from-[#F5C451] via-[#C084FC] to-[#F43F5E]"
+                />
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* Audio Autoplay Unlock Prompt & Active Music Mini Bar */}
         {audioAutoplayBlocked && (
           <div className="shrink-0 px-3 py-1 flex justify-center">
@@ -4872,7 +5007,7 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
 
         {/* BOTTOM CONTROL BAR: Clean Solo Live Viewer Bar (Comment Bar + Share Broadcast + Gift Box) vs Full Host / Party Controls */}
         {isSoloViewer ? (
-          <footer className="shrink-0 px-2.5 sm:px-4 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center gap-2 flex-nowrap">
+          <footer className="shrink-0 w-full max-w-full px-2 sm:px-4 pt-1 pb-[max(0.65rem,env(safe-area-inset-bottom))] flex items-center gap-1.5 sm:gap-2 flex-nowrap">
             {/* 1. Inline Comment Bar */}
             <form
               onSubmit={handleSendChat}
@@ -4981,324 +5116,330 @@ export const LiveRoomOverlay: React.FC<LiveRoomOverlayProps> = ({
             </div>
           </footer>
         ) : (
-        <footer className="shrink-0 px-2 sm:px-4 pt-1 pb-[max(0.5rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-1 flex-nowrap">
-          {/* 1. Comment Trigger */}
-          <button
-            type="button"
-            onClick={() => setChatComposerOpen((o) => !o)}
-            title="Write comment"
-            aria-label="Toggle comment input"
-            className={`w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-3 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
-              chatComposerOpen
-                ? 'bg-[#9B5CFF]/45 border-[#C084FC] text-white'
-                : 'bg-black/42 border-white/18 text-white hover:border-[#F5C451]/60'
-            }`}
-          >
-            <MessageCircle className="w-4 h-4" />
-            <span className="hidden sm:inline text-[11px] font-semibold">Chat</span>
-          </button>
+        <footer className="shrink-0 w-full max-w-full px-2 sm:px-4 pt-1 pb-[max(0.65rem,env(safe-area-inset-bottom))] flex items-center justify-between gap-1.5">
+          {/* Scrollable Left/Center Control Rail (Evenly distributed on mobile, never pushes Gift off-screen) */}
+          <div className="flex-1 min-w-0 flex items-center justify-between sm:justify-start gap-1.5 overflow-x-auto no-scrollbar py-1 px-0.5">
+            {/* 1. Comment Trigger */}
+            <button
+              type="button"
+              onClick={() => setChatComposerOpen((o) => !o)}
+              title="Write comment"
+              aria-label="Toggle comment input"
+              className={`w-9 h-9 sm:w-auto sm:px-3 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                chatComposerOpen
+                  ? 'bg-[#9B5CFF]/45 border-[#C084FC] text-white'
+                  : 'bg-black/42 border-white/18 text-white hover:border-[#F5C451]/60'
+              }`}
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span className="hidden sm:inline text-[11px] font-semibold">Chat</span>
+            </button>
 
-          {/* 2. Mic On/Off */}
-          <button
-            type="button"
-            onClick={() => {
-              if (room.type === 'party' && myPartySeat) {
-                void toggleMySeatMic(room);
-              } else {
-                setMicOn((m) => !m);
-              }
-            }}
-            title={effectiveMicOn ? 'Mute my mic' : 'Unmute my mic'}
-            aria-label={effectiveMicOn ? 'Mute microphone' : 'Unmute microphone'}
-            className={`w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
-              effectiveMicOn
-                ? 'bg-black/42 border-white/18 text-white hover:border-[#F5C451]/60'
-                : 'bg-rose-500/30 border-rose-400/55 text-rose-200'
-            }`}
-          >
-            {effectiveMicOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
-          </button>
-
-          {/* 3. Speaker On/Off */}
-          <button
-            type="button"
-            onClick={() => {
-              const next = !speakerOn;
-              setSpeakerOn(next);
-              showToast(next ? 'Room Speaker ON' : 'Room Speaker OFF', 'info');
-            }}
-            title={speakerOn ? 'Turn speaker off' : 'Turn speaker on'}
-            aria-label={speakerOn ? 'Turn speaker off' : 'Turn speaker on'}
-            className={`w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
-              speakerOn
-                ? 'bg-black/42 border-white/18 text-[#F5C451] hover:border-[#F5C451]/60'
-                : 'bg-rose-500/30 border-rose-400/55 text-rose-200'
-            }`}
-          >
-            {speakerOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-          </button>
-
-          {/* Viewer Seat Request Button (Party Viewers Not Seated Yet) */}
-          {room.type === 'party' && !isHost && !myPartySeat && (
+            {/* 2. Mic On/Off */}
             <button
               type="button"
               onClick={() => {
-                if (myPendingSeatRequest) {
-                  void cancelPartySeatRequest(room);
+                if (room.type === 'party' && myPartySeat) {
+                  void toggleMySeatMic(room);
                 } else {
-                  void requestPartySeat(room, 0);
+                  setMicOn((m) => !m);
                 }
               }}
-              title={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
-              aria-label={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
-              className={`relative h-[34px] min-[390px]:h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
-                myPendingSeatRequest
-                  ? 'bg-[#F5C451]/28 border-[#F5C451] text-[#FDE047]'
-                  : 'bg-[#9B5CFF]/30 border-[#C084FC]/60 hover:border-[#F5C451] text-white'
+              title={effectiveMicOn ? 'Mute my mic' : 'Unmute my mic'}
+              aria-label={effectiveMicOn ? 'Mute microphone' : 'Unmute microphone'}
+              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                effectiveMicOn
+                  ? 'bg-black/42 border-white/18 text-white hover:border-[#F5C451]/60'
+                  : 'bg-rose-500/30 border-rose-400/55 text-rose-200'
               }`}
             >
-              <Hand className={`w-3.5 h-3.5 ${myPendingSeatRequest ? 'animate-pulse' : ''}`} />
-              <span className="text-[10.5px] sm:text-[11px] font-bold whitespace-nowrap">
-                {myPendingSeatRequest ? 'Requested' : 'Request'}
-              </span>
+              {effectiveMicOn ? <Mic className="w-4 h-4" /> : <MicOff className="w-4 h-4" />}
             </button>
-          )}
 
-          {/* 4, 5, 6. Host Party Buttons: Invite/Requests, Mute All, Music, Cover Photo */}
-          {room.type === 'party' && isHost && (
-            <>
+            {/* 3. Speaker On/Off */}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !speakerOn;
+                setSpeakerOn(next);
+                showToast(next ? 'Room Speaker ON' : 'Room Speaker OFF', 'info');
+              }}
+              title={speakerOn ? 'Turn speaker off' : 'Turn speaker on'}
+              aria-label={speakerOn ? 'Turn speaker off' : 'Turn speaker on'}
+              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                speakerOn
+                  ? 'bg-black/42 border-white/18 text-[#F5C451] hover:border-[#F5C451]/60'
+                  : 'bg-rose-500/30 border-rose-400/55 text-rose-200'
+              }`}
+            >
+              {speakerOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
+
+            {/* Viewer Seat Request Button (Party Viewers Not Seated Yet) */}
+            {room.type === 'party' && !isHost && !myPartySeat && (
               <button
                 type="button"
-                onClick={() => openHostControls('invite')}
-                title="Invite Viewers & Seat Requests"
-                aria-label="Invite Viewers and Seat Requests"
-                className={`relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
-                  seatRequests.length > 0
+                onClick={() => {
+                  if (myPendingSeatRequest) {
+                    void cancelPartySeatRequest(room);
+                  } else {
+                    void requestPartySeat(room, 0);
+                  }
+                }}
+                title={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
+                aria-label={myPendingSeatRequest ? 'Cancel seat request' : 'Request a seat'}
+                className={`relative h-9 sm:h-10 px-2.5 sm:px-3 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                  myPendingSeatRequest
                     ? 'bg-[#F5C451]/28 border-[#F5C451] text-[#FDE047]'
-                    : 'bg-black/42 border-white/18 text-emerald-300 hover:border-emerald-400/60'
+                    : 'bg-[#9B5CFF]/30 border-[#C084FC]/60 hover:border-[#F5C451] text-white'
+                }`}
+              >
+                <Hand className={`w-3.5 h-3.5 ${myPendingSeatRequest ? 'animate-pulse' : ''}`} />
+                <span className="text-[10.5px] sm:text-[11px] font-bold whitespace-nowrap">
+                  {myPendingSeatRequest ? 'Requested' : 'Request'}
+                </span>
+              </button>
+            )}
+
+            {/* 4, 5, 6. Host Party Buttons: Invite/Requests, Mute All, Music, Cover Photo */}
+            {room.type === 'party' && isHost && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openHostControls('invite')}
+                  title="Invite Viewers & Seat Requests"
+                  aria-label="Invite Viewers and Seat Requests"
+                  className={`relative w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                    seatRequests.length > 0
+                      ? 'bg-[#F5C451]/28 border-[#F5C451] text-[#FDE047]'
+                      : 'bg-black/42 border-white/18 text-emerald-300 hover:border-emerald-400/60'
+                  }`}
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span className="hidden sm:inline text-[11px] font-bold text-white">Invite</span>
+                  {seatRequests.length > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold font-mono-num flex items-center justify-center shadow">
+                      {seatRequests.length}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void toggleMuteAllPartyGuests(room)}
+                  title={allGuestsMuted ? 'Unmute all guests' : 'Mute all guest seats'}
+                  aria-label={allGuestsMuted ? 'Unmute all guests' : 'Mute all guests'}
+                  className={`relative w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                    allGuestsMuted
+                      ? 'bg-amber-500/30 border-amber-400/65 text-amber-200'
+                      : 'bg-black/42 border-white/18 text-white hover:border-rose-400/60'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5 text-rose-400" />
+                  <span className="hidden sm:inline text-[11px] font-semibold">
+                    {allGuestsMuted ? 'Unmute' : 'Mute All'}
+                  </span>
+                  <span className="sm:hidden absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-rose-500 text-white text-[7px] font-extrabold flex items-center justify-center">
+                    {allGuestsMuted ? '!' : '×'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setMusicOpen(true)}
+                  title="Party Music"
+                  aria-label="Open Party Music"
+                  className={`w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                    currentTrack && isMusicPlaying
+                      ? 'bg-[#9B5CFF]/40 border-[#C084FC] text-white'
+                      : 'bg-black/42 border-white/18 text-[#C084FC] hover:border-[#C084FC]/60'
+                  }`}
+                >
+                  <Music className="w-4 h-4" />
+                  <span className="hidden sm:inline text-[11px] font-semibold text-white">Music</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setCoverModalOpen(true)}
+                  title="Change Cover Photo"
+                  aria-label="Change Cover Photo"
+                  className="w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-[#F5C451]/60 text-[#F5C451] flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors"
+                >
+                  <ImageIcon className="w-4 h-4" />
+                  <span className="hidden sm:inline text-[11px] font-semibold text-white">Cover</span>
+                </button>
+              </>
+            )}
+
+            {/* Camera & Flip for Solo / PK Broadcasters */}
+            {canBroadcastVideo && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setCamOn((c) => !c)}
+                  title={camOn ? 'Turn camera off' : 'Turn camera on'}
+                  aria-label={camOn ? 'Turn camera off' : 'Turn camera on'}
+                  className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
+                    camOn
+                      ? 'bg-[#F5C451] border-[#F5C451] text-[#140D04]'
+                      : 'bg-black/42 border-white/18 text-white'
+                  }`}
+                >
+                  {camOn ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
+                </button>
+                {camOn && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const updated =
+                        activeEngine === 'cloudflare_sfu'
+                          ? await sfuRef.current?.flipCamera()
+                          : await rtcRef.current?.flipCamera();
+                      if (updated) {
+                        setLocalMediaStream(new MediaStream(updated.getTracks()));
+                        const nextFacing =
+                          activeEngine === 'cloudflare_sfu'
+                            ? sfuRef.current?.getFacingMode()
+                            : rtcRef.current?.getFacingMode();
+                        if (nextFacing) setCameraFacing(nextFacing);
+                      }
+                    }}
+                    title="Switch Camera"
+                    aria-label="Switch Front or Back Camera"
+                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 text-[#F5C451] flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <SwitchCamera className="w-4 h-4" />
+                  </button>
+                )}
+              </>
+            )}
+
+            {/* Solo Live Host Co-Host Invite Button (Only visible to Solo Live Host when not yet in 1v1) */}
+            {room.type === 'solo' && isHost && !isInCoHost1v1 && (
+              <button
+                type="button"
+                onClick={() => setCoHostModalOpen(true)}
+                title="Invite Active Solo Host for 1v1 Co-Host"
+                aria-label="Invite Co-Host"
+                className={`relative w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
+                  outgoingCoHostInvite
+                    ? 'bg-[#9B5CFF]/45 border-[#C084FC] text-white'
+                    : 'bg-gradient-to-r from-[#9B5CFF]/35 to-[#D99B26]/35 border-[#C084FC]/60 hover:border-[#F5C451] text-[#FDE047]'
                 }`}
               >
                 <UserPlus className="w-4 h-4" />
-                <span className="hidden sm:inline text-[11px] font-bold text-white">Invite</span>
-                {seatRequests.length > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-extrabold font-mono-num flex items-center justify-center shadow">
-                    {seatRequests.length}
+                <span className="hidden sm:inline text-[11px] font-bold text-white">Co-Host</span>
+                {outgoingCoHostInvite && (
+                  <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#F5C451] animate-pulse" />
+                )}
+              </button>
+            )}
+
+            {/* 7. HOST CONTROLS BUTTON (VIP Seat, Invite, Kick, Block, Clear Chat, Broadcast Settings) */}
+            {isHost && (
+              <button
+                type="button"
+                onClick={() => openHostControls('vip')}
+                title="Host Room Controls (VIP Seat, Invite, Moderation, Broadcast)"
+                aria-label="Open Host Controls"
+                className="w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-[#F5C451]/22 backdrop-blur-md border border-[#F5C451]/60 hover:bg-[#F5C451]/35 text-[#F5C451] flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors"
+              >
+                <Sliders className="w-4 h-4" />
+                <span className="hidden sm:inline text-[11px] font-bold">Controls</span>
+              </button>
+            )}
+          </div>
+
+          {/* Right Pinned Primary Zone: PK Like + Gift (Party & Solo use full-screen double-tap & top header heart counter) */}
+          <div className="shrink-0 flex items-center gap-1.5">
+            {/* 8. Like / Heart (PK only — Solo & Party use full-screen Double-Tap & upper header counter) */}
+            {room.type === 'pk' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHeartsCount((c) => c + 1);
+                  realtimeSocket.sendRoomHeart();
+                }}
+                title="Send Like"
+                aria-label="Send Like"
+                className="relative w-9 h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-rose-400/60 text-white flex items-center justify-center gap-1 active:scale-95 transition-all cursor-pointer shrink-0"
+              >
+                <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
+                <span className="hidden sm:inline text-[11px] font-mono-num font-bold">
+                  {heartsCount}
+                </span>
+                {heartsCount > 0 && (
+                  <span className="sm:hidden absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full bg-rose-500 text-white text-[8px] font-mono-num font-bold flex items-center justify-center">
+                    {heartsCount > 99 ? '99+' : heartsCount}
                   </span>
                 )}
               </button>
+            )}
 
-              <button
-                type="button"
-                onClick={() => void toggleMuteAllPartyGuests(room)}
-                title={allGuestsMuted ? 'Unmute all guests' : 'Mute all guest seats'}
-                aria-label={allGuestsMuted ? 'Unmute all guests' : 'Mute all guests'}
-                className={`relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
-                  allGuestsMuted
-                    ? 'bg-amber-500/30 border-amber-400/65 text-amber-200'
-                    : 'bg-black/42 border-white/18 text-white hover:border-rose-400/60'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5 text-rose-400" />
-                <span className="hidden sm:inline text-[11px] font-semibold">
-                  {allGuestsMuted ? 'Unmute' : 'Mute All'}
-                </span>
-                <span className="sm:hidden absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-rose-500 text-white text-[7px] font-extrabold flex items-center justify-center">
-                  {allGuestsMuted ? '!' : '×'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setMusicOpen(true)}
-                title="Party Music"
-                aria-label="Open Party Music"
-                className={`w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
-                  currentTrack && isMusicPlaying
-                    ? 'bg-[#9B5CFF]/40 border-[#C084FC] text-white'
-                    : 'bg-black/42 border-white/18 text-[#C084FC] hover:border-[#C084FC]/60'
-                }`}
-              >
-                <Music className="w-4 h-4" />
-                <span className="hidden sm:inline text-[11px] font-semibold text-white">Music</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setCoverModalOpen(true)}
-                title="Change Cover Photo"
-                aria-label="Change Cover Photo"
-                className="w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-[#F5C451]/60 text-[#F5C451] flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors"
-              >
-                <ImageIcon className="w-4 h-4" />
-                <span className="hidden sm:inline text-[11px] font-semibold text-white">Cover</span>
-              </button>
-            </>
-          )}
-
-          {/* Camera & Flip for Solo / PK Broadcasters */}
-          {canBroadcastVideo && (
-            <>
-              <button
-                type="button"
-                onClick={() => setCamOn((c) => !c)}
-                title={camOn ? 'Turn camera off' : 'Turn camera on'}
-                aria-label={camOn ? 'Turn camera off' : 'Turn camera on'}
-                className={`w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-10 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center cursor-pointer shrink-0 transition-colors ${
-                  camOn
-                    ? 'bg-[#F5C451] border-[#F5C451] text-[#140D04]'
-                    : 'bg-black/42 border-white/18 text-white'
-                }`}
-              >
-                {camOn ? <Camera className="w-4 h-4" /> : <CameraOff className="w-4 h-4" />}
-              </button>
-              {camOn && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const updated =
-                      activeEngine === 'cloudflare_sfu'
-                        ? await sfuRef.current?.flipCamera()
-                        : await rtcRef.current?.flipCamera();
-                    if (updated) {
-                      setLocalMediaStream(new MediaStream(updated.getTracks()));
-                      const nextFacing =
-                        activeEngine === 'cloudflare_sfu'
-                          ? sfuRef.current?.getFacingMode()
-                          : rtcRef.current?.getFacingMode();
-                      if (nextFacing) setCameraFacing(nextFacing);
-                    }
-                  }}
-                  title="Switch Camera"
-                  aria-label="Switch Front or Back Camera"
-                  className="w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-10 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 text-[#F5C451] flex items-center justify-center cursor-pointer shrink-0"
-                >
-                  <SwitchCamera className="w-4 h-4" />
-                </button>
-              )}
-            </>
-          )}
-
-          {/* Solo Live Host Co-Host Invite Button (Only visible to Solo Live Host when not yet in 1v1) */}
-          {room.type === 'solo' && isHost && !isInCoHost1v1 && (
-            <button
-              type="button"
-              onClick={() => setCoHostModalOpen(true)}
-              title="Invite Active Solo Host for 1v1 Co-Host"
-              aria-label="Invite Co-Host"
-              className={`relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl backdrop-blur-md border flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors ${
-                outgoingCoHostInvite
-                  ? 'bg-[#9B5CFF]/45 border-[#C084FC] text-white'
-                  : 'bg-gradient-to-r from-[#9B5CFF]/35 to-[#D99B26]/35 border-[#C084FC]/60 hover:border-[#F5C451] text-[#FDE047]'
-              }`}
-            >
-              <UserPlus className="w-4 h-4" />
-              <span className="hidden sm:inline text-[11px] font-bold text-white">Co-Host</span>
-              {outgoingCoHostInvite && (
-                <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-[#F5C451] animate-pulse" />
-              )}
-            </button>
-          )}
-
-          {/* 7. NEW HOST CONTROLS BUTTON (VIP Seat, Invite, Kick, Block, Clear Chat, Broadcast Settings) */}
-          {isHost && (
-            <button
-              type="button"
-              onClick={() => openHostControls('vip')}
-              title="Host Room Controls (VIP Seat, Invite, Moderation, Broadcast)"
-              aria-label="Open Host Controls"
-              className="w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-[#F5C451]/22 backdrop-blur-md border border-[#F5C451]/60 hover:bg-[#F5C451]/35 text-[#F5C451] flex items-center justify-center gap-1 cursor-pointer shrink-0 transition-colors"
-            >
-              <Sliders className="w-4 h-4" />
-              <span className="hidden sm:inline text-[11px] font-bold">Controls</span>
-            </button>
-          )}
-
-          {/* 8. Like / Heart (Party & PK — Solo Live uses full-screen Tap-Tap & upper header counter) */}
-          {room.type !== 'solo' && (
-            <button
-              type="button"
-              onClick={() => {
-                setHeartsCount((c) => c + 1);
-                realtimeSocket.sendRoomHeart();
-              }}
-              title="Send Like"
-              aria-label="Send Like"
-              className="relative w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-2.5 sm:h-10 rounded-xl bg-black/42 backdrop-blur-md border border-white/18 hover:border-rose-400/60 text-white flex items-center justify-center gap-1 active:scale-95 transition-all cursor-pointer shrink-0"
-            >
-              <Heart className="w-4 h-4 text-rose-400 fill-rose-400" />
-              <span className="hidden sm:inline text-[11px] font-mono-num font-bold">
-                {heartsCount}
-              </span>
-              {heartsCount > 0 && (
-                <span className="sm:hidden absolute -top-1 -right-1 min-w-[15px] h-[15px] px-0.5 rounded-full bg-rose-500 text-white text-[8px] font-mono-num font-bold flex items-center justify-center">
-                  {heartsCount > 99 ? '99+' : heartsCount}
-                </span>
-              )}
-            </button>
-          )}
-
-          {/* 9. Send Gift (+ Floating Circular Rapid Stage Combo Button up to ×1000) */}
-          <div className="relative shrink-0">
-            <AnimatePresence>
-              {stageCombo &&
-                stageCombo.count < 1000 &&
-                privateUser.coins >=
-                  stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length) && (
-                  <motion.button
-                    key="stage-combo-btn"
-                    type="button"
-                    initial={{ opacity: 0, scale: 0.65, y: 14 }}
-                    animate={{ opacity: 1, scale: 1, y: 0 }}
-                    exit={{ opacity: 0, scale: 0.65, y: 14 }}
-                    whileTap={{ scale: 0.88 }}
-                    onClick={handleStageComboTap}
-                    title={`Rapid Combo ${stageCombo.gift.name} (Up to ×1000)`}
-                    className="absolute bottom-[calc(100%+12px)] right-0 z-30 w-16 h-16 rounded-full bg-gradient-to-br from-[#7C3AED] via-[#C026D3] to-[#F5C451] text-white shadow-[0_0_28px_rgba(245,196,81,0.7)] border-2 border-[#FEF08A] flex flex-col items-center justify-center cursor-pointer select-none"
-                  >
-                    <svg
-                      key={stageCombo.count}
-                      className="absolute -inset-[3px] w-[calc(100%+6px)] h-[calc(100%+6px)] -rotate-90 pointer-events-none"
-                      viewBox="0 0 68 68"
+            {/* 9. Send Gift (+ Floating Circular Rapid Stage Combo Button up to ×1000) */}
+            <div className="relative shrink-0">
+              <AnimatePresence>
+                {stageCombo &&
+                  stageCombo.count < 1000 &&
+                  privateUser.coins >=
+                    stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length) && (
+                    <motion.button
+                      key="stage-combo-btn"
+                      type="button"
+                      initial={{ opacity: 0, scale: 0.65, y: 14 }}
+                      animate={{ opacity: 1, scale: 1, y: 0 }}
+                      exit={{ opacity: 0, scale: 0.65, y: 14 }}
+                      whileTap={{ scale: 0.88 }}
+                      onClick={handleStageComboTap}
+                      title={`Rapid Combo ${stageCombo.gift.name} (Up to ×1000)`}
+                      className="absolute bottom-[calc(100%+12px)] right-0 z-30 w-16 h-16 rounded-full bg-gradient-to-br from-[#7C3AED] via-[#C026D3] to-[#F5C451] text-white shadow-[0_0_28px_rgba(245,196,81,0.7)] border-2 border-[#FEF08A] flex flex-col items-center justify-center cursor-pointer select-none"
                     >
-                      <motion.circle
-                        cx="34"
-                        cy="34"
-                        r="31"
-                        fill="none"
-                        stroke="#FEF08A"
-                        strokeWidth="3"
-                        strokeLinecap="round"
-                        strokeDasharray={195}
-                        initial={{ strokeDashoffset: 0 }}
-                        animate={{ strokeDashoffset: 195 }}
-                        transition={{ duration: 5.5, ease: 'linear' }}
-                      />
-                    </svg>
-                    <span className="text-[9px] font-black uppercase tracking-wider text-[#FEF08A] leading-none">
-                      COMBO
-                    </span>
-                    <span className="font-mono-num text-sm font-black text-white leading-tight drop-shadow">
-                      ×{stageCombo.count}
-                    </span>
-                    <span className="font-mono-num text-[8px] font-bold text-[#FEF08A] leading-none">
-                      {(
-                        stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length)
-                      ).toLocaleString()}
-                    </span>
-                  </motion.button>
-                )}
-            </AnimatePresence>
+                      <svg
+                        key={stageCombo.count}
+                        className="absolute -inset-[3px] w-[calc(100%+6px)] h-[calc(100%+6px)] -rotate-90 pointer-events-none"
+                        viewBox="0 0 68 68"
+                      >
+                        <motion.circle
+                          cx="34"
+                          cy="34"
+                          r="31"
+                          fill="none"
+                          stroke="#FEF08A"
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                          strokeDasharray={195}
+                          initial={{ strokeDashoffset: 0 }}
+                          animate={{ strokeDashoffset: 195 }}
+                          transition={{ duration: 5.5, ease: 'linear' }}
+                        />
+                      </svg>
+                      <span className="text-[9px] font-black uppercase tracking-wider text-[#FEF08A] leading-none">
+                        COMBO
+                      </span>
+                      <span className="font-mono-num text-sm font-black text-white leading-tight drop-shadow">
+                        ×{stageCombo.count}
+                      </span>
+                      <span className="font-mono-num text-[8px] font-bold text-[#FEF08A] leading-none">
+                        {(
+                          stageCombo.gift.price * Math.max(1, stageCombo.partyRecipientUids.length)
+                        ).toLocaleString()}
+                      </span>
+                    </motion.button>
+                  )}
+              </AnimatePresence>
 
-            <button
-              type="button"
-              onClick={() => setGiftTrayOpen(true)}
-              title="Send Gift"
-              aria-label="Send Gift"
-              className="w-[34px] h-[34px] min-[390px]:w-9 min-[390px]:h-9 sm:w-auto sm:px-3.5 sm:h-10 rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] font-extrabold text-xs flex items-center justify-center gap-1 shadow-[0_4px_18px_rgba(245,196,81,0.4)] hover:brightness-110 active:scale-95 transition-all cursor-pointer shrink-0"
-            >
-              <Gift className="w-4 h-4" />
-              <span className="hidden sm:inline">Gift</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setGiftTrayOpen(true)}
+                title="Send Gift"
+                aria-label="Send Gift"
+                className="w-9 h-9 sm:w-auto sm:px-3.5 sm:h-10 rounded-xl bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] font-extrabold text-xs flex items-center justify-center gap-1 shadow-[0_4px_18px_rgba(245,196,81,0.4)] hover:brightness-110 active:scale-95 transition-all cursor-pointer shrink-0"
+              >
+                <Gift className="w-4 h-4" />
+                <span className="hidden sm:inline">Gift</span>
+              </button>
+            </div>
           </div>
         </footer>
         )}

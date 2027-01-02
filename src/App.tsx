@@ -831,7 +831,7 @@ const AngelLiveShell: React.FC = () => {
       {/* Fixed Mobile Bottom Navigation Bar: 3 Left (Home, Party, Live) | Center (+) | 3 Right (Store, Chat, Profile) */}
       <nav
         aria-label="Bottom navigation"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0E091A]/95 backdrop-blur-md border-t border-white/10 grid grid-cols-7 items-center px-0.5"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-40 min-h-[4rem] pb-[env(safe-area-inset-bottom)] pt-0.5 bg-[#0E091A]/95 backdrop-blur-md border-t border-white/10 grid grid-cols-7 items-center px-0.5 max-w-[100vw] overflow-hidden"
       >
         {BOTTOM_NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const isCreate = id === 'create';
@@ -842,10 +842,10 @@ const AngelLiveShell: React.FC = () => {
               type="button"
               onClick={() => handleNavClick(id)}
               aria-label={isCreate ? 'Create video' : label}
-              className="min-h-[48px] flex flex-col items-center justify-center gap-0.5 cursor-pointer"
+              className="min-w-0 min-h-[48px] px-0.5 flex flex-col items-center justify-center gap-0.5 cursor-pointer"
             >
               {isCreate ? (
-                <span className="w-10 h-8 rounded-xl bg-gradient-to-r from-[#9B5CFF] via-[#D99B26] to-[#F5C451] text-[#140D04] flex items-center justify-center shadow-[0_0_18px_rgba(245,196,81,0.45)] active:scale-95 transition-transform">
+                <span className="w-9 h-8 min-[380px]:w-10 rounded-xl bg-gradient-to-r from-[#9B5CFF] via-[#D99B26] to-[#F5C451] text-[#140D04] flex items-center justify-center shadow-[0_0_18px_rgba(245,196,81,0.45)] active:scale-95 transition-transform">
                   <Plus className="w-5 h-5 stroke-[2.7]" />
                 </span>
               ) : (
@@ -864,7 +864,7 @@ const AngelLiveShell: React.FC = () => {
               )}
               {!isCreate && (
                 <span
-                  className={`text-[10px] font-semibold tracking-tight leading-none whitespace-nowrap ${
+                  className={`text-[9.5px] min-[380px]:text-[10px] font-semibold tracking-tight leading-none whitespace-nowrap truncate max-w-full ${
                     active ? 'text-[#F5C451]' : 'text-[#9B8FC0]'
                   }`}
                 >

@@ -37,6 +37,34 @@ type ServerVersionResponse = {
   buildTimestamp?: string;
 };
 
+const WEB_ACK_VERSION_KEY = 'angel_live_web_updated_version_v1';
+const WEB_ACK_SW_TIME_KEY = 'angel_live_web_sw_updated_at_v1';
+
+function readStoredValue(key: string): string {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) || '' : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeStoredValue(key: string, value: string): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+}
+
+function isWithinPostRefreshCooldown(): boolean {
+  const raw = readStoredValue(WEB_ACK_SW_TIME_KEY);
+  const ts = Number.parseInt(raw, 10);
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  return Date.now() - ts < 30_000;
+}
+
 export const AppUpdateGate: React.FC = () => {
   const { appSettings, isSuperAdmin } = useAngelLive();
   const isNativeAndroid = useMemo(() => isAndroidNative(), []);
@@ -46,15 +74,35 @@ export const AppUpdateGate: React.FC = () => {
   const [installedAndroidCode, setInstalledAndroidCode] = useState<number>(APP_VERSION_CODE);
   const [androidInfoChecked, setAndroidInfoChecked] = useState<boolean>(!isNativeAndroid);
 
-  // Web update signals
+  // Web update signals + last version the user already refreshed into
   const [serverWebVersion, setServerWebVersion] = useState<string>('');
-  const [swUpdateReady, setSwUpdateReady] = useState<boolean>(() => isSwUpdateReady());
+  const [acknowledgedWebVersion, setAcknowledgedWebVersion] = useState<string>(() =>
+    readStoredValue(WEB_ACK_VERSION_KEY)
+  );
+  const [swUpdateReady, setSwUpdateReady] = useState<boolean>(() =>
+    isWithinPostRefreshCooldown() ? false : isSwUpdateReady()
+  );
 
   // UI states
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isRechecking, setIsRechecking] = useState(false);
   const [webMinimized, setWebMinimized] = useState(false);
   const [adminBypassed, setAdminBypassed] = useState(false);
+
+  // Clean up temporary ?_v=... cache-busting query param from URL bar after refresh
+  useEffect(() => {
+    if (typeof window === 'undefined' || isNativeAndroid) return;
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('_v')) {
+        url.searchParams.delete('_v');
+        const cleaned = `${url.pathname}${url.search}${url.hash}`;
+        window.history.replaceState(window.history.state, '', cleaned || '/');
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [isNativeAndroid]);
 
   const readInstalledAndroidInfo = useCallback(async () => {
     if (!isNativeAndroid) return;
@@ -123,7 +171,9 @@ export const AppUpdateGate: React.FC = () => {
     if (isNativeAndroid) return;
 
     const unsubSw = subscribeSwUpdateReady((ready) => {
-      if (ready) setSwUpdateReady(true);
+      if (ready && !isWithinPostRefreshCooldown()) {
+        setSwUpdateReady(true);
+      }
     });
 
     void pollServerVersion();
@@ -194,14 +244,26 @@ export const AppUpdateGate: React.FC = () => {
   }, [isAndroidBlocking]);
 
   // --- Evaluate Web / PWA Update ---
+  // Once a user refreshes for a version, remember it so the same version never nags again;
+  // it will only appear again when a strictly newer version (> effectiveInstalledWebVersion) arrives.
+  const effectiveInstalledWebVersion = useMemo(() => {
+    if (
+      acknowledgedWebVersion &&
+      compareSemver(acknowledgedWebVersion, APP_VERSION) > 0
+    ) {
+      return acknowledgedWebVersion;
+    }
+    return APP_VERSION;
+  }, [acknowledgedWebVersion]);
+
   const firestoreWebVersion = (appSettings.latestWebVersion || '').trim();
   const newestWebVersion = useMemo(() => {
     const candidates = [serverWebVersion, firestoreWebVersion].filter(
-      (v) => Boolean(v) && compareSemver(v, APP_VERSION) > 0
+      (v) => Boolean(v) && compareSemver(v, effectiveInstalledWebVersion) > 0
     );
     if (candidates.length === 0) return '';
     return candidates.sort((a, b) => compareSemver(b, a))[0];
-  }, [serverWebVersion, firestoreWebVersion]);
+  }, [serverWebVersion, firestoreWebVersion, effectiveInstalledWebVersion]);
 
   const webUpdateAvailable =
     !isNativeAndroid &&
@@ -216,6 +278,12 @@ export const AppUpdateGate: React.FC = () => {
   const handleRefreshWeb = async () => {
     if (isRefreshing) return;
     setIsRefreshing(true);
+    const targetVersion =
+      newestWebVersion || serverWebVersion || firestoreWebVersion || APP_VERSION;
+    writeStoredValue(WEB_ACK_VERSION_KEY, targetVersion);
+    writeStoredValue(WEB_ACK_SW_TIME_KEY, String(Date.now()));
+    setAcknowledgedWebVersion(targetVersion);
+    setSwUpdateReady(false);
     await applyWebAppUpdate();
   };
 

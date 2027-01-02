@@ -869,24 +869,24 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
         exit={{ y: '100%', opacity: 0 }}
         transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
         onClick={(e) => e.stopPropagation()}
-        className="w-full h-[50dvh] min-h-[300px] max-h-[54dvh] flex flex-col rounded-t-2xl bg-[#10091E]/78 backdrop-blur-md border-t border-white/15 shadow-[0_-10px_42px_rgba(0,0,0,0.55)] overflow-hidden"
+        className="w-full max-w-[100vw] h-[52dvh] min-h-[320px] max-h-[58dvh] flex flex-col rounded-t-2xl bg-[#10091E]/88 backdrop-blur-md border-t border-white/15 shadow-[0_-10px_42px_rgba(0,0,0,0.55)] overflow-hidden"
       >
         {/* PINNED TOP ~12% CONTROL HEADER ("Zip" Bar: Recipients / Select All / Sort / Coins / Send / Sections) */}
-        <div className="shrink-0 bg-[#150C28]/85 border-b border-white/12 px-2.5 sm:px-3.5 pt-2 pb-1.5 space-y-1.5">
+        <div className="shrink-0 w-full max-w-full bg-[#150C28]/90 border-b border-white/12 px-2.5 sm:px-3.5 pt-2 pb-1.5 space-y-1.5 overflow-hidden">
           {/* Row 1: Seated Multi-Select (Party) OR PK/Recipient Target + Sort Up/Down + Close */}
-          <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center justify-between gap-1.5 min-w-0">
             {hasPartyRecipients && partyRecipients ? (
               <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar py-0.5">
                 <button
                   type="button"
                   onClick={handleToggleAllParty}
-                  className={`shrink-0 h-7 px-2 rounded-lg text-[10px] font-extrabold uppercase tracking-wide flex items-center gap-1 border transition-all cursor-pointer ${
+                  className={`shrink-0 h-8 px-2.5 rounded-lg text-[10px] font-extrabold uppercase tracking-wide flex items-center gap-1 border transition-all cursor-pointer ${
                     allPartySelected
                       ? 'bg-gradient-to-r from-[#D99B26] to-[#F5C451] text-[#140D04] border-[#F5C451] shadow-sm'
                       : 'bg-white/10 text-white border-white/20 hover:bg-white/15'
                   }`}
                 >
-                  <Users className="w-3 h-3" />
+                  <Users className="w-3 h-3 shrink-0" />
                   <span>{allPartySelected ? `All (${partyRecipients.length})` : 'Select All'}</span>
                 </button>
 
@@ -940,11 +940,11 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                 })}
               </div>
             ) : pkMode && onChangePkSide ? (
-              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-black/35 border border-white/12 flex-1 max-w-[260px]">
+              <div className="flex items-center gap-1 p-0.5 rounded-lg bg-black/35 border border-white/12 flex-1 min-w-0 max-w-[230px]">
                 <button
                   type="button"
                   onClick={() => onChangePkSide('host')}
-                  className={`flex-1 h-6 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
+                  className={`flex-1 min-w-0 h-7 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
                     pkSide === 'host'
                       ? 'bg-[#F5C451] text-[#140D04]'
                       : 'text-[#C8BEE3] hover:text-white'
@@ -955,7 +955,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                 <button
                   type="button"
                   onClick={() => onChangePkSide('challenger')}
-                  className={`flex-1 h-6 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
+                  className={`flex-1 min-w-0 h-7 rounded-md text-[10px] font-bold px-2 truncate cursor-pointer transition-colors ${
                     pkSide === 'challenger'
                       ? 'bg-[#9B5CFF] text-white'
                       : 'text-[#C8BEE3] hover:text-white'
@@ -966,7 +966,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
               </div>
             ) : (
               <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                <span className="text-[10px] uppercase tracking-wider text-[#B8AED1] font-semibold">
+                <span className="text-[10px] uppercase tracking-wider text-[#B8AED1] font-semibold shrink-0">
                   To:
                 </span>
                 <span className="text-xs font-extrabold text-white truncate">{recipientName}</span>
@@ -980,7 +980,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                 onClick={() => setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
                 title={sortOrder === 'asc' ? 'Low to High (Tap for High to Low)' : 'High to Low (Tap for Low to High)'}
                 aria-label="Toggle gift price sort order"
-                className="h-7 px-2 rounded-lg bg-white/10 hover:bg-white/18 border border-white/15 text-[#F5C451] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer"
+                className="h-8 px-2 rounded-lg bg-white/10 hover:bg-white/18 border border-white/15 text-[#F5C451] text-[10px] font-extrabold flex items-center gap-0.5 cursor-pointer"
               >
                 {sortOrder === 'asc' ? (
                   <>
@@ -998,7 +998,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                 type="button"
                 onClick={onClose}
                 aria-label="Close gift tray"
-                className="w-7 h-7 rounded-lg bg-white/8 hover:bg-white/16 border border-white/12 flex items-center justify-center text-[#D8D0EC] cursor-pointer"
+                className="w-8 h-8 rounded-lg bg-white/8 hover:bg-white/16 border border-white/12 flex items-center justify-center text-[#D8D0EC] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -1006,16 +1006,16 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
           </div>
 
           {/* Row 2: Coins Balance + Selected Cost Summary + Primary Send Gift Button */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
               <div className="flex items-center gap-1 px-2 py-1 rounded-lg bg-black/40 border border-[#F5C451]/35 shrink-0">
-                <Coins className="w-3.5 h-3.5 text-[#F5C451]" />
-                <span className="font-mono-num text-xs font-extrabold text-[#F5C451]">
+                <Coins className="w-3.5 h-3.5 text-[#F5C451] shrink-0" />
+                <span className="font-mono-num text-[11px] sm:text-xs font-extrabold text-[#F5C451]">
                   {coins.toLocaleString()}
                 </span>
               </div>
               {selectedGift ? (
-                <span className="text-[10px] text-[#E6DEF8] truncate font-semibold">
+                <span className="text-[10px] text-[#E6DEF8] truncate font-semibold min-w-0">
                   {selectedGift.name}
                   {recipientCount > 1 ? (
                     <span className="text-[#F5C451] font-mono-num font-bold">
@@ -1035,13 +1035,13 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
               type="button"
               disabled={!canSendSelected || sendingSingle}
               onClick={() => void handleSendSingleClick()}
-              className={`h-8 px-3.5 rounded-xl font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition-all shrink-0 ${
+              className={`h-9 px-3.5 rounded-xl font-extrabold text-[11px] flex items-center justify-center gap-1.5 transition-all shrink-0 whitespace-nowrap ${
                 canSendSelected && !sendingSingle
                   ? 'bg-gradient-to-r from-[#D99B26] via-[#F5C451] to-[#D99B26] text-[#140D04] shadow-[0_2px_14px_rgba(245,196,81,0.45)] hover:brightness-110 active:scale-95 cursor-pointer'
                   : 'bg-white/8 border border-white/10 text-[#7B7199] cursor-not-allowed'
               }`}
             >
-              <Send className="w-3 h-3" />
+              <Send className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {sendingSingle
                   ? 'Sending...'
@@ -1053,7 +1053,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
           </div>
 
           {/* Row 3: 6 Gift Drawer Section Tabs (All / Custom / Events / Special / CP / Lucky) */}
-          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-0.5">
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-0.5 max-w-full">
             {GIFT_DRAWER_TABS.map((tab) => {
               const isActive = activeTab === tab.id;
               return (
@@ -1061,7 +1061,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className={`shrink-0 h-6 px-2.5 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
+                  className={`shrink-0 h-7 px-2.5 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
                     isActive
                       ? 'bg-[#F5C451] text-[#140D04] shadow-sm'
                       : 'bg-white/6 text-[#C8BEE3] hover:text-white hover:bg-white/12'
@@ -1075,7 +1075,7 @@ export const GiftTrayModal: React.FC<GiftTrayModalProps> = ({
         </div>
 
         {/* SCROLLABLE COMPACT GIFT GRID (4-col mobile, 5-col sm, 6-col md — Supports 50–100+ Gifts Smoothly) */}
-        <div className="flex-1 overflow-y-auto px-2 sm:px-3 py-2">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 sm:px-3 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
           {filteredAndSortedGifts.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center py-6 px-4">
               <Sparkles className="w-5 h-5 text-[#F5C451]/70 mb-1.5" />

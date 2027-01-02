@@ -17,6 +17,11 @@ import {
   type WsRtcPeer,
   type WsRtcSignal,
 } from './realtimeSocket';
+import {
+  createLiveVoiceChangerPipeline,
+  type LiveVoiceChangerPipeline,
+  type VoiceChangerSettings,
+} from '../utils/voiceChangerEngine';
 
 export type WebRtcConnectionState =
   | 'idle'
@@ -192,6 +197,13 @@ export class WebRtcRoomClient {
   private localStream: MediaStream | null = null;
   private localAudioTrack: MediaStreamTrack | null = null;
   private localVideoTrack: MediaStreamTrack | null = null;
+  private voiceChangerPipeline: LiveVoiceChangerPipeline | null = null;
+  private voiceChangerSettings: VoiceChangerSettings = {
+    enabled: false,
+    preset: 'off',
+    pitchOffset: 0,
+    warmth: 0,
+  };
   private publishingAudio = false;
   private publishingVideo = false;
   private localMuted = false;
@@ -476,10 +488,15 @@ export class WebRtcRoomClient {
     video: boolean;
     initialMuted?: boolean;
     facingMode?: 'user' | 'environment';
+    voiceChanger?: VoiceChangerSettings;
   }): Promise<MediaStream | null> {
     if (this.destroyed) return null;
     await this.start();
     if (this.destroyed) return null;
+
+    if (options.voiceChanger) {
+      this.voiceChangerSettings = options.voiceChanger;
+    }
 
     const wantAudio = options.audio;
     const wantVideo = options.video;
@@ -487,8 +504,23 @@ export class WebRtcRoomClient {
       this.facingMode = options.facingMode;
     }
 
-    // Acquire or keep audio track
-    if (wantAudio && (!this.localAudioTrack || this.localAudioTrack.readyState === 'ended')) {
+    // Acquire or keep audio track (rebuild if switching between raw mic and Voice Changer DSP pipeline)
+    const wantVoicePipeline =
+      Boolean(this.voiceChangerSettings.enabled) &&
+      this.voiceChangerSettings.preset !== 'off';
+    const pipelineMismatch = wantVoicePipeline && !this.voiceChangerPipeline;
+    if (
+      wantAudio &&
+      (!this.localAudioTrack || this.localAudioTrack.readyState === 'ended' || pipelineMismatch)
+    ) {
+      if (this.localAudioTrack) {
+        this.localAudioTrack.stop();
+        this.localAudioTrack = null;
+      }
+      if (this.voiceChangerPipeline) {
+        this.voiceChangerPipeline.dispose();
+        this.voiceChangerPipeline = null;
+      }
       const audioStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -498,13 +530,37 @@ export class WebRtcRoomClient {
         },
         video: false,
       });
-      const track = audioStream.getAudioTracks()[0] || null;
       if (this.destroyed) {
         audioStream.getTracks().forEach((t) => t.stop());
         return null;
       }
+      let track = audioStream.getAudioTracks()[0] || null;
+      if (
+        track &&
+        this.voiceChangerSettings.enabled &&
+        this.voiceChangerSettings.preset !== 'off'
+      ) {
+        const pipeline = await createLiveVoiceChangerPipeline(
+          audioStream,
+          this.voiceChangerSettings,
+          options.initialMuted ?? this.localMuted
+        ).catch(() => null);
+        if (this.destroyed) {
+          pipeline?.dispose();
+          audioStream.getTracks().forEach((t) => t.stop());
+          return null;
+        }
+        if (pipeline) {
+          this.voiceChangerPipeline = pipeline;
+          track = pipeline.processedTrack;
+        }
+      }
       this.localAudioTrack = track;
     } else if (!wantAudio && this.localAudioTrack) {
+      if (this.voiceChangerPipeline) {
+        this.voiceChangerPipeline.dispose();
+        this.voiceChangerPipeline = null;
+      }
       this.localAudioTrack.stop();
       this.localAudioTrack = null;
       this.detachAnalyser(this.selfUid);
@@ -652,6 +708,10 @@ export class WebRtcRoomClient {
    * while remaining connected as a listener to hear all other speakers.
    */
   async unpublishLocalMedia(): Promise<void> {
+    if (this.voiceChangerPipeline) {
+      this.voiceChangerPipeline.dispose();
+      this.voiceChangerPipeline = null;
+    }
     if (this.localAudioTrack) {
       this.localAudioTrack.stop();
       this.localAudioTrack = null;
@@ -686,8 +746,14 @@ export class WebRtcRoomClient {
     return this.localStream;
   }
 
+  setVoiceChangerSettings(settings: VoiceChangerSettings): void {
+    this.voiceChangerSettings = settings;
+    this.voiceChangerPipeline?.updateSettings(settings);
+  }
+
   setLocalAudioMuted(muted: boolean): void {
     this.localMuted = muted;
+    this.voiceChangerPipeline?.setMuted(muted);
     if (this.localAudioTrack) {
       this.localAudioTrack.enabled = !muted;
     }
@@ -1603,6 +1669,10 @@ export class WebRtcRoomClient {
     this.wsPeerDocs.clear();
     this.knownPeerDocs.clear();
 
+    if (this.voiceChangerPipeline) {
+      this.voiceChangerPipeline.dispose();
+      this.voiceChangerPipeline = null;
+    }
     if (this.localAudioTrack) {
       this.localAudioTrack.stop();
       this.localAudioTrack = null;
