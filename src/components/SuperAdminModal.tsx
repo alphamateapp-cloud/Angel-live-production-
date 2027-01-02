@@ -517,6 +517,23 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
     return items;
   }, [storeOverrides, storeSubTab]);
 
+  const filteredVoiceProfiles = useMemo(() => {
+    const q = voiceSearch.trim().toLowerCase();
+    return profiles
+      .filter((u) => {
+        if (voiceFilter === 'enabled' && !u.voiceChangerEnabled) return false;
+        if (!q) return true;
+        const priv = privateMap.get(u.uid);
+        return (
+          (u.displayName || '').toLowerCase().includes(q) ||
+          (u.username || '').toLowerCase().includes(q) ||
+          (u.angelId || '').toLowerCase().includes(q) ||
+          (priv?.email || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(Boolean(b.voiceChangerEnabled)) - Number(Boolean(a.voiceChangerEnabled)));
+  }, [profiles, privateMap, voiceSearch, voiceFilter]);
+
   if (!open || !hasAdminAccess) return null;
 
   const liveRoomsCount = rooms.filter((r) => r.status === 'live').length;
@@ -1475,23 +1492,6 @@ export const SuperAdminModal: React.FC<SuperAdminModalProps> = ({ open, onClose 
   const topLevelUsers = [...profiles]
     .sort((a, b) => (b.level || 0) - (a.level || 0) || (b.xp || 0) - (a.xp || 0))
     .slice(0, 20);
-
-  const filteredVoiceProfiles = useMemo(() => {
-    const q = voiceSearch.trim().toLowerCase();
-    return profiles
-      .filter((u) => {
-        if (voiceFilter === 'enabled' && !u.voiceChangerEnabled) return false;
-        if (!q) return true;
-        const priv = privateMap.get(u.uid);
-        return (
-          (u.displayName || '').toLowerCase().includes(q) ||
-          (u.username || '').toLowerCase().includes(q) ||
-          (u.angelId || '').toLowerCase().includes(q) ||
-          (priv?.email || '').toLowerCase().includes(q)
-        );
-      })
-      .sort((a, b) => Number(Boolean(b.voiceChangerEnabled)) - Number(Boolean(a.voiceChangerEnabled)));
-  }, [profiles, privateMap, voiceSearch, voiceFilter]);
 
   const getSectionBadgeCount = (id: AdminSectionId): number => {
     if (id === 'voice_changer') return voiceChangerUsersCount;
